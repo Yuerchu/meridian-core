@@ -115,7 +115,7 @@ async fn the_checked_in_baseline_is_what_the_generator_writes_today() {
 /// Rows the schema must refuse, each for one constraint, and the kind of
 /// constraint that must refuse it: a case that failed for another reason —
 /// a column that does not exist, say — would not count.
-const REFUSED: &[(&str, &str, &str)] = &[
+pub(super) const REFUSED: &[(&str, &str, &str)] = &[
     (
         "money with a trailing dot",
         "INSERT INTO model_profiles (id, name, context_window, compact_threshold, input_price, created_at, updated_at) \
@@ -211,7 +211,7 @@ const REFUSED: &[(&str, &str, &str)] = &[
 
 /// The same rows with the one fault removed, so a refusal above is known to
 /// be about the constraint and not about the row.
-const ACCEPTED: &[&str] = &[
+pub(super) const ACCEPTED: &[&str] = &[
     "INSERT INTO model_profiles (id, name, context_window, compact_threshold, input_price, pricing_tiers, created_at, updated_at) \
      VALUES ('a1', 'n', 1, 1, '0.5', '[]', 1, 1)",
     "INSERT INTO composer_drafts (slot, conversation_id, body, attachments, conversation_refs, revision, created_at, updated_at) \
@@ -231,7 +231,7 @@ const ACCEPTED: &[&str] = &[
 ];
 
 /// Rows a foreign key must refuse, with the keys on.
-const REFUSED_BY_A_KEY: &[(&str, &str)] = &[
+pub(super) const REFUSED_BY_A_KEY: &[(&str, &str)] = &[
     (
         "a message in a conversation that does not exist",
         "INSERT INTO messages (id, conversation_id, role, created_at) VALUES ('k1', 'nope', 'user', 1)",

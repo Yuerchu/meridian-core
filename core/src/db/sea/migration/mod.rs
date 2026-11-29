@@ -13,6 +13,8 @@
 //! Every migration exposes the SQLite statements it would run, which is what
 //! its `up` executes on SQLite and what the tests can run on their own.
 
+#[cfg(all(feature = "postgres", any(test, feature = "test-support")))]
+pub mod introspect_pg;
 pub mod m0001_baseline;
 pub mod m0002_skill_keys;
 pub mod m0003_background_tasks;
@@ -32,8 +34,10 @@ pub mod m0016_generalize_channel_sources;
 pub mod m0017_mcp_tool_policies;
 pub mod m0018_dream_memory;
 pub mod m0019_turn_sequence;
-#[cfg(all(any(test, feature = "test-support"), feature = "postgres"))]
+#[cfg(feature = "postgres")]
 pub mod pg;
+#[cfg(feature = "postgres")]
+mod pg_text;
 
 use sea_orm::sea_query::{
     ColumnDef, ConditionalStatement, Expr, ForeignKey, ForeignKeyAction, ForeignKeyCreateStatement, Index,

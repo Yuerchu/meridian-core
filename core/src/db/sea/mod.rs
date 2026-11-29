@@ -20,7 +20,7 @@ pub mod introspect;
 #[cfg(test)]
 mod bridge_tests;
 #[cfg(test)]
-mod equivalence_tests;
+pub(super) mod equivalence_tests;
 #[cfg(test)]
 mod legacy_tests;
 #[cfg(test)]
