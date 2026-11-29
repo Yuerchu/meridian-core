@@ -1,250 +1,153 @@
-//! PostgreSQL test database: a translated copy of the production schema.
+//! Production PostgreSQL migrations and the disposable-schema test harness.
 //!
-//! Behind the `postgres` feature. With `MERIDIAN_PG_URL` set, `sea_test_db` /
-//! `file_test_db` hand out a fresh schema per test. The URL must name a
-//! disposable database: a run drops leftover `t_…` / `probe_…` test schemas.
-//! Column widths come from the entities, because sqlx on PostgreSQL decodes
-//! INT4 and INT8 strictly where SQLite never cared.
-//!
-//! This is the S0a translator, not the S0c migrator. CHECK expressions and
-//! partial-index `WHERE` clauses that PostgreSQL refuses are skipped and
-//! logged; S0c replaces them with registered `pg_text`.
+//! `MERIDIAN_PG_URL` must name a disposable database: a test process drops
+//! leftover `t_…` schemas at startup. Production hosts call [`migrate`] on a
+//! connection whose `search_path` already names the target schema.
 
-use std::collections::HashMap;
+#[cfg(any(test, feature = "test-support"))]
 use std::str::FromStr;
 
-use sea_orm::sea_query::ColumnType;
-use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, IdenStatic, Iterable};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr};
+use sea_orm_migration::{MigrationName, MigrationTrait, MigratorTrait, SchemaManager};
+#[cfg(any(test, feature = "test-support"))]
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+#[cfg(any(test, feature = "test-support"))]
 use tokio::sync::OnceCell;
 
-use super::super::introspect::{Schema, affinity};
-use crate::db::entity::*;
+use super::{BASELINE_NAME, pg_text};
 
+/// Which core tables a PostgreSQL host needs. `Server` is deliberately an
+/// allowlist: a future migration must make an explicit hosting decision rather
+/// than silently putting a desktop-only table in every user schema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableSet {
+    All,
+    Server,
+}
+
+const SERVER_TABLES: &[&str] = &[
+    "assistants",
+    "audit_messages",
+    "cached_models",
+    "composer_drafts",
+    "conversations",
+    "dream_runs",
+    "dream_watermarks",
+    "mcp_servers",
+    "media_generations",
+    "memories",
+    "memory_proposals",
+    "memory_subjects",
+    "message_context_items",
+    "messages",
+    "model_configs",
+    "model_profiles",
+    "preferences",
+    "projects",
+    "providers",
+    "queued_prompt_context_items",
+    "queued_prompts",
+    "redaction_rules",
+    "skill_bindings_assistant",
+    "skill_bindings_global",
+    "skill_bindings_project",
+    "skills",
+    "todo_items",
+    "todo_lists",
+    "turns",
+];
+
+impl TableSet {
+    pub fn includes(self, table: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Server => SERVER_TABLES.contains(&table),
+        }
+    }
+}
+
+pub(super) const MIGRATION_NAMES: &[&str] = &[
+    BASELINE_NAME,
+    "m0002_skill_keys",
+    "m0003_background_tasks",
+    "m0004_frozen_stickers",
+    "m0005_board_tasks",
+    "m0006_local_inference_backend",
+    "m0007_compact_keep_recent_tokens",
+    "m0008_mcp_disabled_tools",
+    "m0009_readable_mime_overrides",
+    "m0010_stream_timing",
+    "m0011_custom_tool_execution",
+    "m0012_many_to_many_models",
+    "m0013_media_generations",
+    "m0014_emoji_embeddings",
+    "m0015_cache_ttl_and_lifecycle",
+    "m0016_generalize_channel_sources",
+    "m0017_mcp_tool_policies",
+    "m0018_dream_memory",
+    "m0019_turn_sequence",
+];
+
+struct PgMigration {
+    name: &'static str,
+    tables: TableSet,
+}
+
+impl MigrationName for PgMigration {
+    fn name(&self) -> &str {
+        self.name
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for PgMigration {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        for statement in pg_text::statements(self.name, self.tables)? {
+            conn.execute_unprepared(&statement)
+                .await
+                .map_err(|error| DbErr::Migration(format!("{} failed: {error}\n{statement}", self.name)))?;
+        }
+        Ok(())
+    }
+}
+
+struct PgMigrator<const SERVER: bool>;
+
+impl<const SERVER: bool> MigratorTrait for PgMigrator<SERVER> {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        MIGRATION_NAMES
+            .iter()
+            .map(|name| {
+                Box::new(PgMigration {
+                    name,
+                    tables: if SERVER { TableSet::Server } else { TableSet::All },
+                }) as Box<dyn MigrationTrait>
+            })
+            .collect()
+    }
+}
+
+/// Applies the same migration names as SQLite, with PostgreSQL renderings.
+/// The connection's `search_path` determines the schema; this function never
+/// chooses or changes it.
+pub async fn migrate(conn: &DatabaseConnection, tables: TableSet) -> Result<(), DbErr> {
+    match tables {
+        TableSet::All => PgMigrator::<false>::up(conn, None).await,
+        TableSet::Server => PgMigrator::<true>::up(conn, None).await,
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
 pub fn url() -> Option<String> {
     std::env::var("MERIDIAN_PG_URL").ok().filter(|u| !u.is_empty())
 }
 
-fn pg_type(column_type: &ColumnType) -> &'static str {
-    use ColumnType::*;
-    match column_type {
-        TinyInteger | SmallInteger | Integer | TinyUnsigned | SmallUnsigned | Unsigned => "INTEGER",
-        BigInteger | BigUnsigned => "BIGINT",
-        Boolean => "BOOLEAN",
-        Float => "REAL",
-        Double => "DOUBLE PRECISION",
-        Blob | Binary(_) | VarBinary(_) => "BYTEA",
-        _ => "TEXT",
-    }
-}
-
-type Widths = HashMap<(String, String), &'static str>;
-
-fn widths_of<E: EntityTrait>(out: &mut Widths) {
-    let table = E::default().table_name().to_owned();
-    for column in E::Column::iter() {
-        out.insert(
-            (table.clone(), column.as_str().to_owned()),
-            pg_type(column.def().get_column_type()),
-        );
-    }
-}
-
-fn widths() -> Widths {
-    let mut w = Widths::new();
-    macro_rules! all { ($($m:ident),* $(,)?) => { $( widths_of::<$m::Entity>(&mut w); )* } }
-    all!(
-        acp_context_delivery,
-        acp_session,
-        acp_session_notice,
-        assistant,
-        assistant_emoji_pack,
-        audit_message,
-        background_task,
-        board_task,
-        cached_model,
-        composer_draft,
-        conversation,
-        custom_tool,
-        dream_run,
-        dream_watermark,
-        emoji,
-        emoji_embedding,
-        emoji_pack,
-        journal_blob,
-        journal_file,
-        journal_version,
-        mcp_server,
-        media_generation,
-        memory,
-        memory_proposal,
-        memory_subject,
-        message,
-        message_context_item,
-        message_sticker,
-        mode_artifact,
-        model_config,
-        model_profile,
-        notification_alert_state,
-        notification_webhook,
-        plan_comment,
-        plan_document,
-        plan_materialization,
-        plan_review_delivery,
-        plan_review_draft,
-        plan_review_session,
-        plan_revision,
-        preference,
-        project,
-        provider,
-        queued_prompt,
-        queued_prompt_context_item,
-        redaction_rule,
-        skill,
-        skill_binding_assistant,
-        skill_binding_global,
-        skill_binding_project,
-        todo_item,
-        todo_list,
-        tool_category,
-        tool_preset,
-        turn,
-        voice_blob,
-        voice_clip,
-        voice_sender_optout,
-    );
-    w
-}
-
-fn q(ident: &str) -> String {
-    format!("\"{}\"", ident.replace('"', "\"\""))
-}
-
-/// Deleting a subtree leaves this key dangling until ON DELETE SET NULL runs.
-/// PostgreSQL checks it on the message-count trigger's conversation update;
-/// SQLite does not, because that update does not touch the key. Commit-time
-/// checking makes the two agree without weakening the constraint.
-const DEFERRED_FOREIGN_KEYS: &[(&str, &str)] = &[("conversations", "head_message_id")];
-
-const TRIGGERS: &str = r#"
-CREATE FUNCTION trg_messages_count_insert() RETURNS trigger AS $$ BEGIN
-  UPDATE conversations SET message_count = message_count + 1, updated_at = NEW.created_at WHERE id = NEW.conversation_id;
-  RETURN NULL; END $$ LANGUAGE plpgsql;
-CREATE TRIGGER trg_messages_count_insert AFTER INSERT ON messages FOR EACH ROW EXECUTE FUNCTION trg_messages_count_insert();
-CREATE FUNCTION trg_messages_count_delete() RETURNS trigger AS $$ BEGIN
-  UPDATE conversations SET message_count = message_count - 1 WHERE id = OLD.conversation_id;
-  RETURN NULL; END $$ LANGUAGE plpgsql;
-CREATE TRIGGER trg_messages_count_delete AFTER DELETE ON messages FOR EACH ROW EXECUTE FUNCTION trg_messages_count_delete();
-CREATE FUNCTION trg_messages_sort_order() RETURNS trigger AS $$ BEGIN
-  IF NEW.sort_order = 0 THEN
-    UPDATE messages SET sort_order = (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM messages WHERE conversation_id = NEW.conversation_id) WHERE id = NEW.id;
-  END IF; RETURN NULL; END $$ LANGUAGE plpgsql;
-CREATE TRIGGER trg_messages_sort_order AFTER INSERT ON messages FOR EACH ROW EXECUTE FUNCTION trg_messages_sort_order();
-"#;
-
-pub struct Ddl {
-    pub statements: Vec<String>,
-    pub refused: Vec<(String, String)>,
-}
-
-fn translate(schema: &Schema, widths: &Widths) -> (Vec<String>, Vec<String>) {
-    let mut required = Vec::new();
-    let mut optional = Vec::new();
-    let mut fks = Vec::new();
-    for t in &schema.tables {
-        let mut cols = Vec::new();
-        for c in &t.columns {
-            let ty =
-                widths
-                    .get(&(t.name.clone(), c.name.clone()))
-                    .copied()
-                    .unwrap_or(match affinity(&c.declared_type) {
-                        "INTEGER" => "BIGINT",
-                        "REAL" => "DOUBLE PRECISION",
-                        "BLOB" => "BYTEA",
-                        _ => "TEXT",
-                    });
-            let rowid =
-                t.primary_key.len() == 1 && t.primary_key[0] == c.name && affinity(&c.declared_type) == "INTEGER";
-            let mut s = format!("{} {}", q(&c.name), ty);
-            if rowid {
-                s.push_str(" GENERATED BY DEFAULT AS IDENTITY");
-            }
-            if c.not_null {
-                s.push_str(" NOT NULL");
-            }
-            if let Some(d) = &c.default {
-                s.push_str(&format!(" DEFAULT {d}"));
-            }
-            cols.push(s);
-        }
-        if !t.primary_key.is_empty() {
-            cols.push(format!(
-                "PRIMARY KEY ({})",
-                t.primary_key.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ")
-            ));
-        }
-        for u in &t.uniques {
-            cols.push(format!(
-                "UNIQUE ({})",
-                u.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ")
-            ));
-        }
-        required.push(format!("CREATE TABLE {} ({})", q(&t.name), cols.join(", ")));
-        for (i, check) in t.checks.iter().enumerate() {
-            optional.push(format!(
-                "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({check})",
-                q(&t.name),
-                q(&format!("ck_{}_{i}", t.name))
-            ));
-        }
-        for fk in &t.foreign_keys {
-            let from = fk.columns.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
-            let to = fk
-                .references_columns
-                .iter()
-                .map(|c| q(c))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let deferred = DEFERRED_FOREIGN_KEYS
-                .iter()
-                .any(|(table, column)| *table == t.name && fk.columns == [*column]);
-            fks.push(format!(
-                "ALTER TABLE {} ADD FOREIGN KEY ({from}) REFERENCES {} ({to}) ON DELETE {} ON UPDATE {}{}",
-                q(&t.name),
-                q(&fk.references_table),
-                fk.on_delete,
-                fk.on_update,
-                if deferred { " DEFERRABLE INITIALLY DEFERRED" } else { "" }
-            ));
-        }
-    }
-    required.extend(fks);
-    for i in &schema.indexes {
-        let cols = i
-            .columns
-            .iter()
-            .map(|c| format!("{}{}", q(&c.name), if c.descending { " DESC" } else { "" }))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let s = format!(
-            "CREATE {}INDEX {} ON {} ({cols})",
-            if i.unique { "UNIQUE " } else { "" },
-            q(&i.name),
-            q(&i.table)
-        );
-        match &i.where_clause {
-            Some(w) => optional.push(format!("{s} WHERE {w}")),
-            None => required.push(s),
-        }
-    }
-    for t in &schema.triggers {
-        assert!(TRIGGERS.contains(&t.name), "unhandled trigger {}", t.name);
-    }
-    required.push(TRIGGERS.to_owned());
-    (required, optional)
-}
-
+#[cfg(any(test, feature = "test-support"))]
 async fn admin() -> DatabaseConnection {
     let pool = PgPoolOptions::new()
         .max_connections(1)
@@ -254,71 +157,40 @@ async fn admin() -> DatabaseConnection {
     sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool(pool)
 }
 
-static DDL: OnceCell<Ddl> = OnceCell::const_new();
+#[cfg(any(test, feature = "test-support"))]
+static SWEEP: OnceCell<()> = OnceCell::const_new();
 
-async fn ddl() -> &'static Ddl {
-    DDL.get_or_init(|| async {
-        drop_leftover_test_schemas().await;
-        let sqlite = super::super::memory_connection().await;
-        sqlite.execute_unprepared("PRAGMA foreign_keys = OFF").await.unwrap();
-        super::super::bridge::migrate(&sqlite).await.unwrap();
-        let schema = Schema::read(&sqlite).await.unwrap();
-        let (required, optional) = translate(&schema, &widths());
-        let conn = admin().await;
-        let probe = format!("probe_{}", uuid::Uuid::new_v4().simple());
-        conn.execute_unprepared(&format!("CREATE SCHEMA {probe}; SET search_path TO {probe}"))
-            .await
-            .unwrap();
-        let mut statements = Vec::new();
-        for s in required {
-            conn.execute_unprepared(&s)
+/// A schema cannot be dropped from Drop, which cannot await. Sweep once at the
+/// start of a process instead of accumulating whole databases across runs.
+#[cfg(any(test, feature = "test-support"))]
+async fn sweep() {
+    SWEEP
+        .get_or_init(|| async {
+            let conn = admin().await;
+            let names = conn
+                .query_all_raw(sea_orm::Statement::from_string(
+                    sea_orm::DbBackend::Postgres,
+                    "SELECT nspname FROM pg_namespace WHERE nspname LIKE 't\\_%'",
+                ))
                 .await
-                .unwrap_or_else(|e| panic!("required DDL refused: {e}\n{s}"));
-            statements.push(s);
-        }
-        let mut refused = Vec::new();
-        for s in optional {
-            match conn.execute_unprepared(&s).await {
-                Ok(_) => statements.push(s),
-                Err(e) => refused.push((s, e.to_string())),
+                .expect("list test schemas")
+                .iter()
+                .map(|row| row.try_get::<String>("", "nspname").expect("schema name"))
+                .collect::<Vec<_>>();
+            for name in &names {
+                conn.execute_unprepared(&format!("DROP SCHEMA {name} CASCADE"))
+                    .await
+                    .expect("drop a leftover test schema");
             }
-        }
-        conn.execute_unprepared(&format!("DROP SCHEMA {probe} CASCADE"))
-            .await
-            .unwrap();
-        for (s, e) in &refused {
-            eprintln!("postgres translator refused: {e} :: {s}");
-        }
-        Ddl { statements, refused }
-    })
-    .await
+            if !names.is_empty() {
+                eprintln!("dropped {} leftover test schema(s)", names.len());
+            }
+            conn.close().await.ok();
+        })
+        .await;
 }
 
-/// A test schema is never dropped from Drop, which cannot await. Sweep at the
-/// start of a run instead of accumulating whole databases until the disk fills.
-async fn drop_leftover_test_schemas() {
-    let conn = admin().await;
-    let names = conn
-        .query_all_raw(sea_orm::Statement::from_string(
-            sea_orm::DbBackend::Postgres,
-            "SELECT nspname FROM pg_namespace WHERE nspname LIKE 't\\_%' OR nspname LIKE 'probe\\_%'",
-        ))
-        .await
-        .expect("list test schemas")
-        .iter()
-        .map(|row| row.try_get::<String>("", "nspname").expect("schema name"))
-        .collect::<Vec<_>>();
-    for name in &names {
-        conn.execute_unprepared(&format!("DROP SCHEMA {name} CASCADE"))
-            .await
-            .expect("drop a leftover test schema");
-    }
-    if !names.is_empty() {
-        eprintln!("dropped {} leftover test schema(s)", names.len());
-    }
-    conn.close().await.ok();
-}
-
+#[cfg(any(test, feature = "test-support"))]
 fn lock_key_for(schema: &str) -> i64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -326,39 +198,122 @@ fn lock_key_for(schema: &str) -> i64 {
     hasher.finish() as i64
 }
 
-/// Server CI injects its own extension DDL through this hook.
-pub async fn from_ddl(statements: Vec<String>, max: u32) -> super::super::cap::Db {
-    let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
-    let conn = admin().await;
-    conn.execute_unprepared(&format!(
-        "CREATE SCHEMA {schema}; SET search_path TO {schema}; {}",
-        statements.join(";\n")
-    ))
-    .await
-    .unwrap_or_else(|e| panic!("building {schema}: {e}"));
-    conn.close().await.ok();
+#[cfg(any(test, feature = "test-support"))]
+async fn connect(schema: &str, max: u32) -> DatabaseConnection {
     let options = PgConnectOptions::from_str(&url().unwrap())
         .unwrap()
-        .options([("search_path", schema.as_str())]);
+        .options([("search_path", schema)]);
     let pool = PgPoolOptions::new()
         .max_connections(max)
         .connect_with(options)
         .await
         .expect("connect test pool");
-    super::super::cap::Db::new_postgres(
-        sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool(pool),
-        lock_key_for(&schema),
-    )
+    sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool(pool)
 }
 
+/// Adds the S0d compatibility columns to every application table when the
+/// PostgreSQL CI job sets `MERIDIAN_PG_TEST_X_COLUMNS=1`.
+#[cfg(any(test, feature = "test-support"))]
+async fn apply_compatibility_extensions(conn: &DatabaseConnection) {
+    if std::env::var("MERIDIAN_PG_TEST_X_COLUMNS").as_deref() != Ok("1") {
+        return;
+    }
+    let tables = conn
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT table_name FROM information_schema.tables \
+             WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' \
+             AND table_name <> 'seaql_migrations' ORDER BY table_name",
+        ))
+        .await
+        .expect("list tables for x_ compatibility")
+        .iter()
+        .map(|row| row.try_get::<String>("", "table_name").expect("table name"))
+        .collect::<Vec<_>>();
+    for table in tables {
+        // Mutation: removing DEFAULT 0 must make core INSERTs fail broadly.
+        let sql = format!(
+            "ALTER TABLE \"{table}\" ADD COLUMN x_note TEXT, \
+             ADD COLUMN x_tier BIGINT NOT NULL DEFAULT 0"
+        );
+        conn.execute_unprepared(&sql)
+            .await
+            .unwrap_or_else(|error| panic!("x_ compatibility DDL for {table}: {error}"));
+    }
+}
+
+/// A fully migrated test schema, followed by optional extension DDL. Server CI
+/// uses the latter to prove its `x_` columns cannot break core operations.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn from_ddl(extensions: Vec<String>, max: u32) -> super::super::cap::Db {
+    fresh_with_extensions(TableSet::All, extensions, max).await
+}
+
+#[cfg(any(test, feature = "test-support"))]
 pub async fn fresh(max: u32) -> super::super::cap::Db {
-    let ddl = ddl().await;
-    from_ddl(ddl.statements.clone(), max).await
+    from_ddl(Vec::new(), max).await
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub async fn fresh_with_extensions(tables: TableSet, extensions: Vec<String>, max: u32) -> super::super::cap::Db {
+    sweep().await;
+    let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
+    let admin = admin().await;
+    admin
+        .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .expect("create test schema");
+    admin.close().await.ok();
+
+    let conn = connect(&schema, max).await;
+    migrate(&conn, tables)
+        .await
+        .unwrap_or_else(|error| panic!("migrating {schema}: {error}"));
+    apply_compatibility_extensions(&conn).await;
+    for statement in extensions {
+        conn.execute_unprepared(&statement)
+            .await
+            .unwrap_or_else(|error| panic!("extension DDL in {schema}: {error}\n{statement}"));
+    }
+    super::super::cap::Db::new_postgres(conn, lock_key_for(&schema))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn postgres_migrator_covers_every_sqlite_migration() {
+        let expected = crate::db::sea::migration::Migrator::migrations()
+            .iter()
+            .map(|migration| migration.name().to_owned())
+            .collect::<Vec<_>>();
+        let actual = PgMigrator::<false>::migrations()
+            .iter()
+            .map(|migration| migration.name().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn server_table_set_has_no_legacy_channel_or_desktop_tables() {
+        for table in [
+            "emojis",
+            "emoji_packs",
+            "voice_blobs",
+            "voice_clips",
+            "acp_sessions",
+            "board_tasks",
+            "journal_files",
+            "plan_documents",
+            "background_tasks",
+        ] {
+            assert!(!TableSet::Server.includes(table), "{table}");
+        }
+        for table in ["dream_runs", "skills", "media_generations", "turns"] {
+            assert!(TableSet::Server.includes(table), "{table}");
+        }
+    }
 
     /// The lock is a constructor invariant, not a convention. Without this,
     /// `Db::new(pg_connection)` is a quiet way back to READ COMMITTED writes.
@@ -370,5 +325,183 @@ mod tests {
         let conn = admin().await;
         let bypass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::db::sea::cap::Db::new(conn)));
         assert!(bypass.is_err(), "Db::new accepted PostgreSQL without a lock key");
+    }
+
+    async fn sqlite_final_schema() -> crate::db::sea::introspect::Schema {
+        let conn = crate::db::sea::memory_connection().await;
+        conn.execute_unprepared("PRAGMA foreign_keys = OFF").await.unwrap();
+        crate::db::sea::bridge::migrate(&conn).await.unwrap();
+        crate::db::sea::introspect::Schema::read(&conn).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn postgres_migrator_matches_the_sqlite_final_schema() {
+        if url().is_none() {
+            return;
+        }
+        let expected = sqlite_final_schema().await;
+        let db = fresh(2).await;
+        use crate::db::sea::cap::sealed::Access;
+        let conn = db.conn().unwrap();
+        let actual = crate::db::sea::migration::introspect_pg::read(conn).await.unwrap();
+        crate::db::sea::migration::introspect_pg::assert_equivalent(&expected, &actual);
+
+        // A second run is an upgrade check, not a request to recreate objects.
+        migrate(conn, TableSet::All).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_migrator_builds_exactly_its_allowlisted_tables() {
+        if url().is_none() {
+            return;
+        }
+        let db = fresh_with_extensions(TableSet::Server, Vec::new(), 2).await;
+        use crate::db::sea::cap::sealed::Access;
+        let schema = crate::db::sea::migration::introspect_pg::read(db.conn().unwrap())
+            .await
+            .unwrap();
+        let mut actual = schema
+            .tables
+            .iter()
+            .map(|table| table.name.as_str())
+            .collect::<Vec<_>>();
+        let mut expected = SERVER_TABLES.to_vec();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn post_baseline_migration_constraints_are_enforced() {
+        if url().is_none() {
+            return;
+        }
+        use crate::db::sea::cap::sealed::Access;
+
+        let db = fresh(1).await;
+        let conn = db.conn().unwrap();
+        for sql in [
+            "INSERT INTO skills (dir_name, llm_name, llm_description, display_name, created_at, updated_at) \
+             VALUES ('good-name', 'n', 'd', 'D', 1, 1)",
+            "INSERT INTO providers (id, name, base_url, local_backend, created_at, updated_at) \
+             VALUES ('local', 'Local', 'https://example.invalid', 'cpu', 1, 1)",
+            "INSERT INTO dream_runs (id, scope_type, scope_id, status, \"trigger\", started_at) \
+             VALUES ('dream-ok', 'project', 'p', 'done', 'auto', 1)",
+        ] {
+            conn.execute_unprepared(sql)
+                .await
+                .unwrap_or_else(|error| panic!("valid late-migration row refused: {error}\n{sql}"));
+        }
+        for (label, sql) in [
+            (
+                "skill slug with a leading dash",
+                "INSERT INTO skills (dir_name, llm_name, llm_description, display_name, created_at, updated_at) \
+                 VALUES ('-bad', 'n', 'd', 'D', 1, 1)",
+            ),
+            (
+                "unknown local inference backend",
+                "INSERT INTO providers (id, name, base_url, local_backend, created_at, updated_at) \
+                 VALUES ('bad-local', 'Local', 'https://example.invalid', 'quantum', 1, 1)",
+            ),
+            (
+                "unknown Dream status",
+                "INSERT INTO dream_runs (id, scope_type, scope_id, status, \"trigger\", started_at) \
+                 VALUES ('dream-bad-status', 'project', 'p', 'bogus', 'auto', 1)",
+            ),
+            (
+                "unknown Dream trigger",
+                "INSERT INTO dream_runs (id, scope_type, scope_id, status, \"trigger\", started_at) \
+                 VALUES ('dream-bad-trigger', 'project', 'p', 'done', 'cron', 1)",
+            ),
+        ] {
+            let error = conn
+                .execute_unprepared(sql)
+                .await
+                .expect_err(&format!("PostgreSQL accepted {label}"))
+                .to_string()
+                .to_ascii_lowercase();
+            assert!(error.contains("check constraint"), "{label}: {error}");
+        }
+    }
+
+    /// Why extension columns must be nullable or carry a DEFAULT: a core INSERT
+    /// names only the columns the entity knows, so a NOT NULL extension column
+    /// without a default rejects every one of them. This is the failure mode
+    /// `apply_compatibility_extensions` exists to rule out — dropping the
+    /// `DEFAULT 0` there must turn the `MERIDIAN_PG_TEST_X_COLUMNS=1` CI pass red.
+    #[tokio::test]
+    async fn extension_column_without_a_default_breaks_core_inserts() {
+        if url().is_none() {
+            return;
+        }
+        use crate::db::sea::cap::sealed::Access;
+
+        let db = from_ddl(
+            vec!["ALTER TABLE skills ADD COLUMN x_required BIGINT NOT NULL".into()],
+            1,
+        )
+        .await;
+        let conn = db.conn().unwrap();
+        let error = conn
+            .execute_unprepared(
+                "INSERT INTO skills (dir_name, llm_name, llm_description, display_name, created_at, updated_at) \
+                 VALUES ('compat', 'n', 'd', 'D', 1, 1)",
+            )
+            .await
+            .expect_err("a NOT NULL extension column without a DEFAULT did not break a core insert")
+            .to_string()
+            .to_ascii_lowercase();
+        assert!(error.contains("null value"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn postgres_constraints_match_the_baseline_behavior_fixtures() {
+        if url().is_none() {
+            return;
+        }
+        use crate::db::sea::cap::sealed::Access;
+        use crate::db::sea::equivalence_tests::{ACCEPTED, REFUSED, REFUSED_BY_A_KEY};
+
+        let db = fresh(1).await;
+        let conn = db.conn().unwrap();
+        // The SQLite fixture suite runs these rows with foreign_keys=OFF so a
+        // CHECK failure cannot be masked by an unrelated missing parent. The
+        // disposable CI database's superuser can establish the same premise.
+        conn.execute_unprepared("SET session_replication_role = 'replica'")
+            .await
+            .unwrap();
+        for sql in ACCEPTED {
+            conn.execute_unprepared(sql)
+                .await
+                .unwrap_or_else(|error| panic!("PostgreSQL refused a valid row: {error}\n{sql}"));
+        }
+        for (label, sql, kind) in REFUSED {
+            let error = conn
+                .execute_unprepared(sql)
+                .await
+                .expect_err(&format!("PostgreSQL accepted {label}"))
+                .to_string()
+                .to_ascii_lowercase();
+            let expected = match *kind {
+                "CHECK" => "check constraint",
+                "NOT NULL" => "null value",
+                "UNIQUE" => "duplicate key",
+                other => panic!("unknown fixture constraint {other}"),
+            };
+            assert!(error.contains(expected), "{label}: {error}");
+        }
+
+        conn.execute_unprepared("SET session_replication_role = 'origin'")
+            .await
+            .unwrap();
+        for (label, sql) in REFUSED_BY_A_KEY {
+            let error = conn
+                .execute_unprepared(sql)
+                .await
+                .expect_err(&format!("PostgreSQL accepted {label}"))
+                .to_string()
+                .to_ascii_lowercase();
+            assert!(error.contains("foreign key constraint"), "{label}: {error}");
+        }
     }
 }
