@@ -66,7 +66,7 @@ impl TableSet {
     }
 }
 
-const MIGRATION_NAMES: &[&str] = &[
+pub(super) const MIGRATION_NAMES: &[&str] = &[
     BASELINE_NAME,
     "m0002_skill_keys",
     "m0003_background_tasks",
@@ -211,6 +211,37 @@ async fn connect(schema: &str, max: u32) -> DatabaseConnection {
     sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool(pool)
 }
 
+/// Adds the S0d compatibility columns to every application table when the
+/// PostgreSQL CI job sets `MERIDIAN_PG_TEST_X_COLUMNS=1`.
+#[cfg(any(test, feature = "test-support"))]
+async fn apply_compatibility_extensions(conn: &DatabaseConnection) {
+    if std::env::var("MERIDIAN_PG_TEST_X_COLUMNS").as_deref() != Ok("1") {
+        return;
+    }
+    let tables = conn
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT table_name FROM information_schema.tables \
+             WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' \
+             AND table_name <> 'seaql_migrations' ORDER BY table_name",
+        ))
+        .await
+        .expect("list tables for x_ compatibility")
+        .iter()
+        .map(|row| row.try_get::<String>("", "table_name").expect("table name"))
+        .collect::<Vec<_>>();
+    for table in tables {
+        // Mutation: removing DEFAULT 0 must make core INSERTs fail broadly.
+        let sql = format!(
+            "ALTER TABLE \"{table}\" ADD COLUMN x_note TEXT, \
+             ADD COLUMN x_tier BIGINT NOT NULL DEFAULT 0"
+        );
+        conn.execute_unprepared(&sql)
+            .await
+            .unwrap_or_else(|error| panic!("x_ compatibility DDL for {table}: {error}"));
+    }
+}
+
 /// A fully migrated test schema, followed by optional extension DDL. Server CI
 /// uses the latter to prove its `x_` columns cannot break core operations.
 #[cfg(any(test, feature = "test-support"))]
@@ -238,6 +269,7 @@ pub async fn fresh_with_extensions(tables: TableSet, extensions: Vec<String>, ma
     migrate(&conn, tables)
         .await
         .unwrap_or_else(|error| panic!("migrating {schema}: {error}"));
+    apply_compatibility_extensions(&conn).await;
     for statement in extensions {
         conn.execute_unprepared(&statement)
             .await
@@ -390,6 +422,36 @@ mod tests {
                 .to_ascii_lowercase();
             assert!(error.contains("check constraint"), "{label}: {error}");
         }
+    }
+
+    /// Why extension columns must be nullable or carry a DEFAULT: a core INSERT
+    /// names only the columns the entity knows, so a NOT NULL extension column
+    /// without a default rejects every one of them. This is the failure mode
+    /// `apply_compatibility_extensions` exists to rule out — dropping the
+    /// `DEFAULT 0` there must turn the `MERIDIAN_PG_TEST_X_COLUMNS=1` CI pass red.
+    #[tokio::test]
+    async fn extension_column_without_a_default_breaks_core_inserts() {
+        if url().is_none() {
+            return;
+        }
+        use crate::db::sea::cap::sealed::Access;
+
+        let db = from_ddl(
+            vec!["ALTER TABLE skills ADD COLUMN x_required BIGINT NOT NULL".into()],
+            1,
+        )
+        .await;
+        let conn = db.conn().unwrap();
+        let error = conn
+            .execute_unprepared(
+                "INSERT INTO skills (dir_name, llm_name, llm_description, display_name, created_at, updated_at) \
+                 VALUES ('compat', 'n', 'd', 'D', 1, 1)",
+            )
+            .await
+            .expect_err("a NOT NULL extension column without a DEFAULT did not break a core insert")
+            .to_string()
+            .to_ascii_lowercase();
+        assert!(error.contains("null value"), "{error}");
     }
 
     #[tokio::test]

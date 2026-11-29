@@ -293,10 +293,31 @@ pub fn assert_equivalent(sqlite: &Schema, postgres: &Schema) {
     }
     for (name, expected) in sqlite_tables {
         let actual = postgres_tables[name];
-        if expected.columns.len() != actual.columns.len() {
-            fail(format!("{name}: column count differs"));
+        // A server schema may carry additional `x_` extension columns on top of
+        // every core table. They cannot affect a core operation — the rule that
+        // makes that true is a DEFAULT, tested behaviorally in pg.rs — and they
+        // are the only columns this comparison may ignore. Anything else that
+        // appears in PostgreSQL and not in SQLite is a drift bug.
+        let actual_columns = actual
+            .columns
+            .iter()
+            .filter(|column| !column.name.starts_with("x_"))
+            .collect::<Vec<_>>();
+        let expected_names = expected
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect::<Vec<_>>();
+        let actual_names = actual_columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect::<Vec<_>>();
+        if expected_names != actual_names {
+            fail(format!(
+                "{name}: columns differ (x_ extension columns ignored): SQLite {expected_names:?}, PostgreSQL {actual_names:?}"
+            ));
         }
-        for (left, right) in expected.columns.iter().zip(&actual.columns) {
+        for (left, right) in expected.columns.iter().zip(&actual_columns) {
             if left.name != right.name
                 || affinity(&left.declared_type) != affinity(&right.declared_type)
                 || (left.not_null || left.in_primary_key) != (right.not_null || right.in_primary_key)
@@ -360,5 +381,55 @@ pub fn assert_equivalent(sqlite: &Schema, postgres: &Schema) {
     right_triggers.sort();
     if left_triggers != right_triggers {
         fail(format!("triggers differ: {left_triggers:?} vs {right_triggers:?}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(name: &str) -> Column {
+        Column {
+            name: name.into(),
+            declared_type: "TEXT".into(),
+            not_null: false,
+            default: None,
+            in_primary_key: false,
+        }
+    }
+
+    fn schema(columns: Vec<Column>) -> Schema {
+        Schema {
+            tables: vec![Table {
+                name: "skills".into(),
+                columns,
+                primary_key: Vec::new(),
+                foreign_keys: Vec::new(),
+                uniques: Vec::new(),
+                checks: Vec::new(),
+                autoincrement: false,
+            }],
+            indexes: Vec::new(),
+            triggers: Vec::new(),
+        }
+    }
+
+    /// The server adds `x_` columns to core tables; equivalence ignores exactly
+    /// those. A column with any other name is still a drift bug, so removing the
+    /// prefix from the filter must turn this test red.
+    #[test]
+    fn extension_columns_are_ignored_but_other_extras_fail() {
+        let sqlite = schema(vec![column("name"), column("created_at")]);
+        let extended = schema(vec![
+            column("name"),
+            column("created_at"),
+            column("x_note"),
+            column("x_tier"),
+        ]);
+        assert_equivalent(&sqlite, &extended);
+
+        let drifted = schema(vec![column("name"), column("created_at"), column("surprise")]);
+        let outcome = std::panic::catch_unwind(|| assert_equivalent(&sqlite, &drifted));
+        assert!(outcome.is_err(), "a non-x_ extra column passed equivalence");
     }
 }

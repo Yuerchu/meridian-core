@@ -346,9 +346,12 @@ pub(super) fn statements(name: &str, set: TableSet) -> Result<Vec<String>, DbErr
             // The baseline already has idx_skills_llm_name. SQLite recreates
             // it only because rebuilding the table drops the old one.
             vec![
+                // Same rule as SLUG_CHECK: 1–64 characters, lowercase ASCII
+                // letters, digits and inner hyphens. The bound is inclusive, so
+                // the optional middle run is 0–62 long.
                 "ALTER TABLE skills ADD CONSTRAINT skills_dir_name_slug CHECK (\
-                 length(dir_name) BETWEEN 1 AND 63 \
-                 AND dir_name ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')"
+                 length(dir_name) BETWEEN 1 AND 64 \
+                 AND dir_name ~ '^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$')"
                     .into(),
             ],
             set,
@@ -436,5 +439,22 @@ mod tests {
         let statements = render(&m0001_baseline::objects(), TableSet::Server).unwrap();
         assert!(!statements.iter().any(|sql| sql.contains("CREATE TABLE \"emojis\"")));
         assert!(statements.iter().any(|sql| sql.contains("CREATE TABLE \"messages\"")));
+    }
+
+    /// PostgreSQL receives a live schema and alters it in place. The SQLite
+    /// chain rebuilds tables in m0002, and `raw()` passes later migrations'
+    /// statements through untouched, so the whole rendered chain is checked,
+    /// not only the literal statements in this file.
+    #[test]
+    fn no_postgres_migration_rebuilds_a_table() {
+        let rebuild = regex::Regex::new(
+            r"(?i)\b(?:DROP\s+TABLE|RENAME\s+TO|INSERT\s+INTO\b[^;]*?\bSELECT|CREATE\s+TABLE\b[^;]*?\bAS\s+(?:SELECT|WITH))\b",
+        )
+        .unwrap();
+        for name in super::super::pg::MIGRATION_NAMES {
+            for sql in statements(name, TableSet::All).unwrap() {
+                assert!(!rebuild.is_match(&sql), "{name} rebuilds a table on PostgreSQL:\n{sql}");
+            }
+        }
     }
 }

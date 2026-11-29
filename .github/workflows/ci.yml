@@ -117,8 +117,20 @@ jobs:
       - name: Postgres ops, agent and registered SQL tests
         env:
           MERIDIAN_PG_URL: postgres://postgres:probe@localhost:5432/postgres
-        # After `--`, libtest accepts all four filters. In particular db::sql
-        # owns the dialect and query-plan gates; omitting it would leave the
-        # very tests this job exists for running on the SQLite leg only.
+        # After `--`, libtest accepts every filter. In particular db::sql owns
+        # the dialect and query-plan gates, introspect_pg owns the x_-column
+        # filter test, and the slug test is the one migration contract that
+        # compares the schema CHECK with the Rust predicate — it caught a
+        # 63-vs-64 bound divergence when added here.
         run: |
-          cargo test -p meridian-core --features postgres --lib -- db::sea::ops agent:: db::sql db::sea::migration::pg
+          cargo test -p meridian-core --features postgres --lib -- db::sea::ops agent:: db::sql db::sea::migration::pg db::sea::migration::introspect_pg the_check_and_is_valid_slug_agree
+      # S0d: the same suite over a schema that also carries server extension
+      # columns. Every core table gains `x_note TEXT` and `x_tier BIGINT NOT
+      # NULL DEFAULT 0`, so no test may notice them; removing that DEFAULT in
+      # pg.rs must turn this step red while the step above stays green.
+      - name: Postgres with server extension columns
+        env:
+          MERIDIAN_PG_URL: postgres://postgres:probe@localhost:5432/postgres
+          MERIDIAN_PG_TEST_X_COLUMNS: "1"
+        run: |
+          cargo test -p meridian-core --features postgres --lib -- db::sea::ops agent:: db::sql db::sea::migration::pg db::sea::migration::introspect_pg the_check_and_is_valid_slug_agree
