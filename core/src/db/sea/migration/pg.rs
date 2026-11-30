@@ -60,7 +60,10 @@ const SERVER_TABLES: &[&str] = &[
 impl TableSet {
     pub fn includes(self, table: &str) -> bool {
         match self {
-            Self::All => true,
+            // `tool_presets` (m0020) and `tool_categories` (m0021) were
+            // retired; PostgreSQL never ships them so migrations stay
+            // ALTER-only without `DROP TABLE`.
+            Self::All => !matches!(table, "tool_presets" | "tool_categories"),
             Self::Server => SERVER_TABLES.contains(&table),
         }
     }
@@ -86,6 +89,8 @@ pub(super) const MIGRATION_NAMES: &[&str] = &[
     "m0017_mcp_tool_policies",
     "m0018_dream_memory",
     "m0019_turn_sequence",
+    "m0020_drop_tool_presets",
+    "m0021_drop_tool_categories",
 ];
 
 struct PgMigration {

@@ -19,7 +19,6 @@ pub struct Model {
     #[sea_orm(unique)]
     pub name: String,
     pub description: String,
-    pub category_id: Option<String>,
     pub parameters_schema: Json<serde_json::Map<String, serde_json::Value>>,
     pub command: String,
     pub args_template: Option<String>,
@@ -34,21 +33,7 @@ pub struct Model {
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-pub enum Relation {
-    #[sea_orm(
-        belongs_to = "super::tool_category::Entity",
-        from = "Column::CategoryId",
-        to = "super::tool_category::Column::Id",
-        on_delete = "SetNull"
-    )]
-    Category,
-}
-
-impl Related<super::tool_category::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::Category.def()
-    }
-}
+pub enum Relation {}
 
 impl ActiveModelBehavior for ActiveModel {}
 
@@ -58,7 +43,6 @@ impl ActiveModelBehavior for ActiveModel {}
 pub struct CustomToolChangeset {
     pub name: Option<String>,
     pub description: Option<String>,
-    pub category_id: Option<Option<String>>,
     pub parameters_schema: Option<Json<serde_json::Map<String, serde_json::Value>>>,
     pub command: Option<String>,
     pub args_template: Option<Option<String>>,

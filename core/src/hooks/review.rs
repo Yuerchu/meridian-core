@@ -239,9 +239,7 @@ pub(crate) async fn run(state: Arc<SharedState>, job: ReviewJob) -> Result<Revie
 ///
 /// `context_limit` and `max_tokens` are cleared for the same reason the
 /// sub-agent runner clears them — they were set beside a different model — and
-/// `tool_preset_id` because a preset wins over an explicit list, which would
-/// hand write tools to an agent whose whole definition is that it cannot
-/// change anything.
+/// `enabled_tools` is replaced with the reviewer's read-only tool list.
 async fn effective_assistant(
     state: &SharedState,
     model: &str,
@@ -283,7 +281,6 @@ async fn effective_assistant(
         model_id: Some(model_id.to_string()),
         context_limit: 0,
         max_tokens: None,
-        tool_preset_id: None,
         enabled_tools: Some(crate::db::types::Json(
             tools.iter().map(|name| name.to_string()).collect(),
         )),

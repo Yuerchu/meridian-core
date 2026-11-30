@@ -1,7 +1,7 @@
 //! `assistants`: a persona, its default model and the knobs a turn reads.
 //!
-//! `enabled_tools` is a JSON list and decodes at the read; a preset, when one
-//! is set, wins over it (see `agent::turn_config`).
+//! `enabled_tools` is a JSON list and decodes at the read (see
+//! `agent::turn_config`).
 //!
 //! The entity exists ahead of the assistant ops, which still run on Diesel
 //! inside the plan-review barrier transactions: projects and the skill and
@@ -39,7 +39,6 @@ pub struct Model {
     pub enabled_tools: Option<Json<Vec<String>>>,
     pub thinking_enabled: SqlBool,
     pub thinking_budget: Option<i32>,
-    pub tool_preset_id: Option<String>,
     pub auto_compact_enabled: SqlBool,
     pub logical_model_id: Option<String>,
     pub deployment_id: Option<String>,
@@ -58,24 +57,11 @@ pub enum Relation {
         on_delete = "SetNull"
     )]
     Provider,
-    #[sea_orm(
-        belongs_to = "super::tool_preset::Entity",
-        from = "Column::ToolPresetId",
-        to = "super::tool_preset::Column::Id",
-        on_delete = "SetNull"
-    )]
-    ToolPreset,
 }
 
 impl Related<super::provider::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Provider.def()
-    }
-}
-
-impl Related<super::tool_preset::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::ToolPreset.def()
     }
 }
 
@@ -100,7 +86,6 @@ pub struct AssistantChangeset {
     pub enabled_tools: Option<Option<Json<Vec<String>>>>,
     pub thinking_enabled: Option<SqlBool>,
     pub thinking_budget: Option<Option<i32>>,
-    pub tool_preset_id: Option<Option<String>>,
     pub auto_compact_enabled: Option<SqlBool>,
     pub logical_model_id: Option<Option<String>>,
     pub deployment_id: Option<Option<String>>,

@@ -88,19 +88,16 @@ pub async fn delete(tx: &WriteTx, id: &str) -> Result<u64, DbErr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::entity::tool_category;
     use crate::db::sea::cap::Db;
-    use crate::db::sea::ops::tool_category as tool_category_ops;
     use crate::db::sea::{execute_for_tests, sea_test_db};
     use crate::db::types::Json;
     use crate::tools::Permission;
 
-    fn tool(id: &str, sort_order: i32, enabled: bool, category: Option<&str>) -> custom_tool::Model {
+    fn tool(id: &str, sort_order: i32, enabled: bool) -> custom_tool::Model {
         custom_tool::Model {
             id: id.to_owned(),
             name: id.to_owned(),
             description: "d".into(),
-            category_id: category.map(str::to_owned),
             parameters_schema: Json(serde_json::json!({"type": "object"}).as_object().unwrap().clone()),
             command: "echo".into(),
             args_template: Some("{{x}}".into()),
@@ -125,7 +122,7 @@ mod tests {
     #[tokio::test]
     async fn legacy_drafts_remain_editable_but_cannot_be_enabled() {
         let db = sea_test_db().await;
-        let mut legacy = tool("legacy", 0, false, None);
+        let mut legacy = tool("legacy", 0, false);
         legacy.execution = None;
         insert(&db, legacy).await;
         let changed = db
@@ -164,7 +161,7 @@ mod tests {
                     tx,
                     "legacy",
                     CustomToolChangeset {
-                        execution: Some(tool("safe", 0, true, None).execution),
+                        execution: Some(tool("safe", 0, true).execution),
                         is_enabled: Some(SqlBool::TRUE),
                         ..Default::default()
                     },
@@ -193,10 +190,10 @@ mod tests {
     #[tokio::test]
     async fn a_created_row_reads_back_and_lists_filter_and_sort() {
         let db = sea_test_db().await;
-        let written = tool("b", 1, true, None);
+        let written = tool("b", 1, true);
         assert_eq!(insert(&db, written.clone()).await, written);
-        insert(&db, tool("a", 2, false, None)).await;
-        insert(&db, tool("c", 0, true, None)).await;
+        insert(&db, tool("a", 2, false)).await;
+        insert(&db, tool("c", 0, true)).await;
 
         let all: Vec<_> = list(&db).await.unwrap().into_iter().map(|t| t.id).collect();
         assert_eq!(all, ["c", "b", "a"]);
@@ -207,7 +204,7 @@ mod tests {
     #[tokio::test]
     async fn an_update_writes_only_what_it_names() {
         let db = sea_test_db().await;
-        insert(&db, tool("t", 0, true, None)).await;
+        insert(&db, tool("t", 0, true)).await;
         let updated = db
             .write(async |tx| {
                 update(
@@ -228,37 +225,11 @@ mod tests {
         assert_eq!(updated.timeout_ms, Some(1000));
     }
 
-    /// The foreign key is `ON DELETE SET NULL`: losing a category leaves its
-    /// tools in place, uncategorised.
-    #[tokio::test]
-    async fn deleting_a_category_uncategorises_its_tools() {
-        let db = sea_test_db().await;
-        db.write(async |tx| {
-            tool_category_ops::create(
-                tx,
-                tool_category::Model {
-                    id: "cat".into(),
-                    name: "Cat".into(),
-                    description: None,
-                    icon: None,
-                    sort_order: 0,
-                    created_at: 1,
-                },
-            )
-            .await
-        })
-        .await
-        .unwrap();
-        insert(&db, tool("t", 0, true, Some("cat"))).await;
-        execute_for_tests(&db, "DELETE FROM tool_categories").await.unwrap();
-        assert_eq!(list(&db).await.unwrap()[0].category_id, None);
-    }
-
     #[tokio::test]
     async fn a_malformed_row_fails_the_read() {
         for (column, value) in [("parameters_schema", "'[]'"), ("permission", "'sometimes'")] {
             let db = sea_test_db().await;
-            insert(&db, tool("t", 0, true, None)).await;
+            insert(&db, tool("t", 0, true)).await;
             execute_for_tests(&db, &format!("UPDATE custom_tools SET {column} = {value}"))
                 .await
                 .unwrap();

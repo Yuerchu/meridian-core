@@ -410,6 +410,8 @@ pub(super) fn statements(name: &str, set: TableSet) -> Result<Vec<String>, DbErr
             ],
             set,
         ),
+        "m0020_drop_tool_presets" => raw(vec!["ALTER TABLE assistants DROP COLUMN tool_preset_id".into()], set),
+        "m0021_drop_tool_categories" => raw(vec!["ALTER TABLE custom_tools DROP COLUMN category_id".into()], set),
         other => return Err(DbErr::Migration(format!("unknown PostgreSQL migration {other}"))),
     };
     Ok(statements)

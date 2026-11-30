@@ -31,10 +31,6 @@ use crate::state::{AppSubAgentInboxes, ApprovalWaiters, PlanReviewWaiters, Voice
 use crate::util::now_ms;
 use crate::{agent, db, mcp, tools, turn};
 
-fn parse_tool_preset_names(preset_id: &str, json: &str) -> Result<Vec<String>, String> {
-    serde_json::from_str(json).map_err(|error| format!("tool preset `{preset_id}` has invalid `tool_names`: {error}"))
-}
-
 type ExtensionInitializer = Box<dyn FnOnce(&crate::agent::hooks::ServicesExtensions) + Send>;
 
 /// Builder for composing [`Services`] with custom extensions, global plugin
@@ -194,7 +190,6 @@ pub async fn bootstrap_with_secrets(
                     enabled_tools: None,
                     thinking_enabled: SqlBool::FALSE,
                     thinking_budget: None,
-                    tool_preset_id: None,
                     auto_compact_enabled: SqlBool::FALSE,
                     logical_model_id: None,
                     deployment_id: None,
@@ -305,8 +300,6 @@ pub async fn bootstrap_with_secrets(
         }
     }
 
-    seed_tool_catalog(&sea).await?;
-
     let redaction = Arc::new(crate::redaction::RedactionEngine::new());
     redaction.reload(&sea).await?;
 
@@ -404,136 +397,6 @@ pub async fn bootstrap_with_secrets(
     // it and a failed fetch leaves every stored price alone.
     crate::provider::models_dev::spawn_sync_loop(services.db.clone(), services.models_dev.clone());
     Ok(services)
-}
-
-/// The built-in tool categories and presets, and the repairs earlier seeds
-/// need.
-///
-/// Categories are seeded only into an empty table; presets per id, so an
-/// existing install picks up a preset added since. A single row that will not
-/// insert is skipped, as it always was. A preset that will not *decode* is not:
-/// it fails startup, because the repair below would otherwise have to guess
-/// what the list meant.
-async fn seed_tool_catalog(sea: &db::sea::cap::Db) -> Result<(), String> {
-    // pool-read-before-write: startup, before `Services` exists and before
-    // anything else can write; each seed is its own write so one row that will
-    // not insert is skipped rather than undoing the rest.
-    use crate::db::entity::{tool_category, tool_preset};
-    use crate::db::sea::ops;
-    use crate::db::types::{Json, SqlBool};
-
-    let unreadable = |error: sea_orm::DbErr| format!("could not read the tool presets: {error}");
-
-    // pool-read-before-write: startup, nothing else writes yet (see the top of this function).
-    if ops::tool_category::count(sea).await.unwrap_or(0) == 0 {
-        let now = now_ms();
-        let cats = [
-            ("cat_interaction", "Interaction", "User interaction tools", 0),
-            ("cat_filesystem", "Filesystem", "File and directory operations", 1),
-            ("cat_system", "System", "System and shell commands", 2),
-            ("cat_coding", "Coding", "Code analysis and editing", 3),
-        ];
-        for (id, name, desc, order) in cats {
-            let row = tool_category::Model {
-                id: id.into(),
-                name: name.into(),
-                description: Some(desc.into()),
-                icon: None,
-                sort_order: order,
-                created_at: now,
-            };
-            let _ = sea.write(async |tx| ops::tool_category::create(tx, row).await).await;
-        }
-    }
-
-    let now = now_ms();
-    let presets = [
-        (
-            "preset_coding",
-            "Coding Agent",
-            "All tools for coding tasks",
-            r#"["ask_user","update_todos","read_file","write_file","edit_file","apply_patch","run_command","list_directory","search_files","glob","read_app_logs"]"#,
-            0,
-        ),
-        (
-            "preset_research",
-            "Research",
-            "Minimal tools for research and reading",
-            r#"["ask_user","read_file","list_directory","search_files","glob","web_search","read_app_logs"]"#,
-            1,
-        ),
-        (
-            "preset_writing",
-            "Writing",
-            "Tools for writing and editing files",
-            r#"["ask_user","read_file","write_file","edit_file"]"#,
-            2,
-        ),
-    ];
-    // Seed per id (not only on an empty table) so existing installs
-    // pick up newly added built-in presets.
-    for (id, name, desc, tools_json, order) in presets {
-        // pool-read-before-write: startup, nothing else writes yet (see the top of this function).
-        if ops::tool_preset::get(sea, id).await.map_err(unreadable)?.is_some() {
-            continue;
-        }
-        let row = tool_preset::Model {
-            id: id.into(),
-            name: name.into(),
-            description: Some(desc.into()),
-            icon: None,
-            tool_names: Json(parse_tool_preset_names(id, tools_json)?),
-            is_builtin: SqlBool::TRUE,
-            sort_order: order,
-            created_at: now,
-            updated_at: now,
-        };
-        let _ = sea.write(async |tx| ops::tool_preset::create(tx, row).await).await;
-    }
-    // Repair presets from earlier seeds: "glob_files" never existed
-    // (real tool name is "glob"), the built-in Research preset
-    // gained web_search, and Coding gained update_todos.
-    // pool-read-before-write: startup, nothing else writes yet (see the top of this function).
-    for p in ops::tool_preset::list(sea).await.map_err(unreadable)? {
-        let builtin = p.is_builtin.get();
-        let mut names = p.tool_names.into_inner();
-        let mut changed = false;
-        for n in names.iter_mut() {
-            if n == "glob_files" {
-                *n = "glob".into();
-                changed = true;
-            }
-        }
-        if p.id == "preset_research" && builtin && !names.iter().any(|n| n == "web_search") {
-            names.push("web_search".into());
-            changed = true;
-        }
-        if p.id == "preset_coding" && builtin && !names.iter().any(|n| n == "update_todos") {
-            names.push("update_todos".into());
-            changed = true;
-        }
-        // Diagnosing a failure is useful in both, and this
-        // backfill is what reaches installs that already ran
-        // the seed above.
-        if matches!(p.id.as_str(), "preset_coding" | "preset_research")
-            && builtin
-            && !names.iter().any(|n| n == "read_app_logs")
-        {
-            names.push("read_app_logs".into());
-            changed = true;
-        }
-        if changed {
-            let changeset = tool_preset::ToolPresetChangeset {
-                tool_names: Some(Json(names)),
-                updated_at: Some(now),
-                ..Default::default()
-            };
-            let _ = sea
-                .write(async |tx| ops::tool_preset::update(tx, &p.id, changeset).await)
-                .await;
-        }
-    }
-    Ok(())
 }
 
 /// Repairs and housekeeping that need the migrated schema and have to happen
@@ -681,19 +544,6 @@ pub async fn reconnect_mcp(services: Services) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_tool_preset_names;
-
-    #[test]
-    fn tool_preset_names_require_an_array_of_strings() {
-        assert_eq!(
-            parse_tool_preset_names("preset", r#"["read_file","glob"]"#).unwrap(),
-            ["read_file", "glob"]
-        );
-        assert!(parse_tool_preset_names("preset", "{").is_err());
-        assert!(parse_tool_preset_names("preset", r#"{"tool":"read_file"}"#).is_err());
-        assert!(parse_tool_preset_names("preset", r#"["read_file",1]"#).is_err());
-    }
-
     /// A crash leaves a turn marked running and a follow-up queued behind it.
     /// The next start must hold that queue before anything can deliver it: the
     /// follow-up was written against a turn that never finished. This goes

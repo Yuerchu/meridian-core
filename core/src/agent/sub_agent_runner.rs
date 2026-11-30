@@ -646,7 +646,7 @@ pub fn derive_child_character(
 /// Adjust the parent assistant row for a delegated run.
 ///
 /// Clears parent-model-specific `context_limit` and `max_tokens`. For `Explore`,
-/// clears `tool_preset_id` and `enabled_tools` so [`CharacterAssembly::derive_explore_readonly`]
+/// clears `enabled_tools` so [`CharacterAssembly::derive_explore_readonly`]
 /// is the sole structural authority over read-only capabilities (including any
 /// `Always`-approved MCP tools inherited from the parent).
 pub fn effective_assistant(
@@ -663,7 +663,6 @@ pub fn effective_assistant(
         ..base
     };
     if kind == SubAgentKind::Explore {
-        a.tool_preset_id = None;
         a.enabled_tools = None;
     }
     a
@@ -818,7 +817,7 @@ mod tests {
         }
     }
 
-    fn parent(preset: Option<&str>, enabled: Option<&str>) -> assistant::Model {
+    fn parent(enabled: Option<&str>) -> assistant::Model {
         assistant::Model {
             id: "a1".into(),
             name: "A".into(),
@@ -839,7 +838,6 @@ mod tests {
             enabled_tools: enabled.map(|json| crate::db::types::Json::decode(json).unwrap()),
             thinking_enabled: crate::db::types::SqlBool::FALSE,
             thinking_budget: None,
-            tool_preset_id: preset.map(str::to_string),
             auto_compact_enabled: crate::db::types::SqlBool::FALSE,
             cache_ttl: None,
             cache_expiry_policy: crate::agent::cache_warmer::CacheExpiryPolicy::Compact,
@@ -935,7 +933,7 @@ mod tests {
     #[test]
     fn the_parents_window_and_allowance_do_not_follow_the_child() {
         let child = effective_assistant(
-            parent(None, None),
+            parent(None),
             SubAgentKind::Agent,
             Some("p2".into()),
             Some("small-model".into()),
@@ -959,12 +957,11 @@ mod tests {
     async fn explore_derives_readonly_and_always_mcp_tools_dynamically_from_parent() {
         let parent_char = parent_character_with_mcps();
         let child = effective_assistant(
-            parent(Some("a-preset-with-writes"), None),
+            parent(Some(r#"["write_file","run_command"]"#)),
             SubAgentKind::Explore,
             None,
             None,
         );
-        assert_eq!(child.tool_preset_id, None);
         assert_eq!(child.enabled_tools, None);
 
         let cfg = resolve_child(&parent_char, child, SubAgentKind::Explore).await;
@@ -1004,7 +1001,7 @@ mod tests {
     #[tokio::test]
     async fn working_agent_inherits_mcps_and_writes_while_stripping_recursion_and_ui() {
         let parent_char = parent_character_with_mcps();
-        let child = effective_assistant(parent(None, None), SubAgentKind::Agent, None, None);
+        let child = effective_assistant(parent(None), SubAgentKind::Agent, None, None);
         assert!(child.enabled_tools.is_none());
 
         let cfg = resolve_child(&parent_char, child, SubAgentKind::Agent).await;

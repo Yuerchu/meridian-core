@@ -34,6 +34,8 @@ pub mod m0016_generalize_channel_sources;
 pub mod m0017_mcp_tool_policies;
 pub mod m0018_dream_memory;
 pub mod m0019_turn_sequence;
+pub mod m0020_drop_tool_presets;
+pub mod m0021_drop_tool_categories;
 #[cfg(feature = "postgres")]
 pub mod pg;
 #[cfg(feature = "postgres")]
@@ -71,6 +73,8 @@ impl MigratorTrait for Migrator {
             Box::new(M0017McpToolPolicies),
             Box::new(M0018DreamMemory),
             Box::new(M0019TurnSequence),
+            Box::new(M0020DropToolPresets),
+            Box::new(M0021DropToolCategories),
         ]
     }
 }
@@ -136,6 +140,8 @@ pub fn sqlite_statements() -> Vec<String> {
     all.extend(m0017_mcp_tool_policies::sqlite_statements());
     all.extend(m0018_dream_memory::sqlite_statements());
     all.extend(m0019_turn_sequence::sqlite_statements());
+    all.extend(m0020_drop_tool_presets::sqlite_statements());
+    all.extend(m0021_drop_tool_categories::sqlite_statements());
     all
 }
 
@@ -717,6 +723,163 @@ impl MigrationTrait for M0019TurnSequence {
         }
         for statement in m0019_turn_sequence::sqlite_statements() {
             conn.execute_unprepared(&statement).await?;
+        }
+        Ok(())
+    }
+}
+
+pub struct M0020DropToolPresets;
+
+impl MigrationName for M0020DropToolPresets {
+    fn name(&self) -> &str {
+        "m0020_drop_tool_presets"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0020DropToolPresets {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        if conn.get_database_backend() != DbBackend::Sqlite {
+            return Err(DbErr::Migration(
+                "m0020_drop_tool_presets rebuilds assistants on SQLite; PostgreSQL drops tool_preset_id in place"
+                    .into(),
+            ));
+        }
+        let on = conn
+            .query_one_raw(sea_orm::Statement::from_string(
+                DbBackend::Sqlite,
+                "PRAGMA foreign_keys",
+            ))
+            .await?
+            .map(|row| row.try_get_by_index::<i64>(0))
+            .transpose()?
+            .unwrap_or(0);
+        if on != 0 {
+            return Err(DbErr::Migration(
+                "m0020_drop_tool_presets must run with foreign keys off; dropping assistants would cascade into its dependents"
+                    .into(),
+            ));
+        }
+        async fn assistant_count(c: &impl ConnectionTrait) -> Result<i64, DbErr> {
+            c.query_one_raw(sea_orm::Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT count(*) FROM \"assistants\"",
+            ))
+            .await?
+            .map(|row| row.try_get_by_index::<i64>(0))
+            .transpose()
+            .map(|v| v.unwrap_or(0))
+        }
+        let count_before = assistant_count(conn).await?;
+        let mut violations_before = Vec::with_capacity(m0020_drop_tool_presets::CHECKED_TABLES.len());
+        for table in m0020_drop_tool_presets::CHECKED_TABLES {
+            let rows = conn
+                .query_all_raw(sea_orm::Statement::from_string(
+                    DbBackend::Sqlite,
+                    format!("PRAGMA foreign_key_check(\"{table}\")"),
+                ))
+                .await?;
+            let mut onto_assistants = 0usize;
+            for row in rows {
+                if row.try_get_by_index::<String>(2)? == "assistants" {
+                    onto_assistants += 1;
+                }
+            }
+            violations_before.push(onto_assistants);
+        }
+        for statement in m0020_drop_tool_presets::sqlite_statements() {
+            conn.execute_unprepared(&statement).await?;
+        }
+        let count_after = assistant_count(conn).await?;
+        if count_after != count_before {
+            return Err(DbErr::Migration(format!(
+                "m0020_drop_tool_presets changed assistant row count from {count_before} to {count_after}"
+            )));
+        }
+        for (table, before) in m0020_drop_tool_presets::CHECKED_TABLES.iter().zip(violations_before) {
+            let rows = conn
+                .query_all_raw(sea_orm::Statement::from_string(
+                    DbBackend::Sqlite,
+                    format!("PRAGMA foreign_key_check(\"{table}\")"),
+                ))
+                .await?;
+            let mut onto_assistants = 0usize;
+            for row in rows {
+                if row.try_get_by_index::<String>(2)? == "assistants" {
+                    onto_assistants += 1;
+                }
+            }
+            if onto_assistants > before {
+                return Err(DbErr::Migration(format!(
+                    "m0020_drop_tool_presets introduced {} broken reference(s) from {table} to assistants",
+                    onto_assistants - before
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct M0021DropToolCategories;
+
+impl MigrationName for M0021DropToolCategories {
+    fn name(&self) -> &str {
+        "m0021_drop_tool_categories"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0021DropToolCategories {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        if conn.get_database_backend() != DbBackend::Sqlite {
+            return Err(DbErr::Migration(
+                "m0021_drop_tool_categories rebuilds custom_tools on SQLite; PostgreSQL drops category_id in place"
+                    .into(),
+            ));
+        }
+        let on = conn
+            .query_one_raw(sea_orm::Statement::from_string(
+                DbBackend::Sqlite,
+                "PRAGMA foreign_keys",
+            ))
+            .await?
+            .map(|row| row.try_get_by_index::<i64>(0))
+            .transpose()?
+            .unwrap_or(0);
+        if on != 0 {
+            return Err(DbErr::Migration(
+                "m0021_drop_tool_categories must run with foreign keys off".into(),
+            ));
+        }
+        async fn custom_tool_count(c: &impl ConnectionTrait) -> Result<i64, DbErr> {
+            c.query_one_raw(sea_orm::Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT count(*) FROM \"custom_tools\"",
+            ))
+            .await?
+            .map(|row| row.try_get_by_index::<i64>(0))
+            .transpose()
+            .map(|v| v.unwrap_or(0))
+        }
+        let count_before = custom_tool_count(conn).await?;
+        for statement in m0021_drop_tool_categories::sqlite_statements() {
+            conn.execute_unprepared(&statement).await?;
+        }
+        let count_after = custom_tool_count(conn).await?;
+        if count_after != count_before {
+            return Err(DbErr::Migration(format!(
+                "m0021_drop_tool_categories changed custom_tools row count from {count_before} to {count_after}"
+            )));
         }
         Ok(())
     }
