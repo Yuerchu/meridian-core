@@ -63,6 +63,18 @@
       "options": [],
       "visible_when_protocol": ["gemini_generate_content"],
       "visible_when_auth": ["api_key"]
+    },
+    {
+      "key": "interactions.store",
+      "label": "Store Interactions on Server (previous_interaction_id)",
+      "kind": "boolean",
+      "required": false,
+      "secret": false,
+      "default_value": "false",
+      "placeholder": null,
+      "options": [],
+      "visible_when_protocol": ["gemini_interactions"],
+      "visible_when_auth": ["api_key", "vertex_service_account"]
     }
   ],
   "models_dev": {

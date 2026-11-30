@@ -33,6 +33,11 @@ const DEFAULT_INTERACTIONS_SUFFIX: &str = "/v1beta1/locations/global/interaction
 pub struct GoogleInteractionsProvider {
     endpoint: String,
     auth: GoogleInteractionsAuth,
+    /// Opt-in server-side interaction persistence (`store: true` +
+    /// `previous_interaction_id`). Defaults to `false`.
+    store_enabled: bool,
+    /// Local provider row ID scoping stored `interaction_id` anchors.
+    provider_id: Option<String>,
 }
 
 enum GoogleInteractionsAuth {
@@ -45,6 +50,8 @@ impl GoogleInteractionsProvider {
         Self {
             endpoint: interactions_endpoint(base_url),
             auth: GoogleInteractionsAuth::ApiKey(api_key.to_string()),
+            store_enabled: false,
+            provider_id: None,
         }
     }
 
@@ -54,9 +61,26 @@ impl GoogleInteractionsProvider {
         Ok(Self {
             endpoint,
             auth: GoogleInteractionsAuth::VertexServiceAccount(auth),
+            store_enabled: false,
+            provider_id: None,
         })
     }
 
+    pub fn with_server_store(mut self, enabled: bool) -> Self {
+        self.store_enabled = enabled;
+        self
+    }
+
+    pub fn with_provider_id(mut self, provider_id: Option<String>) -> Self {
+        self.provider_id = provider_id.filter(|id| !id.is_empty());
+        self
+    }
+
+    fn effective_store(&self, params: &ChatParams) -> bool {
+        self.store_enabled && params.allow_server_store
+    }
+
+    #[cfg(test)]
     fn build_request(
         &self,
         messages: &[ChatMessage],
@@ -64,15 +88,48 @@ impl GoogleInteractionsProvider {
         params: &ChatParams,
         stream: bool,
     ) -> Result<Request, ProviderError> {
+        self.build_request_with_chain(messages, tools, params, stream, true)
+            .map(|(req, _)| req)
+    }
+
+    fn build_request_with_chain(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[ToolDefinition]>,
+        params: &ChatParams,
+        stream: bool,
+        allow_previous_interaction_id: bool,
+    ) -> Result<(Request, bool), ProviderError> {
         let model = params.model.strip_prefix("models/").unwrap_or(&params.model);
-        let (system, input) = serialize_input(messages, model)?;
+        let store = self.effective_store(params);
+        let chain_anchor = if store && allow_previous_interaction_id {
+            find_previous_interaction_anchor(messages, self.provider_id.as_deref())
+        } else {
+            None
+        };
+        let (system, input, previous_interaction_id) = if let Some((anchor_idx, prev_id)) = chain_anchor {
+            let system = collect_system_instruction(messages);
+            let (_, delta_input) = serialize_input(&messages[anchor_idx + 1..], model)?;
+            if delta_input.is_empty() {
+                let (full_system, full_input) = serialize_input(messages, model)?;
+                (full_system, full_input, None)
+            } else {
+                (system, delta_input, Some(prev_id))
+            }
+        } else {
+            let (full_system, full_input) = serialize_input(messages, model)?;
+            (full_system, full_input, None)
+        };
         let mut body = Map::new();
         body.insert("model".into(), json!(model));
         body.insert("input".into(), Value::Array(input));
         body.insert("stream".into(), Value::Bool(stream));
-        // Meridian persists the canonical history. Keeping a second copy in
-        // Vertex would make retention and replay semantics diverge.
-        body.insert("store".into(), Value::Bool(false));
+        body.insert("store".into(), Value::Bool(store));
+        if let Some(prev_id) = previous_interaction_id {
+            body.insert("previous_interaction_id".into(), json!(prev_id));
+        }
+        // Per Google Interactions docs, `system_instruction` and `tools` are
+        // interaction-scoped and must be re-sent on chained turns.
         if !system.is_empty() {
             body.insert("system_instruction".into(), json!(system));
         }
@@ -131,17 +188,19 @@ impl GoogleInteractionsProvider {
 
         let mut request = Request::new(http::Method::POST, self.endpoint.clone());
         request.body = Some(RequestBody::Json(Value::Object(body)));
-        Ok(request)
+        Ok((request, previous_interaction_id.is_some()))
     }
 
-    async fn authenticated_request(
+    async fn authenticated_request_with_chain(
         &self,
         messages: &[ChatMessage],
         tools: Option<&[ToolDefinition]>,
         params: &ChatParams,
         stream: bool,
-    ) -> Result<Request, ProviderError> {
-        let mut request = self.build_request(messages, tools, params, stream)?;
+        allow_previous_interaction_id: bool,
+    ) -> Result<(Request, bool), ProviderError> {
+        let (mut request, used_prev) =
+            self.build_request_with_chain(messages, tools, params, stream, allow_previous_interaction_id)?;
         match &self.auth {
             GoogleInteractionsAuth::ApiKey(api_key) => {
                 request
@@ -152,7 +211,7 @@ impl GoogleInteractionsProvider {
                 vertex_auth.apply_bearer(&mut request).await?;
             }
         }
-        Ok(request)
+        Ok((request, used_prev))
     }
 }
 
@@ -207,6 +266,50 @@ fn interactions_endpoint(base_url: &str) -> String {
         return format!("{base}/interactions");
     }
     format!("{base}{DEFAULT_INTERACTIONS_SUFFIX}")
+}
+
+fn collect_system_instruction(messages: &[ChatMessage]) -> String {
+    messages
+        .iter()
+        .filter(|message| message.role == "system")
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn find_previous_interaction_anchor<'a>(
+    messages: &'a [ChatMessage],
+    provider_id: Option<&str>,
+) -> Option<(usize, &'a str)> {
+    let mut last_assistant_idx = None;
+    for (idx, msg) in messages.iter().enumerate().rev() {
+        if msg.role == "compaction" {
+            return None;
+        }
+        if msg.role == "assistant" {
+            last_assistant_idx = Some(idx);
+            break;
+        }
+    }
+    let anchor_idx = last_assistant_idx?;
+    let prev_id = messages[anchor_idx]
+        .provider_state
+        .as_ref()?
+        .google_interaction_id_for(provider_id)?;
+    let has_delta = messages[anchor_idx + 1..].iter().any(|m| m.role != "system");
+    has_delta.then_some((anchor_idx, prev_id))
+}
+
+fn is_previous_interaction_not_found(err: &meridian_provider_sdk::client::TransportError) -> bool {
+    let meridian_provider_sdk::client::TransportError::Http { status, body, .. } = err else {
+        return false;
+    };
+    let code = status.as_u16();
+    if !matches!(code, 400 | 404) {
+        return false;
+    }
+    let lower = body.as_deref().unwrap_or_default().to_ascii_lowercase();
+    lower.contains("previous_interaction_id") || (lower.contains("interaction") && lower.contains("not found"))
 }
 
 fn serialize_input(messages: &[ChatMessage], model: &str) -> Result<(String, Vec<Value>), ProviderError> {
@@ -405,6 +508,9 @@ impl InteractionUsage {
 #[derive(Debug, Default)]
 struct InteractionParseState {
     model: String,
+    capture_stored_id: bool,
+    provider_id: Option<String>,
+    interaction_id: Option<String>,
     message_started: bool,
     response_model_emitted: bool,
     current_step: Option<String>,
@@ -835,17 +941,21 @@ fn normalise_interaction_stop_reason(interaction: Option<&Value>) -> String {
 fn parse_event(value: Value, state: &mut InteractionParseState) -> Vec<StreamEvent> {
     let mut events = Vec::new();
     let event_type = value.get("event_type").and_then(Value::as_str).unwrap_or_default();
-    if !state.message_started
-        && let Some(id) = value
-            .get("interaction")
-            .and_then(|interaction| interaction.get("id"))
-            .and_then(Value::as_str)
-            .or_else(|| value.get("interaction_id").and_then(Value::as_str))
+    if let Some(id) = value
+        .get("interaction")
+        .and_then(|interaction| interaction.get("id"))
+        .and_then(Value::as_str)
+        .or_else(|| value.get("interaction_id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
     {
-        events.push(StreamEvent::MessageStart {
-            message_id: id.to_string(),
-        });
-        state.message_started = true;
+        state.interaction_id = Some(id.to_string());
+        if !state.message_started {
+            events.push(StreamEvent::MessageStart {
+                message_id: id.to_string(),
+            });
+            state.message_started = true;
+        }
     }
     if !state.response_model_emitted
         && let Some(model) = value
@@ -1054,11 +1164,29 @@ fn parse_event(value: Value, state: &mut InteractionParseState) -> Vec<StreamEve
             state.current_step = None;
         }
         "interaction.completed" => {
-            let reason = normalise_interaction_stop_reason(value.get("interaction"));
+            let interaction = value.get("interaction");
+            let stored_ok = interaction.and_then(|ix| ix.get("store")).and_then(Value::as_bool) != Some(false);
+            let completed_ok = interaction
+                .and_then(|ix| ix.get("status"))
+                .and_then(Value::as_str)
+                .is_none_or(|status| status == "completed");
+            if state.capture_stored_id
+                && stored_ok
+                && completed_ok
+                && !state.model.is_empty()
+                && let Some(id) = state.interaction_id.as_ref()
+            {
+                events.push(StreamEvent::ProviderStateUpdate {
+                    update: ProviderStateUpdate::GoogleInteractionStoredId {
+                        model: state.model.clone(),
+                        interaction_id: id.clone(),
+                        provider_id: state.provider_id.clone(),
+                    },
+                });
+            }
+            let reason = normalise_interaction_stop_reason(interaction);
             if let Some(usage) = parse_usage(
-                value
-                    .get("interaction")
-                    .and_then(|interaction| interaction.get("usage")),
+                interaction.and_then(|interaction| interaction.get("usage")),
                 Some(state.server_tool_calls),
             ) {
                 events.push(StreamEvent::UsageUpdate { usage: usage.clone() });
@@ -1107,7 +1235,17 @@ fn parse_event(value: Value, state: &mut InteractionParseState) -> Vec<StreamEve
     events
 }
 
+#[cfg(test)]
 fn parse_response(value: Value, model: &str) -> Result<AgentResponse, ProviderError> {
+    parse_response_with_store(value, model, false, None)
+}
+
+fn parse_response_with_store(
+    value: Value,
+    model: &str,
+    capture_stored_id: bool,
+    provider_id: Option<&str>,
+) -> Result<AgentResponse, ProviderError> {
     if matches!(
         value.get("status").and_then(Value::as_str),
         Some("failed" | "cancelled")
@@ -1184,6 +1322,27 @@ fn parse_response(value: Value, model: &str) -> Result<AgentResponse, ProviderEr
             }
         }
     }
+    if capture_stored_id
+        && value.get("store").and_then(Value::as_bool) != Some(false)
+        && value
+            .get("status")
+            .and_then(Value::as_str)
+            .is_none_or(|status| status == "completed")
+        && !model.is_empty()
+        && let Some(id) = value
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    {
+        state
+            .apply(ProviderStateUpdate::GoogleInteractionStoredId {
+                model: model.to_string(),
+                interaction_id: id.to_string(),
+                provider_id: provider_id.map(str::to_string),
+            })
+            .map_err(ProviderError::Parse)?;
+    }
     let usage = parse_usage(value.get("usage"), Some(server_tool_calls));
     Ok(AgentResponse {
         text,
@@ -1207,10 +1366,23 @@ impl ChatProvider for GoogleInteractionsProvider {
         params: ChatParams,
     ) -> Result<ChatStream, ProviderError> {
         let transport = ReqwestTransport::shared();
-        let request = self
-            .authenticated_request(&messages, Some(&tools), &params, true)
+        let (request, used_prev) = self
+            .authenticated_request_with_chain(&messages, Some(&tools), &params, true, true)
             .await?;
-        let response = transport.stream(request).await?;
+        let response = match transport.stream(request).await {
+            Ok(response) => response,
+            Err(err) if used_prev && is_previous_interaction_not_found(&err) => {
+                tracing::warn!(
+                    error = %err,
+                    "upstream rejected previous_interaction_id (expired or missing); retrying once with full history"
+                );
+                let (fallback_req, _) = self
+                    .authenticated_request_with_chain(&messages, Some(&tools), &params, true, false)
+                    .await?;
+                transport.stream(fallback_req).await?
+            }
+            Err(err) => return Err(err.into()),
+        };
         let model = params
             .model
             .strip_prefix("models/")
@@ -1218,6 +1390,8 @@ impl ChatProvider for GoogleInteractionsProvider {
             .to_string();
         let mut parse_state = InteractionParseState {
             model,
+            capture_stored_id: self.effective_store(&params),
+            provider_id: self.provider_id.clone(),
             ..Default::default()
         };
         let stream = response
@@ -1251,16 +1425,34 @@ impl ChatProvider for GoogleInteractionsProvider {
         params: ChatParams,
     ) -> Result<AgentResponse, ProviderError> {
         let transport = ReqwestTransport::shared();
-        let request = self
-            .authenticated_request(&messages, Some(&tools), &params, false)
+        let (request, used_prev) = self
+            .authenticated_request_with_chain(&messages, Some(&tools), &params, false, true)
             .await?;
-        let response = transport.execute(request).await?;
+        let response = match transport.execute(request).await {
+            Ok(response) => response,
+            Err(err) if used_prev && is_previous_interaction_not_found(&err) => {
+                tracing::warn!(
+                    error = %err,
+                    "upstream rejected previous_interaction_id (expired or missing); retrying once with full history"
+                );
+                let (fallback_req, _) = self
+                    .authenticated_request_with_chain(&messages, Some(&tools), &params, false, false)
+                    .await?;
+                transport.execute(fallback_req).await?
+            }
+            Err(err) => return Err(err.into()),
+        };
         let value: Value = serde_json::from_slice(&response.body).map_err(|error| {
             embedded_upstream_error(&response.body)
                 .map(ProviderError::Upstream)
                 .unwrap_or_else(|| ProviderError::Parse(error.to_string()))
         })?;
-        parse_response(value, &params.model)
+        parse_response_with_store(
+            value,
+            &params.model,
+            self.effective_store(&params),
+            self.provider_id.as_deref(),
+        )
     }
 }
 
@@ -1923,5 +2115,74 @@ mod tests {
         assert!(wire_tools[1].get("defer_loading").is_none());
         assert_eq!(wire_tools[2]["name"], "mcp__luckin__order_coffee");
         assert_eq!(wire_tools[2]["defer_loading"], json!(true));
+    }
+
+    #[test]
+    fn store_enabled_sends_previous_interaction_id_delta_and_resends_system_and_tools() {
+        let provider = GoogleInteractionsProvider::new("https://aiplatform.googleapis.com", "k")
+            .with_server_store(true)
+            .with_provider_id(Some("prov-google".into()));
+
+        let mut acc = ProviderStateAccumulator::default();
+        acc.apply(ProviderStateUpdate::GoogleInteractionStoredId {
+            model: "gemini-3.8-flash".into(),
+            interaction_id: "ix_turn_1".into(),
+            provider_id: Some("prov-google".into()),
+        })
+        .unwrap();
+        let mut assistant = ChatMessage::assistant("first answer");
+        assistant.provider_state = acc.finish();
+
+        let tool = ToolDefinition {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters: json!({"type": "object", "properties": {}}),
+        };
+        let params = ChatParams {
+            model: "gemini-3.8-flash".into(),
+            allow_server_store: true,
+            ..Default::default()
+        };
+        let req = provider
+            .build_request(
+                &[
+                    ChatMessage {
+                        role: "system".into(),
+                        ..ChatMessage::user("Be concise.")
+                    },
+                    ChatMessage::user("first"),
+                    assistant,
+                    ChatMessage::user("second"),
+                ],
+                Some(&[tool]),
+                &params,
+                true,
+            )
+            .unwrap();
+        let RequestBody::Json(body) = req.body.unwrap() else {
+            panic!("json body");
+        };
+        assert_eq!(body["store"], json!(true));
+        assert_eq!(body["previous_interaction_id"], json!("ix_turn_1"));
+        assert_eq!(body["system_instruction"], json!("Be concise."));
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["type"], json!("user_input"));
+
+        // Side request without `allow_server_store` forces `store: false` and full input.
+        let side_params = ChatParams {
+            model: "gemini-3.8-flash".into(),
+            allow_server_store: false,
+            ..Default::default()
+        };
+        let side_req = provider
+            .build_request(&[ChatMessage::user("summarize")], None, &side_params, false)
+            .unwrap();
+        let RequestBody::Json(side_body) = side_req.body.unwrap() else {
+            panic!("json body");
+        };
+        assert_eq!(side_body["store"], json!(false));
+        assert!(side_body.get("previous_interaction_id").is_none());
     }
 }

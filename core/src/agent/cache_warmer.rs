@@ -224,6 +224,7 @@ impl WarmSeed {
     pub(crate) async fn warm_once(&self, snapshot: WarmSnapshot) -> Result<(), String> {
         let params = ChatParams {
             max_tokens: Some(1),
+            allow_server_store: false,
             ..snapshot.params
         };
         let response = self

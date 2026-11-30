@@ -4095,6 +4095,7 @@ mod tests {
                     block_json:
                         r#"{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"x"}}"#
                             .into(),
+                    provider_id: None,
                 },
             },
             StreamEvent::Stop {

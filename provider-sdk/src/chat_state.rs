@@ -13,12 +13,12 @@ pub const GOOGLE_INTERACTIONS_PROTOCOL: &str = "google_interactions";
 /// has to travel with the next request. A provider that stores its own responses
 /// produces none of this.
 pub const CODEX_RESPONSES_PROTOCOL: &str = "codex_responses";
-/// The Responses API reached as an ordinary API, where the upstream stores the
-/// response itself.
+/// The Responses API reached as an ordinary API (OpenAI, xAI, DeepSeek, etc.).
 ///
-/// Nothing replayable comes back from it — that is what
-/// [`CODEX_RESPONSES_PROTOCOL`] is for — but an assistant message still carries
-/// a phase, and that has to travel with the row.
+/// Supports both stateless `store: false` turns (carrying encrypted reasoning
+/// items when requested) and opt-in stateful `store: true` turns (carrying the
+/// upstream `response_id` for `previous_response_id` chaining), plus optional
+/// assistant message `phase`.
 pub const RESPONSES_PROTOCOL: &str = "responses";
 
 /// Provider-owned continuation state attached to one assistant message.
@@ -47,8 +47,15 @@ pub enum ProviderStatePayload {
     /// Raw model-generated Interactions steps, including thought summaries,
     /// function calls and provider-tool calls/results. The API's stateless
     /// replay contract requires these steps in their original order.
+    ///
+    /// When the provider enables `store: true`, `interaction_id` records the
+    /// completed upstream interaction ID for `previous_interaction_id` chaining
+    /// (scoped to `provider_id`), while `steps` remain available for fallback
+    /// replay if the server-side retention window expires or `store` is turned off.
     GoogleInteractionsSteps {
         steps: Vec<GoogleInteractionStep>,
+        interaction_id: Option<String>,
+        provider_id: Option<String>,
     },
     /// The signature alone, from before whole blocks were kept. Still read for
     /// rows written then; nothing writes it any more.
@@ -65,6 +72,10 @@ pub enum ProviderStatePayload {
     /// survive the round trip without anyone here having heard of it.
     AnthropicContentBlocks {
         blocks: Vec<AnthropicContentBlock>,
+        /// Local provider row ID that produced these signed/opaque blocks,
+        /// preventing cross-provider replay when two providers serve the same
+        /// model name. `None` on legacy rows written before this existed.
+        provider_id: Option<String>,
     },
     /// Reasoning items alone, from before an assistant message's phase had
     /// anywhere to live. Still read for rows written then; nothing writes it
@@ -73,20 +84,24 @@ pub enum ProviderStatePayload {
         items: Vec<CodexReasoningItem>,
     },
     /// What one Responses-API assistant turn has to hand back on the next
-    /// request: the reasoning items a `store: false` turn produced, and the
-    /// phase its message carried.
+    /// request: the reasoning items a `store: false` turn produced, the phase
+    /// its message carried, and (when `store: true` is opted in) the completed
+    /// upstream `response_id` for `previous_response_id` chaining.
     ///
-    /// The two live in one payload because a single turn produces both and
-    /// [`ProviderStateAccumulator`] holds exactly one — two payload kinds in
-    /// one response is the "mixed incompatible" error, which is right for two
-    /// *vendors* and wrong for two facts about the same reply.
+    /// These live in one payload because a single turn can produce multiple
+    /// facts and [`ProviderStateAccumulator`] holds exactly one payload.
     ResponsesTurn {
         /// Whole items, opaque and encrypted. See [`CodexReasoningItem`].
-        /// Empty on the ordinary Responses API, which stores its own.
         reasoning: Vec<CodexReasoningItem>,
         /// `None` means the upstream did not say, which is not the same as
         /// either label — see [`ResponseMessagePhase`].
         phase: Option<ResponseMessagePhase>,
+        /// Upstream `resp_...` ID returned on `response.completed` when
+        /// `store: true` was honoured by the server. Never set on Codex.
+        response_id: Option<String>,
+        /// Local provider row ID that produced `response_id`, preventing
+        /// cross-provider or cross-account `previous_response_id` chaining.
+        provider_id: Option<String>,
     },
 }
 
@@ -225,6 +240,10 @@ struct StoredResponsesTurnPayload {
     /// nothing is the same shape as a row from before this existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     phase: Option<StoredResponseMessagePhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    response_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
@@ -238,6 +257,8 @@ enum StoredResponseMessagePhase {
 #[serde(deny_unknown_fields)]
 struct StoredAnthropicContentBlocksPayload {
     blocks: Vec<StoredAnthropicContentBlock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -265,6 +286,10 @@ struct StoredGoogleThoughtSignaturesPayload {
 #[serde(deny_unknown_fields)]
 struct StoredGoogleInteractionsStepsPayload {
     steps: Vec<StoredGoogleInteractionStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interaction_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -361,6 +386,7 @@ pub enum ProviderStateUpdate {
         model: String,
         position: usize,
         block_json: String,
+        provider_id: Option<String>,
     },
     /// A whole reasoning item, not a delta — the Responses API sends it complete
     /// on `response.output_item.done`, so there is nothing to accumulate.
@@ -369,14 +395,33 @@ pub enum ProviderStateUpdate {
         position: usize,
         item_json: String,
     },
+    /// A whole reasoning item from an ordinary `store: false` Responses API
+    /// turn (OpenAI / xAI), tagged with its vendor and protocol.
+    ResponsesReasoningItem {
+        vendor: String,
+        protocol: String,
+        model: String,
+        position: usize,
+        item_json: String,
+    },
     /// The phase off a completed `message` output item.
     ///
-    /// Carries its protocol because the same adapter speaks both: the Codex
-    /// shape stores reasoning beside this, the ordinary API stores only this.
+    /// Carries its vendor and protocol because the same Responses adapter
+    /// serves OpenAI, xAI, and DeepSeek as well as Codex.
     ResponsesMessagePhase {
+        vendor: String,
         protocol: String,
         model: String,
         phase: ResponseMessagePhase,
+    },
+    /// The completed response ID (`resp_...`) persisted on the upstream server
+    /// when `store: true` was requested and honoured.
+    ResponsesStoredId {
+        vendor: String,
+        protocol: String,
+        model: String,
+        response_id: String,
+        provider_id: Option<String>,
     },
     GoogleThoughtSignatureDelta {
         protocol: String,
@@ -388,6 +433,13 @@ pub enum ProviderStateUpdate {
         model: String,
         position: usize,
         step_json: String,
+    },
+    /// The completed interaction ID persisted on Google's servers when
+    /// `store: true` was requested and honoured.
+    GoogleInteractionStoredId {
+        model: String,
+        interaction_id: String,
+        provider_id: Option<String>,
     },
 }
 
@@ -420,12 +472,53 @@ impl ProviderState {
     /// like the signature: a thinking block signed by one model is rejected
     /// by another, and a server tool's result belongs to the turn that ran it.
     pub fn anthropic_blocks_for(&self, model: &str) -> Option<&[AnthropicContentBlock]> {
+        self.anthropic_blocks_for_provider(model, None)
+    }
+
+    /// Model- and provider-scoped lookup for Anthropic content blocks.
+    ///
+    /// If both the stored state and the caller carry a `provider_id`, they must
+    /// match — preventing signed blocks from one endpoint/account from being
+    /// replayed to a different deployment serving the same model name. Legacy
+    /// rows whose `provider_id` is `None` remain replayable to their model.
+    pub fn anthropic_blocks_for_provider(
+        &self,
+        model: &str,
+        provider_id: Option<&str>,
+    ) -> Option<&[AnthropicContentBlock]> {
         if self.producer.vendor != "anthropic" || self.producer.protocol != "messages" || self.producer.model != model {
             return None;
         }
         match &self.payload {
-            ProviderStatePayload::AnthropicContentBlocks { blocks } => Some(blocks),
+            ProviderStatePayload::AnthropicContentBlocks {
+                blocks,
+                provider_id: stored_provider,
+            } => {
+                if let (Some(stored), Some(current)) = (stored_provider.as_deref(), provider_id)
+                    && stored != current
+                {
+                    return None;
+                }
+                Some(blocks)
+            }
             _ => None,
+        }
+    }
+
+    /// Whether this state carries cryptographically prefix-bound thinking
+    /// blocks (Anthropic `thinking` / `redacted_thinking` or legacy thinking
+    /// signatures). Mutating any message ahead of such a row breaks prefix
+    /// verification and triggers an upstream 400.
+    pub fn has_prefix_bound_thinking(&self) -> bool {
+        match &self.payload {
+            ProviderStatePayload::AnthropicThinkingSignature { .. } => true,
+            ProviderStatePayload::AnthropicContentBlocks { blocks, .. } => blocks.iter().any(|block| {
+                serde_json::from_str::<serde_json::Value>(&block.block_json)
+                    .ok()
+                    .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string))
+                    .is_some_and(|t| matches!(t.as_str(), "thinking" | "redacted_thinking"))
+            }),
+            _ => false,
         }
     }
 
@@ -447,7 +540,24 @@ impl ProviderState {
             return None;
         }
         match &self.payload {
-            ProviderStatePayload::GoogleInteractionsSteps { steps } => Some(steps),
+            ProviderStatePayload::GoogleInteractionsSteps { steps, .. } if !steps.is_empty() => Some(steps),
+            _ => None,
+        }
+    }
+
+    /// Completed upstream interaction ID suitable for `previous_interaction_id`,
+    /// scoped to `provider_id` so two Google provider rows cannot chain across
+    /// accounts or endpoints.
+    pub fn google_interaction_id_for(&self, provider_id: Option<&str>) -> Option<&str> {
+        if self.producer.vendor != "google" || self.producer.protocol != GOOGLE_INTERACTIONS_PROTOCOL {
+            return None;
+        }
+        match &self.payload {
+            ProviderStatePayload::GoogleInteractionsSteps {
+                interaction_id: Some(id),
+                provider_id: stored_provider,
+                ..
+            } if stored_provider.as_deref() == provider_id => Some(id.as_str()),
             _ => None,
         }
     }
@@ -459,15 +569,35 @@ impl ProviderState {
     /// reject it. Switching models mid-conversation therefore starts the
     /// reasoning chain over rather than sending something that cannot be used.
     pub fn codex_reasoning_for(&self, model: &str) -> Option<&[CodexReasoningItem]> {
-        if self.producer.vendor != "openai"
-            || self.producer.protocol != CODEX_RESPONSES_PROTOCOL
-            || self.producer.model != model
-        {
+        self.responses_reasoning_for("openai", CODEX_RESPONSES_PROTOCOL, model)
+    }
+
+    /// Model-, vendor-, and protocol-matched encrypted reasoning items for a
+    /// `store: false` Responses API turn.
+    pub fn responses_reasoning_for(&self, vendor: &str, protocol: &str, model: &str) -> Option<&[CodexReasoningItem]> {
+        if self.producer.vendor != vendor || self.producer.protocol != protocol || self.producer.model != model {
             return None;
         }
         match &self.payload {
             ProviderStatePayload::CodexReasoning { items } => Some(items),
-            ProviderStatePayload::ResponsesTurn { reasoning, .. } => Some(reasoning),
+            ProviderStatePayload::ResponsesTurn { reasoning, .. } if !reasoning.is_empty() => Some(reasoning),
+            _ => None,
+        }
+    }
+
+    /// Completed upstream response ID (`resp_...`) suitable for
+    /// `previous_response_id`, scoped to `vendor` and `provider_id` so two
+    /// provider rows / accounts cannot chain across each other.
+    pub fn responses_stored_id_for(&self, vendor: &str, provider_id: Option<&str>) -> Option<&str> {
+        if self.producer.vendor != vendor || self.producer.protocol != RESPONSES_PROTOCOL {
+            return None;
+        }
+        match &self.payload {
+            ProviderStatePayload::ResponsesTurn {
+                response_id: Some(id),
+                provider_id: stored_provider,
+                ..
+            } if stored_provider.as_deref() == provider_id => Some(id.as_str()),
             _ => None,
         }
     }
@@ -483,7 +613,7 @@ impl ProviderState {
     /// protocol checks are what keep it off a reply that came from somewhere
     /// else entirely.
     pub fn responses_phase(&self) -> Option<ResponseMessagePhase> {
-        if self.producer.vendor != "openai"
+        if !matches!(self.producer.vendor.as_str(), "openai" | "xai" | "deepseek")
             || !matches!(
                 self.producer.protocol.as_str(),
                 RESPONSES_PROTOCOL | CODEX_RESPONSES_PROTOCOL
@@ -518,11 +648,27 @@ impl ProviderState {
                     return Err("Google thought signatures are empty".into());
                 }
             }
-            ProviderStatePayload::GoogleInteractionsSteps { steps } => {
+            ProviderStatePayload::GoogleInteractionsSteps {
+                steps,
+                interaction_id,
+                provider_id,
+            } => {
                 if self.producer.vendor != "google" || self.producer.protocol != GOOGLE_INTERACTIONS_PROTOCOL {
                     return Err("Google Interactions steps have the wrong producer".into());
                 }
-                if steps.is_empty() || steps.iter().any(|step| step.step_json.is_empty()) {
+                if steps.iter().any(|step| step.step_json.is_empty()) {
+                    return Err("Google Interactions steps are empty".into());
+                }
+                if interaction_id.as_deref().is_some_and(str::is_empty) {
+                    return Err("Google Interactions stored id is empty".into());
+                }
+                if provider_id.as_deref().is_some_and(str::is_empty) {
+                    return Err("Google Interactions provider_id is empty".into());
+                }
+                if provider_id.is_some() && interaction_id.is_none() {
+                    return Err("Google Interactions provider_id requires an interaction_id".into());
+                }
+                if steps.is_empty() && interaction_id.is_none() {
                     return Err("Google Interactions steps are empty".into());
                 }
             }
@@ -534,12 +680,15 @@ impl ProviderState {
                     return Err("Anthropic thinking signature is empty".into());
                 }
             }
-            ProviderStatePayload::AnthropicContentBlocks { blocks } => {
+            ProviderStatePayload::AnthropicContentBlocks { blocks, provider_id } => {
                 if self.producer.vendor != "anthropic" || self.producer.protocol != "messages" {
                     return Err("Anthropic content blocks have the wrong producer".into());
                 }
                 if blocks.is_empty() || blocks.iter().any(|block| block.block_json.is_empty()) {
                     return Err("Anthropic content blocks are empty".into());
+                }
+                if provider_id.as_deref().is_some_and(str::is_empty) {
+                    return Err("Anthropic content blocks provider_id is empty".into());
                 }
             }
             ProviderStatePayload::CodexReasoning { items } => {
@@ -550,8 +699,13 @@ impl ProviderState {
                     return Err("Codex reasoning is empty".into());
                 }
             }
-            ProviderStatePayload::ResponsesTurn { reasoning, phase } => {
-                if self.producer.vendor != "openai"
+            ProviderStatePayload::ResponsesTurn {
+                reasoning,
+                phase,
+                response_id,
+                provider_id,
+            } => {
+                if !matches!(self.producer.vendor.as_str(), "openai" | "xai" | "deepseek")
                     || !matches!(
                         self.producer.protocol.as_str(),
                         RESPONSES_PROTOCOL | CODEX_RESPONSES_PROTOCOL
@@ -559,16 +713,26 @@ impl ProviderState {
                 {
                     return Err("a Responses turn has the wrong producer".into());
                 }
+                if self.producer.protocol == CODEX_RESPONSES_PROTOCOL && self.producer.vendor != "openai" {
+                    return Err("Codex Responses turn must use the openai vendor".into());
+                }
                 if reasoning.iter().any(|item| item.item_json.is_empty()) {
-                    return Err("Codex reasoning is empty".into());
+                    return Err("Responses reasoning is empty".into());
                 }
-                // Reasoning only survives `store: false`, which is the Codex
-                // shape; under the ordinary API the upstream keeps its own and
-                // an item here would be one nobody could have produced.
-                if !reasoning.is_empty() && self.producer.protocol != CODEX_RESPONSES_PROTOCOL {
-                    return Err("Responses reasoning has the wrong protocol".into());
+                if response_id.as_deref().is_some_and(str::is_empty) {
+                    return Err("Responses stored id is empty".into());
                 }
-                if reasoning.is_empty() && phase.is_none() {
+                if provider_id.as_deref().is_some_and(str::is_empty) {
+                    return Err("Responses provider_id is empty".into());
+                }
+                if provider_id.is_some() && response_id.is_none() {
+                    return Err("Responses provider_id requires a response_id".into());
+                }
+                // Codex is always `store: false` and never carries a server-stored response_id.
+                if response_id.is_some() && self.producer.protocol != RESPONSES_PROTOCOL {
+                    return Err("Codex Responses turn cannot carry a server-stored response_id".into());
+                }
+                if reasoning.is_empty() && phase.is_none() && response_id.is_none() {
                     return Err("a Responses turn carries nothing".into());
                 }
             }
@@ -600,7 +764,11 @@ impl From<&ProviderState> for StoredProviderStateV1 {
                     },
                 }
             }
-            ProviderStatePayload::GoogleInteractionsSteps { steps } => StoredProviderStateV1::GoogleInteractionsSteps {
+            ProviderStatePayload::GoogleInteractionsSteps {
+                steps,
+                interaction_id,
+                provider_id,
+            } => StoredProviderStateV1::GoogleInteractionsSteps {
                 version: state.version,
                 producer: producer(),
                 payload: StoredGoogleInteractionsStepsPayload {
@@ -611,6 +779,8 @@ impl From<&ProviderState> for StoredProviderStateV1 {
                             step_json: step.step_json.clone(),
                         })
                         .collect(),
+                    interaction_id: interaction_id.clone(),
+                    provider_id: provider_id.clone(),
                 },
             },
             ProviderStatePayload::AnthropicThinkingSignature { signature } => {
@@ -622,19 +792,22 @@ impl From<&ProviderState> for StoredProviderStateV1 {
                     },
                 }
             }
-            ProviderStatePayload::AnthropicContentBlocks { blocks } => StoredProviderStateV1::AnthropicContentBlocks {
-                version: state.version,
-                producer: producer(),
-                payload: StoredAnthropicContentBlocksPayload {
-                    blocks: blocks
-                        .iter()
-                        .map(|block| StoredAnthropicContentBlock {
-                            position: block.position,
-                            block_json: block.block_json.clone(),
-                        })
-                        .collect(),
-                },
-            },
+            ProviderStatePayload::AnthropicContentBlocks { blocks, provider_id } => {
+                StoredProviderStateV1::AnthropicContentBlocks {
+                    version: state.version,
+                    producer: producer(),
+                    payload: StoredAnthropicContentBlocksPayload {
+                        blocks: blocks
+                            .iter()
+                            .map(|block| StoredAnthropicContentBlock {
+                                position: block.position,
+                                block_json: block.block_json.clone(),
+                            })
+                            .collect(),
+                        provider_id: provider_id.clone(),
+                    },
+                }
+            }
             ProviderStatePayload::CodexReasoning { items } => StoredProviderStateV1::CodexReasoning {
                 version: state.version,
                 producer: producer(),
@@ -648,7 +821,12 @@ impl From<&ProviderState> for StoredProviderStateV1 {
                         .collect(),
                 },
             },
-            ProviderStatePayload::ResponsesTurn { reasoning, phase } => StoredProviderStateV1::ResponsesTurn {
+            ProviderStatePayload::ResponsesTurn {
+                reasoning,
+                phase,
+                response_id,
+                provider_id,
+            } => StoredProviderStateV1::ResponsesTurn {
                 version: state.version,
                 producer: producer(),
                 payload: StoredResponsesTurnPayload {
@@ -660,6 +838,8 @@ impl From<&ProviderState> for StoredProviderStateV1 {
                         })
                         .collect(),
                     phase: phase.map(StoredResponseMessagePhase::from),
+                    response_id: response_id.clone(),
+                    provider_id: provider_id.clone(),
                 },
             },
         }
@@ -721,6 +901,8 @@ impl From<StoredProviderStateV1> for ProviderState {
                             step_json: step.step_json,
                         })
                         .collect(),
+                    interaction_id: payload.interaction_id,
+                    provider_id: payload.provider_id,
                 },
             ),
             StoredProviderStateV1::AnthropicThinkingSignature {
@@ -750,6 +932,7 @@ impl From<StoredProviderStateV1> for ProviderState {
                             block_json: block.block_json,
                         })
                         .collect(),
+                    provider_id: payload.provider_id,
                 },
             ),
             StoredProviderStateV1::CodexReasoning {
@@ -787,6 +970,8 @@ impl From<StoredProviderStateV1> for ProviderState {
                         })
                         .collect(),
                     phase: payload.phase.map(ResponseMessagePhase::from),
+                    response_id: payload.response_id,
+                    provider_id: payload.provider_id,
                 },
             ),
         };
@@ -846,6 +1031,7 @@ impl ProviderStateAccumulator {
                 model,
                 position,
                 block_json,
+                provider_id,
             } => {
                 if block_json.is_empty() {
                     return Ok(());
@@ -860,14 +1046,21 @@ impl ProviderStateAccumulator {
                                 protocol: "messages".into(),
                                 model,
                             },
-                            payload: ProviderStatePayload::AnthropicContentBlocks { blocks: vec![arriving] },
+                            payload: ProviderStatePayload::AnthropicContentBlocks {
+                                blocks: vec![arriving],
+                                provider_id,
+                            },
                         });
                     }
                     Some(ProviderState {
                         producer,
-                        payload: ProviderStatePayload::AnthropicContentBlocks { blocks },
+                        payload:
+                            ProviderStatePayload::AnthropicContentBlocks {
+                                blocks,
+                                provider_id: existing_provider,
+                            },
                         ..
-                    }) if producer.model == model => {
+                    }) if producer.model == model && *existing_provider == provider_id => {
                         // One announcement per block, but a repeat at the same
                         // index would otherwise be replayed twice.
                         match blocks.iter_mut().find(|block| block.position == arriving.position) {
@@ -900,6 +1093,8 @@ impl ProviderStateAccumulator {
                             payload: ProviderStatePayload::ResponsesTurn {
                                 reasoning: vec![arriving],
                                 phase: None,
+                                response_id: None,
+                                provider_id: None,
                             },
                         });
                     }
@@ -907,7 +1102,10 @@ impl ProviderStateAccumulator {
                         producer,
                         payload: ProviderStatePayload::ResponsesTurn { reasoning, .. },
                         ..
-                    }) if producer.model == model && producer.protocol == CODEX_RESPONSES_PROTOCOL => {
+                    }) if producer.vendor == "openai"
+                        && producer.model == model
+                        && producer.protocol == CODEX_RESPONSES_PROTOCOL =>
+                    {
                         // The upstream announces an item once, but a repeat
                         // would otherwise be replayed twice at the same index.
                         match reasoning.iter_mut().find(|item| item.position == arriving.position) {
@@ -918,19 +1116,68 @@ impl ProviderStateAccumulator {
                     Some(_) => return Err("a response mixed incompatible provider state".into()),
                 }
             }
-            ProviderStateUpdate::ResponsesMessagePhase { protocol, model, phase } => {
+            ProviderStateUpdate::ResponsesReasoningItem {
+                vendor,
+                protocol,
+                model,
+                position,
+                item_json,
+            } => {
+                if item_json.is_empty() {
+                    return Ok(());
+                }
+                let arriving = CodexReasoningItem { position, item_json };
                 match self.state.as_mut() {
                     None => {
                         self.state = Some(ProviderState {
                             version: STORAGE_VERSION,
                             producer: ProviderStateProducer {
-                                vendor: "openai".into(),
+                                vendor,
+                                protocol,
+                                model,
+                            },
+                            payload: ProviderStatePayload::ResponsesTurn {
+                                reasoning: vec![arriving],
+                                phase: None,
+                                response_id: None,
+                                provider_id: None,
+                            },
+                        });
+                    }
+                    Some(ProviderState {
+                        producer,
+                        payload: ProviderStatePayload::ResponsesTurn { reasoning, .. },
+                        ..
+                    }) if producer.vendor == vendor && producer.model == model && producer.protocol == protocol => {
+                        match reasoning.iter_mut().find(|item| item.position == arriving.position) {
+                            Some(existing) => *existing = arriving,
+                            None => reasoning.push(arriving),
+                        }
+                        reasoning.sort_by_key(|item| item.position);
+                    }
+                    Some(_) => return Err("a response mixed incompatible provider state".into()),
+                }
+            }
+            ProviderStateUpdate::ResponsesMessagePhase {
+                vendor,
+                protocol,
+                model,
+                phase,
+            } => {
+                match self.state.as_mut() {
+                    None => {
+                        self.state = Some(ProviderState {
+                            version: STORAGE_VERSION,
+                            producer: ProviderStateProducer {
+                                vendor,
                                 protocol,
                                 model,
                             },
                             payload: ProviderStatePayload::ResponsesTurn {
                                 reasoning: Vec::new(),
                                 phase: Some(phase),
+                                response_id: None,
+                                provider_id: None,
                             },
                         });
                     }
@@ -938,7 +1185,7 @@ impl ProviderStateAccumulator {
                         producer,
                         payload: ProviderStatePayload::ResponsesTurn { phase: existing, .. },
                         ..
-                    }) if producer.model == model && producer.protocol == protocol => {
+                    }) if producer.vendor == vendor && producer.model == model && producer.protocol == protocol => {
                         // **The last message item's phase wins, and that is a
                         // limitation rather than a choice.** One round is one
                         // response and one row, whose `content` is every
@@ -949,6 +1196,49 @@ impl ProviderStateAccumulator {
                         // labelled with the answer's phase and nothing here can
                         // say otherwise without splitting the row.
                         *existing = Some(phase);
+                    }
+                    Some(_) => return Err("a response mixed incompatible provider state".into()),
+                }
+            }
+            ProviderStateUpdate::ResponsesStoredId {
+                vendor,
+                protocol,
+                model,
+                response_id,
+                provider_id,
+            } => {
+                if response_id.is_empty() {
+                    return Ok(());
+                }
+                match self.state.as_mut() {
+                    None => {
+                        self.state = Some(ProviderState {
+                            version: STORAGE_VERSION,
+                            producer: ProviderStateProducer {
+                                vendor,
+                                protocol,
+                                model,
+                            },
+                            payload: ProviderStatePayload::ResponsesTurn {
+                                reasoning: Vec::new(),
+                                phase: None,
+                                response_id: Some(response_id),
+                                provider_id,
+                            },
+                        });
+                    }
+                    Some(ProviderState {
+                        producer,
+                        payload:
+                            ProviderStatePayload::ResponsesTurn {
+                                response_id: existing_id,
+                                provider_id: existing_provider,
+                                ..
+                            },
+                        ..
+                    }) if producer.vendor == vendor && producer.model == model && producer.protocol == protocol => {
+                        *existing_id = Some(response_id);
+                        *existing_provider = provider_id;
                     }
                     Some(_) => return Err("a response mixed incompatible provider state".into()),
                 }
@@ -1015,12 +1305,16 @@ impl ProviderStateAccumulator {
                                 protocol: GOOGLE_INTERACTIONS_PROTOCOL.into(),
                                 model,
                             },
-                            payload: ProviderStatePayload::GoogleInteractionsSteps { steps: vec![arriving] },
+                            payload: ProviderStatePayload::GoogleInteractionsSteps {
+                                steps: vec![arriving],
+                                interaction_id: None,
+                                provider_id: None,
+                            },
                         });
                     }
                     Some(ProviderState {
                         producer,
-                        payload: ProviderStatePayload::GoogleInteractionsSteps { steps },
+                        payload: ProviderStatePayload::GoogleInteractionsSteps { steps, .. },
                         ..
                     }) if producer.model == model && producer.protocol == GOOGLE_INTERACTIONS_PROTOCOL => {
                         match steps.iter_mut().find(|step| step.position == arriving.position) {
@@ -1028,6 +1322,46 @@ impl ProviderStateAccumulator {
                             None => steps.push(arriving),
                         }
                         steps.sort_by_key(|step| step.position);
+                    }
+                    Some(_) => return Err("a response mixed incompatible provider state".into()),
+                }
+            }
+            ProviderStateUpdate::GoogleInteractionStoredId {
+                model,
+                interaction_id,
+                provider_id,
+            } => {
+                if interaction_id.is_empty() {
+                    return Ok(());
+                }
+                match self.state.as_mut() {
+                    None => {
+                        self.state = Some(ProviderState {
+                            version: STORAGE_VERSION,
+                            producer: ProviderStateProducer {
+                                vendor: "google".into(),
+                                protocol: GOOGLE_INTERACTIONS_PROTOCOL.into(),
+                                model,
+                            },
+                            payload: ProviderStatePayload::GoogleInteractionsSteps {
+                                steps: Vec::new(),
+                                interaction_id: Some(interaction_id),
+                                provider_id,
+                            },
+                        });
+                    }
+                    Some(ProviderState {
+                        producer,
+                        payload:
+                            ProviderStatePayload::GoogleInteractionsSteps {
+                                interaction_id: existing_id,
+                                provider_id: existing_provider,
+                                ..
+                            },
+                        ..
+                    }) if producer.model == model && producer.protocol == GOOGLE_INTERACTIONS_PROTOCOL => {
+                        *existing_id = Some(interaction_id);
+                        *existing_provider = provider_id;
                     }
                     Some(_) => return Err("a response mixed incompatible provider state".into()),
                 }
@@ -1195,6 +1529,7 @@ mod tests {
 
     fn phase_update(protocol: &str, phase: ResponseMessagePhase) -> ProviderStateUpdate {
         ProviderStateUpdate::ResponsesMessagePhase {
+            vendor: "openai".into(),
             protocol: protocol.into(),
             model: "gpt-5.6".into(),
             phase,
@@ -1298,26 +1633,95 @@ mod tests {
         assert!(state.responses_phase().is_none());
     }
 
-    /// Reasoning only survives `store: false`, so an item stored under the
-    /// ordinary API is one nobody could have produced.
+    /// Ordinary `store: false` Responses API turns (OpenAI / xAI) now store
+    /// encrypted reasoning under `RESPONSES_PROTOCOL`, while Codex turns must
+    /// never carry a server-stored `response_id`.
     #[test]
-    fn reasoning_under_the_plain_protocol_is_refused() {
-        let state = ProviderState {
+    fn reasoning_under_plain_responses_round_trips_and_codex_rejects_stored_id() {
+        let mut acc = ProviderStateAccumulator::default();
+        acc.apply(ProviderStateUpdate::ResponsesReasoningItem {
+            vendor: "xai".into(),
+            protocol: RESPONSES_PROTOCOL.into(),
+            model: "grok-4.6".into(),
+            position: 0,
+            item_json: r#"{"type":"reasoning","id":"rs_1","encrypted_content":"enc"}"#.into(),
+        })
+        .unwrap();
+        let state = acc.finish().unwrap();
+        let raw = state.to_storage_json().unwrap();
+        let restored = ProviderState::from_storage_json(&raw).unwrap();
+        assert_eq!(restored, state);
+        assert_eq!(
+            restored
+                .responses_reasoning_for("xai", RESPONSES_PROTOCOL, "grok-4.6")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            restored
+                .responses_reasoning_for("openai", RESPONSES_PROTOCOL, "grok-4.6")
+                .is_none()
+        );
+
+        let illegal_codex = ProviderState {
             version: STORAGE_VERSION,
             producer: ProviderStateProducer {
                 vendor: "openai".into(),
-                protocol: RESPONSES_PROTOCOL.into(),
+                protocol: CODEX_RESPONSES_PROTOCOL.into(),
                 model: "gpt-5.6".into(),
             },
             payload: ProviderStatePayload::ResponsesTurn {
-                reasoning: vec![CodexReasoningItem {
-                    position: 0,
-                    item_json: "{}".into(),
-                }],
+                reasoning: Vec::new(),
                 phase: None,
+                response_id: Some("resp_1".into()),
+                provider_id: Some("prov-1".into()),
             },
         };
-        assert!(state.to_storage_json().is_err());
+        assert!(illegal_codex.to_storage_json().is_err());
+    }
+
+    #[test]
+    fn responses_stored_id_is_scoped_by_vendor_and_provider_id() {
+        let mut acc = ProviderStateAccumulator::default();
+        acc.apply(ProviderStateUpdate::ResponsesStoredId {
+            vendor: "openai".into(),
+            protocol: RESPONSES_PROTOCOL.into(),
+            model: "gpt-5.6".into(),
+            response_id: "resp_123".into(),
+            provider_id: Some("prov-a".into()),
+        })
+        .unwrap();
+        acc.apply(phase_update(RESPONSES_PROTOCOL, ResponseMessagePhase::FinalAnswer))
+            .unwrap();
+        let state = acc.finish().unwrap();
+        let raw = state.to_storage_json().unwrap();
+        let restored = ProviderState::from_storage_json(&raw).unwrap();
+        assert_eq!(restored, state);
+        assert_eq!(
+            restored.responses_stored_id_for("openai", Some("prov-a")),
+            Some("resp_123")
+        );
+        assert_eq!(restored.responses_stored_id_for("openai", Some("prov-b")), None);
+        assert_eq!(restored.responses_stored_id_for("xai", Some("prov-a")), None);
+        assert_eq!(restored.responses_phase(), Some(ResponseMessagePhase::FinalAnswer));
+    }
+
+    #[test]
+    fn google_interaction_stored_id_is_scoped_by_provider_id() {
+        let mut acc = ProviderStateAccumulator::default();
+        acc.apply(ProviderStateUpdate::GoogleInteractionStoredId {
+            model: "gemini-3.8-flash".into(),
+            interaction_id: "ix_456".into(),
+            provider_id: Some("prov-g1".into()),
+        })
+        .unwrap();
+        let state = acc.finish().unwrap();
+        let raw = state.to_storage_json().unwrap();
+        let restored = ProviderState::from_storage_json(&raw).unwrap();
+        assert_eq!(restored, state);
+        assert_eq!(restored.google_interaction_id_for(Some("prov-g1")), Some("ix_456"));
+        assert_eq!(restored.google_interaction_id_for(Some("prov-g2")), None);
     }
 
     /// A turn that captured neither is not a row.
@@ -1333,6 +1737,8 @@ mod tests {
             payload: ProviderStatePayload::ResponsesTurn {
                 reasoning: Vec::new(),
                 phase: None,
+                response_id: None,
+                provider_id: None,
             },
         };
         assert!(state.to_storage_json().is_err());
@@ -1455,6 +1861,7 @@ mod tests {
                 model: "claude".into(),
                 position: 0,
                 block_json: r#"{"type":"thinking","thinking":"","signature":"sig"}"#.into(),
+                provider_id: None,
             })
             .unwrap_err();
         assert!(err.contains("mixed incompatible"));
@@ -1465,6 +1872,7 @@ mod tests {
             model: "claude-opus-5".into(),
             position,
             block_json: block_json.into(),
+            provider_id: None,
         }
     }
 

@@ -134,15 +134,108 @@ impl TokenCounter {
         if let Some(ref _id) = msg.tool_call_id {
             tokens += 2;
         }
-        if let Some(ref state) = msg.provider_state
-            && let Ok(wire_state) = state.to_storage_json()
-        {
-            // Opaque continuation state is replayed and billed like every other
-            // byte in the prompt. The storage DTO is a close conservative proxy
-            // for its provider-specific wire framing.
-            tokens += self.count(&wire_state);
+        if let Some(ref state) = msg.provider_state {
+            tokens += self.count_provider_state(
+                state,
+                msg.reasoning_content.as_deref().is_some_and(|r| !r.is_empty()),
+                !msg.content.is_empty(),
+            );
         }
         tokens
+    }
+
+    /// Estimate prompt tokens contributed by persisted `provider_state` without
+    /// double-counting text already counted in `content` / `reasoning_content`
+    /// or running a prose BPE tokenizer over high-entropy Base64 signatures and
+    /// encrypted ciphertexts.
+    fn count_provider_state(
+        &self,
+        state: &crate::provider::state::ProviderState,
+        has_reasoning_content: bool,
+        has_content: bool,
+    ) -> usize {
+        use crate::provider::state::ProviderStatePayload;
+
+        /// Approximate token footprint of an opaque Base64 encrypted reasoning
+        /// blob (ciphertext carries framing + Base64 expansion over the hidden
+        /// tokens, whereas prose BPE splits Base64 into ~1 token per 1-2 chars).
+        const ENCRYPTED_BLOB_BYTES_PER_TOKEN: usize = 8;
+
+        match &state.payload {
+            ProviderStatePayload::AnthropicThinkingSignature { .. }
+            | ProviderStatePayload::GoogleThoughtSignatures { .. } => 0,
+            ProviderStatePayload::AnthropicContentBlocks { blocks, .. } => blocks
+                .iter()
+                .map(|block| {
+                    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&block.block_json) else {
+                        return 0;
+                    };
+                    match parsed.get("type").and_then(|t| t.as_str()) {
+                        Some("thinking") => {
+                            if has_reasoning_content {
+                                0
+                            } else {
+                                parsed
+                                    .get("thinking")
+                                    .and_then(|t| t.as_str())
+                                    .map(|text| self.count(text))
+                                    .unwrap_or(0)
+                            }
+                        }
+                        Some("redacted_thinking") => parsed
+                            .get("data")
+                            .and_then(|d| d.as_str())
+                            .map(|data| data.len() / ENCRYPTED_BLOB_BYTES_PER_TOKEN)
+                            .unwrap_or(0),
+                        Some("text") => {
+                            if has_content {
+                                0
+                            } else {
+                                parsed
+                                    .get("text")
+                                    .and_then(|t| t.as_str())
+                                    .map(|text| self.count(text))
+                                    .unwrap_or(0)
+                            }
+                        }
+                        _ => self.count(&block.block_json),
+                    }
+                })
+                .sum(),
+            ProviderStatePayload::CodexReasoning { items }
+            | ProviderStatePayload::ResponsesTurn { reasoning: items, .. } => items
+                .iter()
+                .map(|item| {
+                    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&item.item_json) else {
+                        return 0;
+                    };
+                    parsed
+                        .get("encrypted_content")
+                        .and_then(|v| v.as_str())
+                        .map(|enc| enc.len() / ENCRYPTED_BLOB_BYTES_PER_TOKEN)
+                        .unwrap_or(0)
+                })
+                .sum(),
+            ProviderStatePayload::GoogleInteractionsSteps { steps, .. } => steps
+                .iter()
+                .map(|step| {
+                    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&step.step_json) else {
+                        return 0;
+                    };
+                    match parsed.get("type").and_then(|t| t.as_str()) {
+                        Some("thought") if has_reasoning_content => 0,
+                        Some("model_output") if has_content => 0,
+                        _ => {
+                            let mut stripped = parsed;
+                            if let Some(obj) = stripped.as_object_mut() {
+                                obj.remove("signature");
+                            }
+                            self.count(&stripped.to_string())
+                        }
+                    }
+                })
+                .sum(),
+        }
     }
 
     pub fn count_messages(&self, messages: &[ChatMessage]) -> usize {
@@ -531,5 +624,47 @@ mod tests {
         assert!(budget.needs_compact());
         budget.current_estimate = 100;
         assert!(!budget.needs_compact());
+    }
+
+    #[test]
+    fn anthropic_thinking_is_not_double_counted_and_signature_does_not_inflate_budget() {
+        use crate::provider::state::{
+            AnthropicContentBlock, ProviderState, ProviderStatePayload, ProviderStateProducer,
+        };
+
+        let counter = TokenCounter::new(TokenizerKind::Cl100kBase);
+        let thinking = "Let me carefully trace every invariant across the persistence boundary. ".repeat(40);
+        let huge_signature = "EqQBCgIYAhIM1gbcDa9GJwZA2b3hGgxBdjrkzLoky3dl1pkiMOYds".repeat(200);
+
+        let mut plain = ChatMessage::assistant("done");
+        plain.reasoning_content = Some(thinking.clone());
+
+        let mut with_state = plain.clone();
+        with_state.provider_state = Some(ProviderState {
+            version: 1,
+            producer: ProviderStateProducer {
+                vendor: "anthropic".into(),
+                protocol: "messages".into(),
+                model: "claude-opus-5".into(),
+            },
+            payload: ProviderStatePayload::AnthropicContentBlocks {
+                blocks: vec![AnthropicContentBlock {
+                    position: 0,
+                    block_json: serde_json::json!({
+                        "type": "thinking",
+                        "thinking": thinking,
+                        "signature": huge_signature,
+                    })
+                    .to_string(),
+                }],
+                provider_id: None,
+            },
+        });
+
+        assert_eq!(
+            counter.count_message(&with_state),
+            counter.count_message(&plain),
+            "thinking text already counted in reasoning_content must not be double-counted, and opaque signature must not inflate BPE count"
+        );
     }
 }

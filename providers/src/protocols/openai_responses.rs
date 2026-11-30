@@ -13,9 +13,49 @@ use crate::{
 };
 use meridian_provider_sdk::client::{HttpTransport, Request, RequestBody, ReqwestTransport};
 
+/// Upstream vendor reached via the OpenAI Responses wire protocol.
+///
+/// The wire body is shared across OpenAI, xAI, and DeepSeek, but server-side
+/// storage and encrypted reasoning capabilities differ per official docs:
+/// - **OpenAI** (`api.openai.com/v1/responses`, non-OpenRouter, non-Codex):
+///   supports opt-in `store: true` + `previous_response_id` (30d) and
+///   stateless `store: false` + `include: ["reasoning.encrypted_content"]` on
+///   reasoning models only.
+/// - **xAI** (`api.x.ai/v1/responses`): supports opt-in `store: true` +
+///   `previous_response_id` (30d) and stateless `store: false` +
+///   `include: ["reasoning.encrypted_content"]` on reasoning models.
+/// - **DeepSeek** (`api.deepseek.com/responses`): stateless only (`store: false`
+///   fixed, `previous_response_id` unsupported).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResponsesVendor {
+    #[default]
+    OpenAi,
+    Xai,
+    DeepSeek,
+}
+
+impl ResponsesVendor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Xai => "xai",
+            Self::DeepSeek => "deepseek",
+        }
+    }
+
+    pub fn supports_server_store(self) -> bool {
+        matches!(self, Self::OpenAi | Self::Xai)
+    }
+
+    pub fn supports_encrypted_reasoning(self) -> bool {
+        matches!(self, Self::OpenAi | Self::Xai)
+    }
+}
+
 pub struct OpenAIResponsesProvider {
     base_url: String,
     api_key: String,
+    vendor: ResponsesVendor,
     /// Whether to send exactly what Codex sends — see [`CodexShape`].
     codex_shape: bool,
     /// The Codex release to claim, when the user has overridden it. Resolved
@@ -27,6 +67,13 @@ pub struct OpenAIResponsesProvider {
     /// Codex sends; the backend groups requests by it, so a fresh one per
     /// request would look like a fresh conversation each time.
     session_id: String,
+    /// Opt-in server-side response storage (`store: true` + `previous_response_id`).
+    /// Always `false` by default, and forced `false` for Codex, DeepSeek, and
+    /// OpenRouter (which reject or ignore server-side storage).
+    store_enabled: bool,
+    /// Local provider row ID scoping persisted `response_id` anchors so two
+    /// provider rows or accounts cannot chain across each other.
+    provider_id: Option<String>,
 }
 
 /// What `codex_request_shape` turns on, in one place so the two halves cannot
@@ -71,10 +118,61 @@ impl OpenAIResponsesProvider {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
+            vendor: ResponsesVendor::OpenAi,
             codex_shape: codex_shape.enabled,
             client_version: codex_shape.client_version,
             session_id: uuid::Uuid::new_v4().to_string(),
+            store_enabled: false,
+            provider_id: None,
         }
+    }
+
+    pub fn with_vendor(mut self, vendor: ResponsesVendor) -> Self {
+        self.vendor = vendor;
+        if !vendor.supports_server_store() {
+            self.store_enabled = false;
+        }
+        self
+    }
+
+    pub fn with_server_store(mut self, enabled: bool) -> Self {
+        self.store_enabled = enabled && !self.codex_shape && self.vendor.supports_server_store();
+        self
+    }
+
+    pub fn with_provider_id(mut self, provider_id: Option<String>) -> Self {
+        self.provider_id = provider_id.filter(|id| !id.is_empty());
+        self
+    }
+
+    fn effective_store(&self, params: &ChatParams, compaction: Compaction) -> bool {
+        self.store_enabled
+            && !self.codex_shape
+            && self.vendor.supports_server_store()
+            && params.allow_server_store
+            && compaction == Compaction::No
+    }
+
+    /// Whether this request should ask for and capture `reasoning.encrypted_content`.
+    ///
+    /// - Under `codex_shape`: always true (`store: false` Codex contract).
+    /// - Under `store: true`: false (the upstream retains reasoning state under
+    ///   `response.id`, saving both upload and download bandwidth).
+    /// - Under ordinary `store: false` (OpenAI / xAI / OpenRouter): only when
+    ///   the target model actually uses reasoning (`thinking_enabled` and
+    ///   `thinking_style != None`), because OpenAI rejects
+    ///   `include: ["reasoning.encrypted_content"]` on non-reasoning models
+    ///   such as `gpt-4.1`.
+    fn wants_encrypted_reasoning(&self, params: &ChatParams, store: bool) -> bool {
+        if self.codex_shape {
+            return true;
+        }
+        if store {
+            return false;
+        }
+        self.vendor.supports_encrypted_reasoning()
+            && params.thinking_enabled
+            && params.thinking_style != crate::ThinkingStyle::None
     }
 
     fn build_request(
@@ -106,13 +204,65 @@ impl OpenAIResponsesProvider {
         stream: bool,
         compaction: Compaction,
     ) -> Result<Request, ProviderError> {
+        self.build_responses_request_with_chain(messages, tools, params, stream, compaction, true)
+            .map(|(req, _)| req)
+    }
+
+    /// Build the Responses API request and report whether `previous_response_id`
+    /// was attached (so the caller can fall back to full history once if the
+    /// upstream returns a 400/404 for an expired or missing stored response).
+    fn build_responses_request_with_chain(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[ToolDefinition]>,
+        params: &ChatParams,
+        stream: bool,
+        compaction: Compaction,
+        allow_previous_response_id: bool,
+    ) -> Result<(Request, bool), ProviderError> {
         // Only the Codex shape knows how to send the lite form, and a plain
         // OpenAI-compatible endpoint has never heard of an `additional_tools`
         // item — so the model's own flag is not enough to turn it on.
         let lite = self.codex_shape && params.responses_lite;
         let native_tool_search = !lite && params.deferred_tool_mode == crate::DeferredToolMode::ResponsesClientSearch;
-        let (instructions, mut input) =
-            serialize_responses_input_with_tool_search(messages, self.reasoning_replay(params), native_tool_search)?;
+        let store = self.effective_store(params, compaction);
+        let include_encrypted_reasoning = self.wants_encrypted_reasoning(params, store);
+
+        // Per OpenAI & xAI Responses API docs:
+        // - `instructions` is NEVER carried over by `previous_response_id`, so we
+        //   always collect system messages from the full `messages` slice.
+        // - `tools` must still be supplied on every turn.
+        // - Only the delta messages strictly after the anchor assistant message
+        //   are placed into `input` when chaining via `previous_response_id`.
+        let chain_anchor = if store && allow_previous_response_id {
+            find_previous_response_anchor(messages, self.vendor.as_str(), self.provider_id.as_deref())
+        } else {
+            None
+        };
+
+        let (instructions, mut input, previous_response_id) = if let Some((anchor_idx, prev_id)) = chain_anchor {
+            let instructions = collect_system_instructions(messages);
+            let (_, delta_input) =
+                serialize_responses_input_with_tool_search(&messages[anchor_idx + 1..], None, native_tool_search)?;
+            if delta_input.is_empty() {
+                let (full_instructions, full_input) = serialize_responses_input_with_tool_search(
+                    messages,
+                    self.reasoning_replay(params, store),
+                    native_tool_search,
+                )?;
+                (full_instructions, full_input, None)
+            } else {
+                (instructions, delta_input, Some(prev_id))
+            }
+        } else {
+            let (full_instructions, full_input) = serialize_responses_input_with_tool_search(
+                messages,
+                self.reasoning_replay(params, store),
+                native_tool_search,
+            )?;
+            (full_instructions, full_input, None)
+        };
+
         if compaction == Compaction::Yes {
             // "Must be the final input item" — pushed before the lite prefix is
             // spliced in, which goes to the front and cannot displace it.
@@ -122,8 +272,11 @@ impl OpenAIResponsesProvider {
         let mut body = serde_json::json!({
             "model": params.model,
             "stream": stream,
-            "store": false,
+            "store": store,
         });
+        if let Some(prev_id) = previous_response_id {
+            body["previous_response_id"] = serde_json::json!(prev_id);
+        }
         match (lite, instructions) {
             // The lite prefix, in Codex's order: the tools first, then the base
             // instructions, then the conversation
@@ -143,13 +296,10 @@ impl OpenAIResponsesProvider {
             (false, None) => {}
         }
         body["input"] = serde_json::Value::Array(input);
-        if self.codex_shape {
-            // The half of `CodexShape` that adds. `store: false` above is what
-            // makes the first one load-bearing rather than tidy: without it the
-            // reasoning items arrive with nothing replayable inside them, and
-            // the model starts every round having forgotten why it called the
-            // last tool.
+        if include_encrypted_reasoning {
             body["include"] = serde_json::json!(["reasoning.encrypted_content"]);
+        }
+        if self.codex_shape {
             // Codex computes this as `prompt.parallel_tool_calls && !use_responses_lite`,
             // so a lite model is sent `false` however the turn was configured.
             body["parallel_tool_calls"] = serde_json::json!(!lite);
@@ -273,18 +423,33 @@ impl OpenAIResponsesProvider {
             self.insert_codex_headers(&mut req, params, stream);
         }
         req.body = Some(RequestBody::Json(body));
-        Ok(req)
+        Ok((req, previous_response_id.is_some()))
     }
 
-    /// Which model's stored reasoning may be replayed into this request, if any.
+    /// Which `(vendor, protocol, model)` tuple's stored encrypted reasoning may
+    /// be replayed into this request, if any.
     ///
-    /// Keyed on the model rather than merely on the switch, because a stored
-    /// item is encrypted and bound to the model that produced it: handing
-    /// another one back is a 400, which is why `codex_reasoning_for` takes a
-    /// name at all. `None` is the ordinary case and means the assistant rows go
-    /// in as they always did.
-    fn reasoning_replay<'a>(&self, params: &'a ChatParams) -> Option<&'a str> {
-        self.codex_shape.then_some(params.model.as_str())
+    /// Keyed on vendor, protocol, and model because encrypted reasoning items
+    /// are opaque blobs bound to their producer: handing another model's blob
+    /// back is a 400. When `store: true` is active the upstream manages
+    /// reasoning continuity server-side so replay is disabled.
+    fn reasoning_replay<'a>(
+        &self,
+        params: &'a ChatParams,
+        store: bool,
+    ) -> Option<(&'static str, &'static str, &'a str)> {
+        if !self.wants_encrypted_reasoning(params, store) {
+            return None;
+        }
+        if self.codex_shape {
+            Some(("openai", crate::state::CODEX_RESPONSES_PROTOCOL, params.model.as_str()))
+        } else {
+            Some((
+                self.vendor.as_str(),
+                crate::state::RESPONSES_PROTOCOL,
+                params.model.as_str(),
+            ))
+        }
     }
 
     /// The header half of [`CodexShape`], read off Codex itself rather than off
@@ -512,20 +677,64 @@ pub(crate) fn responses_tool_output(m: &ChatMessage) -> Result<serde_json::Value
     })
 }
 
-/// `reasoning_replay` names the model whose stored reasoning items go back into
-/// the input, or `None` to leave them out — see
-/// [`OpenAIResponsesProvider::reasoning_replay`].
+fn collect_system_instructions(messages: &[ChatMessage]) -> Option<String> {
+    let mut instructions: Option<String> = None;
+    for m in messages {
+        if m.role == "system" {
+            if let Some(ref mut existing) = instructions {
+                existing.push('\n');
+                existing.push_str(&m.content);
+            } else {
+                instructions = Some(m.content.clone());
+            }
+        }
+    }
+    instructions
+}
+
+/// Find the latest assistant message whose server-stored `response_id` can
+/// anchor `previous_response_id` for this `(vendor, provider_id)`.
+///
+/// Any `compaction` item after that assistant message resets the chain.
+/// Returns `None` if there are no trailing non-system delta messages to send.
+fn find_previous_response_anchor<'a>(
+    messages: &'a [ChatMessage],
+    vendor: &str,
+    provider_id: Option<&str>,
+) -> Option<(usize, &'a str)> {
+    let mut last_assistant_idx = None;
+    for (idx, msg) in messages.iter().enumerate().rev() {
+        if msg.role == "compaction" {
+            return None;
+        }
+        if msg.role == "assistant" {
+            last_assistant_idx = Some(idx);
+            break;
+        }
+    }
+    let anchor_idx = last_assistant_idx?;
+    let prev_id = messages[anchor_idx]
+        .provider_state
+        .as_ref()?
+        .responses_stored_id_for(vendor, provider_id)?;
+    let has_delta = messages[anchor_idx + 1..].iter().any(|m| m.role != "system");
+    has_delta.then_some((anchor_idx, prev_id))
+}
+
+/// `reasoning_replay` names the `(vendor, protocol, model)` whose stored
+/// encrypted reasoning items go back into the input, or `None` to leave them
+/// out — see [`OpenAIResponsesProvider::reasoning_replay`].
 #[cfg(test)]
 fn serialize_responses_input(
     messages: &[ChatMessage],
-    reasoning_replay: Option<&str>,
+    reasoning_replay: Option<(&str, &str, &str)>,
 ) -> Result<(Option<String>, Vec<serde_json::Value>), ProviderError> {
     serialize_responses_input_with_tool_search(messages, reasoning_replay, false)
 }
 
 fn serialize_responses_input_with_tool_search(
     messages: &[ChatMessage],
-    reasoning_replay: Option<&str>,
+    reasoning_replay: Option<(&str, &str, &str)>,
     native_tool_search: bool,
 ) -> Result<(Option<String>, Vec<serde_json::Value>), ProviderError> {
     let mut instructions: Option<String> = None;
@@ -556,9 +765,11 @@ fn serialize_responses_input_with_tool_search(
                 // The identical merge `CodexProvider` does, from the one
                 // implementation of it -- the interleaving rule there is subtle
                 // and a second copy would be a second chance to get it wrong.
-                Some(model) => {
+                Some((vendor, protocol, model)) => {
                     input.extend(crate::codex::replay_assistant_turn_with_search(
                         m,
+                        vendor,
+                        protocol,
                         model,
                         native_tool_search,
                     )?);
@@ -1168,7 +1379,7 @@ pub(crate) fn assistant_message_item(
 /// same reason: the shared parser has no use for a message item's metadata and
 /// drops it, while this is the one thing about that item the *next* request
 /// needs.
-pub(crate) fn message_phase_update(data: &str, protocol: &str, model: &str) -> Option<StreamEvent> {
+pub(crate) fn message_phase_update(data: &str, vendor: &str, protocol: &str, model: &str) -> Option<StreamEvent> {
     let value: serde_json::Value = serde_json::from_str(data).ok()?;
     let item = value.get("item")?;
     if item.get("type")?.as_str()? != "message" {
@@ -1181,11 +1392,97 @@ pub(crate) fn message_phase_update(data: &str, protocol: &str, model: &str) -> O
     };
     Some(StreamEvent::ProviderStateUpdate {
         update: crate::state::ProviderStateUpdate::ResponsesMessagePhase {
+            vendor: vendor.to_string(),
             protocol: protocol.to_string(),
             model: model.to_string(),
             phase,
         },
     })
+}
+
+/// Capture an encrypted `reasoning` output item from `response.output_item.done`.
+///
+/// Codex uses `CodexReasoningItem` (for backward compatibility with existing
+/// state shape and tests); ordinary `store: false` Responses API turns (OpenAI
+/// and xAI) use `ResponsesReasoningItem` tagged with their vendor and protocol.
+pub(crate) fn responses_reasoning_update(data: &str, vendor: &str, protocol: &str, model: &str) -> Option<StreamEvent> {
+    if protocol == crate::state::CODEX_RESPONSES_PROTOCOL && vendor == "openai" {
+        return crate::codex::reasoning_update(data, model);
+    }
+    let value: serde_json::Value = serde_json::from_str(data).ok()?;
+    let item = value.get("item")?;
+    if item.get("type")?.as_str()? != "reasoning" {
+        return None;
+    }
+    let encrypted = item.get("encrypted_content")?.as_str()?;
+    if encrypted.is_empty() {
+        return None;
+    }
+    Some(StreamEvent::ProviderStateUpdate {
+        update: crate::state::ProviderStateUpdate::ResponsesReasoningItem {
+            vendor: vendor.to_string(),
+            protocol: protocol.to_string(),
+            model: model.to_string(),
+            position: value.get("output_index").and_then(|i| i.as_u64()).unwrap_or(0) as usize,
+            item_json: item.to_string(),
+        },
+    })
+}
+
+/// Capture the completed server-side response ID (`resp_...`) from a
+/// `response.completed` event when `store: true` was requested and honoured.
+///
+/// Only emitted when:
+/// - `response.status` is `"completed"` (or omitted on relays that only send
+///   `response.completed` upon success), never `incomplete` or `failed`;
+/// - `response.store` is not explicitly `false` (so ZDR orgs or relays that
+///   silently override `store: true` never produce a dangling anchor);
+/// - `response.id` is non-empty.
+pub(crate) fn stored_response_id_update(
+    data: &str,
+    vendor: &str,
+    protocol: &str,
+    model: &str,
+    provider_id: Option<&str>,
+) -> Option<StreamEvent> {
+    let value: serde_json::Value = serde_json::from_str(data).ok()?;
+    let response = value.get("response")?;
+    if let Some(status) = response.get("status").and_then(|s| s.as_str())
+        && status != "completed"
+    {
+        return None;
+    }
+    if response.get("store").and_then(|b| b.as_bool()) == Some(false) {
+        return None;
+    }
+    let id = response.get("id")?.as_str()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    Some(StreamEvent::ProviderStateUpdate {
+        update: crate::state::ProviderStateUpdate::ResponsesStoredId {
+            vendor: vendor.to_string(),
+            protocol: protocol.to_string(),
+            model: model.to_string(),
+            response_id: id.to_string(),
+            provider_id: provider_id.map(str::to_string),
+        },
+    })
+}
+
+fn is_previous_response_not_found(err: &meridian_provider_sdk::client::TransportError) -> bool {
+    let meridian_provider_sdk::client::TransportError::Http { status, body, .. } = err else {
+        return false;
+    };
+    let code = status.as_u16();
+    if !matches!(code, 400 | 404) {
+        return false;
+    }
+    let lower = body.as_deref().unwrap_or_default().to_ascii_lowercase();
+    lower.contains("previous_response_id")
+        || lower.contains("previous_response_not_found")
+        || (lower.contains("previous response") && lower.contains("not found"))
+        || (code == 404 && lower.contains("response") && lower.contains("not found"))
 }
 
 /// The name of the header a Codex backend answers with, in both its spellings.
@@ -1538,8 +1835,27 @@ impl ChatProvider for OpenAIResponsesProvider {
     ) -> Result<ChatStream, ProviderError> {
         let tools_opt = if tools.is_empty() { None } else { Some(tools.as_slice()) };
         let transport = ReqwestTransport::shared();
-        let req = self.build_request(&messages, tools_opt, &params, true)?;
-        let resp = transport.stream(req).await?;
+        let (req, used_previous_id) =
+            self.build_responses_request_with_chain(&messages, tools_opt, &params, true, Compaction::No, true)?;
+        let resp = match transport.stream(req).await {
+            Ok(resp) => resp,
+            Err(err) if used_previous_id && is_previous_response_not_found(&err) => {
+                tracing::warn!(
+                    error = %err,
+                    "upstream rejected previous_response_id (expired or missing); retrying once with full history"
+                );
+                let (fallback_req, _) = self.build_responses_request_with_chain(
+                    &messages,
+                    tools_opt,
+                    &params,
+                    true,
+                    Compaction::No,
+                    false,
+                )?;
+                transport.stream(fallback_req).await?
+            }
+            Err(err) => return Err(err.into()),
+        };
 
         // **The third place the model can be said, and the first to arrive.**
         // Codex reads `openai-model` off the HTTP response headers before a
@@ -1550,21 +1866,23 @@ impl ChatProvider for OpenAIResponsesProvider {
         let header_model = http_response_model(&resp.headers);
 
         let mut state = StreamState::default();
-        // Only under `CodexShape`: asking for `include` is what makes these
-        // items replayable, so capturing them without it would store reasoning
-        // with nothing inside it and then send it back as input the upstream
-        // refuses.
-        let capture_reasoning = self.reasoning_replay(&params).map(str::to_string);
-        // The phase, unlike the reasoning, is captured whichever shape this is:
-        // it needs nothing asked for in the request, and the upstream only ever
-        // sends one if it has one. Which protocol it is stored under decides
-        // whether it can share a payload with the reasoning above.
-        let phase_protocol = if self.codex_shape {
+        let store = self.effective_store(&params, Compaction::No);
+        let capture_reasoning = self
+            .reasoning_replay(&params, store)
+            .map(|(v, p, m)| (v, p, m.to_string()));
+        let vendor_str = if self.codex_shape {
+            "openai"
+        } else {
+            self.vendor.as_str()
+        };
+        let state_protocol = if self.codex_shape {
             crate::state::CODEX_RESPONSES_PROTOCOL
         } else {
             crate::state::RESPONSES_PROTOCOL
         };
-        let phase_model = params.model.clone();
+        let state_model = params.model.clone();
+        let capture_stored_id = store;
+        let provider_id = self.provider_id.clone();
 
         let stream = resp
             .bytes
@@ -1575,17 +1893,30 @@ impl ChatProvider for OpenAIResponsesProvider {
                     Ok(ev) => {
                         let mut out = Vec::new();
                         // Intercept first, then delegate: the shared parser has
-                        // no interest in reasoning items or a message item's
-                        // phase, and drops both.
+                        // no interest in reasoning items, a message item's
+                        // phase, or server-stored response IDs, and drops them.
                         if ev.event == "response.output_item.done" {
-                            if let Some(model) = capture_reasoning.as_deref()
-                                && let Some(captured) = crate::codex::reasoning_update(&ev.data, model)
+                            if let Some((vendor, protocol, ref model)) = capture_reasoning
+                                && let Some(captured) = responses_reasoning_update(&ev.data, vendor, protocol, model)
                             {
                                 out.push(Ok(captured));
                             }
-                            if let Some(captured) = message_phase_update(&ev.data, phase_protocol, &phase_model) {
+                            if let Some(captured) =
+                                message_phase_update(&ev.data, vendor_str, state_protocol, &state_model)
+                            {
                                 out.push(Ok(captured));
                             }
+                        } else if ev.event == "response.completed"
+                            && capture_stored_id
+                            && let Some(captured) = stored_response_id_update(
+                                &ev.data,
+                                vendor_str,
+                                state_protocol,
+                                &state_model,
+                                provider_id.as_deref(),
+                            )
+                        {
+                            out.push(Ok(captured));
                         }
                         out.extend(parse_responses_event(&ev.event, &ev.data, &mut state));
                         out
@@ -1640,8 +1971,27 @@ impl ChatProvider for OpenAIResponsesProvider {
         params: ChatParams,
     ) -> Result<AgentResponse, ProviderError> {
         let transport = ReqwestTransport::shared();
-        let req = self.build_request(&messages, Some(&tools), &params, false)?;
-        let resp = transport.execute(req).await?;
+        let (req, used_previous_id) =
+            self.build_responses_request_with_chain(&messages, Some(&tools), &params, false, Compaction::No, true)?;
+        let resp = match transport.execute(req).await {
+            Ok(resp) => resp,
+            Err(err) if used_previous_id && is_previous_response_not_found(&err) => {
+                tracing::warn!(
+                    error = %err,
+                    "upstream rejected previous_response_id (expired or missing); retrying once with full history"
+                );
+                let (fallback_req, _) = self.build_responses_request_with_chain(
+                    &messages,
+                    Some(&tools),
+                    &params,
+                    false,
+                    Compaction::No,
+                    false,
+                )?;
+                transport.execute(fallback_req).await?
+            }
+            Err(err) => return Err(err.into()),
+        };
 
         let parsed: serde_json::Value =
             serde_json::from_slice(&resp.body).map_err(|e| ProviderError::Parse(e.to_string()))?;
@@ -1649,11 +1999,36 @@ impl ChatProvider for OpenAIResponsesProvider {
         let mut text = String::new();
         let mut reasoning_content: Option<String> = None;
         let mut tool_calls = Vec::new();
+        let mut provider_state = crate::state::ProviderStateAccumulator::default();
+        let store = self.effective_store(&params, Compaction::No);
+        let capture_reasoning = self.reasoning_replay(&params, store);
+        let vendor_str = if self.codex_shape {
+            "openai"
+        } else {
+            self.vendor.as_str()
+        };
+        let state_protocol = if self.codex_shape {
+            crate::state::CODEX_RESPONSES_PROTOCOL
+        } else {
+            crate::state::RESPONSES_PROTOCOL
+        };
 
         if let Some(output) = parsed["output"].as_array() {
-            for item in output {
+            for (position, item) in output.iter().enumerate() {
                 match item["type"].as_str() {
                     Some("message") => {
+                        if let Some(raw_phase) = item["phase"].as_str()
+                            && let Some(phase) = crate::state::ResponseMessagePhase::from_wire(raw_phase)
+                        {
+                            provider_state
+                                .apply(crate::state::ProviderStateUpdate::ResponsesMessagePhase {
+                                    vendor: vendor_str.to_string(),
+                                    protocol: state_protocol.to_string(),
+                                    model: params.model.clone(),
+                                    phase,
+                                })
+                                .map_err(ProviderError::Parse)?;
+                        }
                         if let Some(content) = item["content"].as_array() {
                             for part in content {
                                 if part["type"].as_str() == Some("output_text")
@@ -1675,6 +2050,29 @@ impl ChatProvider for OpenAIResponsesProvider {
                         }
                     }
                     Some("reasoning") => {
+                        if let Some((v, p, m)) = capture_reasoning
+                            && item
+                                .get("encrypted_content")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.is_empty())
+                        {
+                            let update = if p == crate::state::CODEX_RESPONSES_PROTOCOL && v == "openai" {
+                                crate::state::ProviderStateUpdate::CodexReasoningItem {
+                                    model: m.to_string(),
+                                    position,
+                                    item_json: item.to_string(),
+                                }
+                            } else {
+                                crate::state::ProviderStateUpdate::ResponsesReasoningItem {
+                                    vendor: v.to_string(),
+                                    protocol: p.to_string(),
+                                    model: m.to_string(),
+                                    position,
+                                    item_json: item.to_string(),
+                                }
+                            };
+                            provider_state.apply(update).map_err(ProviderError::Parse)?;
+                        }
                         if let Some(summary) = item["summary"].as_array() {
                             let mut parts = Vec::new();
                             for s in summary {
@@ -1694,6 +2092,22 @@ impl ChatProvider for OpenAIResponsesProvider {
             }
         }
 
+        if store
+            && parsed["status"].as_str().is_none_or(|s| s == "completed")
+            && parsed["store"].as_bool() != Some(false)
+            && let Some(id) = parsed["id"].as_str().map(str::trim).filter(|id| !id.is_empty())
+        {
+            provider_state
+                .apply(crate::state::ProviderStateUpdate::ResponsesStoredId {
+                    vendor: vendor_str.to_string(),
+                    protocol: state_protocol.to_string(),
+                    model: params.model.clone(),
+                    response_id: id.to_string(),
+                    provider_id: self.provider_id.clone(),
+                })
+                .map_err(ProviderError::Parse)?;
+        }
+
         let usage = read_usage(parsed.get("usage"));
 
         Ok(AgentResponse {
@@ -1701,7 +2115,7 @@ impl ChatProvider for OpenAIResponsesProvider {
             reasoning_content,
             tool_calls,
             usage,
-            provider_state: None,
+            provider_state: provider_state.finish(),
         })
     }
 
@@ -2685,7 +3099,11 @@ mod tests {
             },
         });
 
-        let (_, replayed) = serialize_responses_input(&[assistant.clone()], Some("gpt-5.6-sol")).unwrap();
+        let (_, replayed) = serialize_responses_input(
+            &[assistant.clone()],
+            Some(("openai", state::CODEX_RESPONSES_PROTOCOL, "gpt-5.6-sol")),
+        )
+        .unwrap();
         assert_eq!(replayed[0]["type"], "reasoning", "it goes back ahead of the prose");
         assert_eq!(replayed[0]["encrypted_content"], "gAAAA");
 
@@ -2716,15 +3134,23 @@ mod tests {
                 "phase": "final_answer",
                 "content": [{"type": "output_text", "text": "done"}],
             })),
+            "openai",
             state::RESPONSES_PROTOCOL,
             "gpt-6-astra",
         );
         let Some(StreamEvent::ProviderStateUpdate {
-            update: state::ProviderStateUpdate::ResponsesMessagePhase { phase, protocol, model },
+            update:
+                state::ProviderStateUpdate::ResponsesMessagePhase {
+                    vendor,
+                    phase,
+                    protocol,
+                    model,
+                },
         }) = captured
         else {
             panic!("expected a phase update")
         };
+        assert_eq!(vendor, "openai");
         assert_eq!(phase, state::ResponseMessagePhase::FinalAnswer);
         assert_eq!(protocol, state::RESPONSES_PROTOCOL);
         assert_eq!(model, "gpt-6-astra");
@@ -2732,6 +3158,7 @@ mod tests {
         let mut assistant = ChatMessage::assistant("done");
         let mut acc = state::ProviderStateAccumulator::default();
         acc.apply(state::ProviderStateUpdate::ResponsesMessagePhase {
+            vendor: "openai".into(),
             protocol: state::RESPONSES_PROTOCOL.into(),
             model: "gpt-6-astra".into(),
             phase: state::ResponseMessagePhase::FinalAnswer,
@@ -2750,6 +3177,7 @@ mod tests {
         assert!(
             message_phase_update(
                 &done_event(serde_json::json!({ "type": "message", "role": "assistant" })),
+                "openai",
                 crate::state::RESPONSES_PROTOCOL,
                 "gpt-6-astra",
             )
@@ -2760,6 +3188,7 @@ mod tests {
         assert!(
             message_phase_update(
                 &done_event(serde_json::json!({ "type": "message", "phase": "rumination" })),
+                "openai",
                 crate::state::RESPONSES_PROTOCOL,
                 "gpt-6-astra",
             )
@@ -2769,6 +3198,7 @@ mod tests {
         assert!(
             message_phase_update(
                 &done_event(serde_json::json!({ "type": "reasoning", "phase": "commentary" })),
+                "openai",
                 crate::state::RESPONSES_PROTOCOL,
                 "gpt-6-astra",
             )
@@ -3070,5 +3500,281 @@ mod tests {
             Some(Ok(StreamEvent::ToolSearchCall { id, call_id, arguments }))
                 if id == "item_1" && call_id == "call_ts" && arguments.contains("coffee")
         ));
+    }
+
+    #[test]
+    fn store_enabled_sends_previous_response_id_delta_and_resends_instructions_and_tools() {
+        let provider = OpenAIResponsesProvider::new("https://api.openai.com/v1", "k", CodexShape::off())
+            .with_vendor(ResponsesVendor::OpenAi)
+            .with_server_store(true)
+            .with_provider_id(Some("prov-openai".into()));
+
+        let mut acc = crate::state::ProviderStateAccumulator::default();
+        acc.apply(crate::state::ProviderStateUpdate::ResponsesStoredId {
+            vendor: "openai".into(),
+            protocol: crate::state::RESPONSES_PROTOCOL.into(),
+            model: "gpt-5.6".into(),
+            response_id: "resp_turn_1".into(),
+            provider_id: Some("prov-openai".into()),
+        })
+        .unwrap();
+        let mut assistant = ChatMessage::assistant("first answer");
+        assistant.provider_state = acc.finish();
+
+        let messages = vec![
+            ChatMessage {
+                role: "system".into(),
+                ..ChatMessage::user("You are concise.")
+            },
+            ChatMessage::user("first question"),
+            assistant,
+            ChatMessage::user("follow-up question"),
+        ];
+        let tool = ToolDefinition {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters: serde_json::json!({"type":"object"}),
+        };
+        let params = ChatParams {
+            model: "gpt-5.6".into(),
+            thinking_enabled: true,
+            thinking_style: crate::ThinkingStyle::EffortOnly,
+            thinking_effort: Some("medium".into()),
+            allow_server_store: true,
+            ..Default::default()
+        };
+
+        let req = provider.build_request(&messages, Some(&[tool]), &params, true).unwrap();
+        let RequestBody::Json(body) = req.body.unwrap() else {
+            panic!("json body");
+        };
+        assert_eq!(body["store"], true);
+        assert_eq!(body["previous_response_id"], "resp_turn_1");
+        assert_eq!(body["instructions"], "You are concise.");
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        assert!(
+            body.get("include").is_none(),
+            "store:true does not request encrypted_content"
+        );
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 1, "only the delta after the anchor assistant is sent");
+        assert_eq!(input[0]["role"], "user");
+        assert_eq!(input[0]["content"][0]["text"], "follow-up question");
+    }
+
+    #[test]
+    fn side_request_without_allow_server_store_forces_store_false_and_no_previous_id() {
+        let provider = OpenAIResponsesProvider::new("https://api.openai.com/v1", "k", CodexShape::off())
+            .with_vendor(ResponsesVendor::OpenAi)
+            .with_server_store(true)
+            .with_provider_id(Some("prov-openai".into()));
+
+        let mut acc = crate::state::ProviderStateAccumulator::default();
+        acc.apply(crate::state::ProviderStateUpdate::ResponsesStoredId {
+            vendor: "openai".into(),
+            protocol: crate::state::RESPONSES_PROTOCOL.into(),
+            model: "gpt-5.6".into(),
+            response_id: "resp_turn_1".into(),
+            provider_id: Some("prov-openai".into()),
+        })
+        .unwrap();
+        let mut assistant = ChatMessage::assistant("first answer");
+        assistant.provider_state = acc.finish();
+
+        let messages = vec![
+            ChatMessage::user("first question"),
+            assistant,
+            ChatMessage::user("summarize"),
+        ];
+        let params = ChatParams {
+            model: "gpt-5.6".into(),
+            allow_server_store: false,
+            ..Default::default()
+        };
+        let req = provider.build_request(&messages, None, &params, false).unwrap();
+        let RequestBody::Json(body) = req.body.unwrap() else {
+            panic!("json body");
+        };
+        assert_eq!(body["store"], false);
+        assert!(body.get("previous_response_id").is_none());
+        assert_eq!(body["input"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn store_false_requests_encrypted_reasoning_for_reasoning_models_only() {
+        let openai = OpenAIResponsesProvider::new("https://api.openai.com/v1", "k", CodexShape::off())
+            .with_vendor(ResponsesVendor::OpenAi);
+
+        let reasoning_params = ChatParams {
+            model: "gpt-5.6".into(),
+            thinking_enabled: true,
+            thinking_style: crate::ThinkingStyle::EffortOnly,
+            thinking_effort: Some("high".into()),
+            ..Default::default()
+        };
+        let req = openai
+            .build_request(&[ChatMessage::user("hi")], None, &reasoning_params, true)
+            .unwrap();
+        let RequestBody::Json(body) = req.body.unwrap() else {
+            panic!("json body");
+        };
+        assert_eq!(body["store"], false);
+        assert_eq!(body["include"], serde_json::json!(["reasoning.encrypted_content"]));
+
+        // Non-reasoning models (e.g. gpt-4.1) reject `include: ["reasoning.encrypted_content"]`.
+        let non_reasoning_params = ChatParams {
+            model: "gpt-4.1".into(),
+            thinking_enabled: false,
+            thinking_style: crate::ThinkingStyle::None,
+            ..Default::default()
+        };
+        let req2 = openai
+            .build_request(&[ChatMessage::user("hi")], None, &non_reasoning_params, true)
+            .unwrap();
+        let RequestBody::Json(body2) = req2.body.unwrap() else {
+            panic!("json body");
+        };
+        assert_eq!(body2["store"], false);
+        assert!(body2.get("include").is_none());
+    }
+
+    #[test]
+    fn deepseek_and_codex_never_enable_server_store() {
+        let deepseek = OpenAIResponsesProvider::new("https://api.deepseek.com", "k", CodexShape::off())
+            .with_vendor(ResponsesVendor::DeepSeek)
+            .with_server_store(true);
+        let codex = OpenAIResponsesProvider::new(
+            "https://relay.test/v1",
+            "k",
+            CodexShape {
+                enabled: true,
+                client_version: None,
+            },
+        )
+        .with_vendor(ResponsesVendor::OpenAi)
+        .with_server_store(true);
+
+        let params = ChatParams {
+            model: "deepseek-v4-pro".into(),
+            allow_server_store: true,
+            ..Default::default()
+        };
+        for provider in [deepseek, codex] {
+            let req = provider
+                .build_request(&[ChatMessage::user("hi")], None, &params, true)
+                .unwrap();
+            let RequestBody::Json(body) = req.body.unwrap() else {
+                panic!("json body");
+            };
+            assert_eq!(body["store"], false);
+            assert!(body.get("previous_response_id").is_none());
+        }
+    }
+
+    #[test]
+    fn stored_response_id_only_captured_when_completed_and_stored() {
+        let ok = stored_response_id_update(
+            r#"{"response":{"id":"resp_ok","status":"completed","store":true}}"#,
+            "xai",
+            crate::state::RESPONSES_PROTOCOL,
+            "grok-4.6",
+            Some("prov-xai"),
+        );
+        assert!(matches!(
+            ok,
+            Some(StreamEvent::ProviderStateUpdate {
+                update: crate::state::ProviderStateUpdate::ResponsesStoredId {
+                    vendor,
+                    response_id,
+                    provider_id,
+                    ..
+                }
+            }) if vendor == "xai" && response_id == "resp_ok" && provider_id.as_deref() == Some("prov-xai")
+        ));
+
+        // ZDR org or relay that forced `store: false` must NOT save a dangling anchor.
+        assert!(
+            stored_response_id_update(
+                r#"{"response":{"id":"resp_zdr","status":"completed","store":false}}"#,
+                "openai",
+                crate::state::RESPONSES_PROTOCOL,
+                "gpt-5.6",
+                Some("prov-1"),
+            )
+            .is_none()
+        );
+
+        // Incomplete response must NOT be anchored.
+        assert!(
+            stored_response_id_update(
+                r#"{"response":{"id":"resp_inc","status":"incomplete","store":true}}"#,
+                "openai",
+                crate::state::RESPONSES_PROTOCOL,
+                "gpt-5.6",
+                Some("prov-1"),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn provider_id_mismatch_and_compaction_prevent_previous_response_chaining() {
+        let provider = OpenAIResponsesProvider::new("https://api.x.ai/v1", "k", CodexShape::off())
+            .with_vendor(ResponsesVendor::Xai)
+            .with_server_store(true)
+            .with_provider_id(Some("prov-xai-2".into()));
+
+        let mut acc = crate::state::ProviderStateAccumulator::default();
+        acc.apply(crate::state::ProviderStateUpdate::ResponsesStoredId {
+            vendor: "xai".into(),
+            protocol: crate::state::RESPONSES_PROTOCOL.into(),
+            model: "grok-4.6".into(),
+            response_id: "resp_from_other_account".into(),
+            provider_id: Some("prov-xai-1".into()),
+        })
+        .unwrap();
+        let mut assistant = ChatMessage::assistant("old");
+        assistant.provider_state = acc.finish();
+
+        let params = ChatParams {
+            model: "grok-4.6".into(),
+            allow_server_store: true,
+            ..Default::default()
+        };
+        let req = provider
+            .build_request(
+                &[ChatMessage::user("q1"), assistant.clone(), ChatMessage::user("q2")],
+                None,
+                &params,
+                true,
+            )
+            .unwrap();
+        let RequestBody::Json(body) = req.body.unwrap() else {
+            panic!("json body");
+        };
+        assert!(body.get("previous_response_id").is_none());
+
+        // Same provider_id but followed by a compaction item resets the chain.
+        let same_provider = OpenAIResponsesProvider::new("https://api.x.ai/v1", "k", CodexShape::off())
+            .with_vendor(ResponsesVendor::Xai)
+            .with_server_store(true)
+            .with_provider_id(Some("prov-xai-1".into()));
+        let req2 = same_provider
+            .build_request(
+                &[
+                    ChatMessage::user("q1"),
+                    assistant,
+                    ChatMessage::compaction("enc_compact".into()),
+                    ChatMessage::user("q2"),
+                ],
+                None,
+                &params,
+                true,
+            )
+            .unwrap();
+        let RequestBody::Json(body2) = req2.body.unwrap() else {
+            panic!("json body");
+        };
+        assert!(body2.get("previous_response_id").is_none());
     }
 }
