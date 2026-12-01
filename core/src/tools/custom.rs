@@ -431,7 +431,6 @@ mod tests {
             id: "t1".into(),
             name: "strict_tool".into(),
             description: "test".into(),
-            category_id: None,
             parameters_schema: Json(serde_json::Map::from_iter([("type".to_owned(), Value::from("object"))])),
             command: "true".into(),
             args_template: None,

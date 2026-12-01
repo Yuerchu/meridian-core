@@ -61,8 +61,6 @@ pub mod skill_binding_global;
 pub mod skill_binding_project;
 pub mod todo_item;
 pub mod todo_list;
-pub mod tool_category;
-pub mod tool_preset;
 pub mod turn;
 pub mod voice_blob;
 pub mod voice_clip;
@@ -169,8 +167,6 @@ pub fn registered() -> Vec<EntityShape> {
         shape_of::<skill_binding_project::Entity>(),
         shape_of::<todo_item::Entity>(),
         shape_of::<todo_list::Entity>(),
-        shape_of::<tool_category::Entity>(),
-        shape_of::<tool_preset::Entity>(),
         shape_of::<turn::Entity>(),
         shape_of::<voice_blob::Entity>(),
         shape_of::<voice_clip::Entity>(),

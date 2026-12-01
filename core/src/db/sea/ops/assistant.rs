@@ -89,7 +89,6 @@ pub(crate) mod tests {
             enabled_tools: Some(Json(vec!["read_file".into()])),
             thinking_enabled: SqlBool::FALSE,
             thinking_budget: None,
-            tool_preset_id: None,
             auto_compact_enabled: SqlBool::FALSE,
             cache_ttl: None,
             cache_expiry_policy: crate::agent::cache_warmer::CacheExpiryPolicy::Compact,

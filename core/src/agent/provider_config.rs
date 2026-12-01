@@ -751,7 +751,6 @@ mod tests {
             enabled_tools: None,
             thinking_enabled: crate::db::types::SqlBool::TRUE,
             thinking_budget: Some(4096),
-            tool_preset_id: None,
             auto_compact_enabled: crate::db::types::SqlBool::TRUE,
             cache_ttl: None,
             cache_expiry_policy: crate::agent::cache_warmer::CacheExpiryPolicy::Compact,

@@ -65,7 +65,7 @@ pub struct ModeSpec {
     /// Tools owned by this mode rather than by an assistant configuration.
     /// They are injected while the mode is active and stripped everywhere
     /// else. Plan document I/O lives here so every planning assistant reaches
-    /// the same durable draft regardless of its ordinary tool preset.
+    /// the same durable draft regardless of its ordinary tool allow-list.
     pub owned_tools: &'static [&'static str],
     /// Prepended to the system prompt, ahead of every other block.
     pub instructions: Option<&'static str>,

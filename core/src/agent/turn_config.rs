@@ -80,7 +80,7 @@ pub async fn resolve(
         .collect();
 
     let (tool_defs, deferred_tools, approval_policies) = if character.supports_tools {
-        let enabled = enabled_tools(db, assistant.as_ref()).await?;
+        let enabled = enabled_tools(assistant.as_ref());
 
         // 1. Collect built-in + custom + MCP tools additively from built-in mixins.
         let mut builtin_declared: Vec<DeclaredTool> = Vec::new();
@@ -88,7 +88,7 @@ pub async fn resolve(
             builtin_declared.extend(mixin.collect_declared(registry));
         }
 
-        // Apply assistant preset / explicit allow-list to built-in/custom/MCP tools.
+        // Apply assistant explicit allow-list to built-in/custom/MCP tools.
         // Mode-owned tools (enter_plan/exit_plan/read_plan/update_plan) are
         // managed by `apply_mode` below, so we strip any pre-declared copies
         // only through `apply_mode`.
@@ -97,7 +97,7 @@ pub async fn resolve(
         }
 
         // 2. Collect plugin mixin tools & owned names. Plugin mixins replace
-        // identically named registry entries and survive assistant presets.
+        // identically named registry entries and survive assistant allow-lists.
         let mut owned_by_plugins: HashSet<String> = HashSet::new();
         let mut plugin_declared: Vec<DeclaredTool> = Vec::new();
         for plugin in &character.plugin_mixins {
@@ -274,33 +274,10 @@ pub async fn resolve_on(
         .map_err(|error| error.to_string())?
 }
 
-/// Tool filtering as configured on the assistant: preset wins over an explicit
-/// list, and neither means every tool declared by the character's mixins is allowed.
-async fn enabled_tools(
-    db: &impl crate::db::sea::cap::Read,
-    assistant: Option<&assistant::Model>,
-) -> Result<Option<Vec<String>>, String> {
-    let Some(assistant) = assistant else {
-        return Ok(None);
-    };
-    if let Some(preset_id) = assistant.tool_preset_id.as_ref() {
-        let preset = crate::db::sea::ops::tool_preset::get(db, preset_id)
-            .await
-            .map_err(|error| {
-                format!(
-                    "assistant {} references unreadable tool preset {preset_id}: {error}",
-                    assistant.id
-                )
-            })?
-            .ok_or_else(|| {
-                format!(
-                    "assistant {} references unreadable tool preset {preset_id}: it no longer exists",
-                    assistant.id
-                )
-            })?;
-        return Ok(Some(preset.tool_names.0));
-    }
-    Ok(assistant.enabled_tools.as_ref().map(|tools| tools.0.clone()))
+/// Tool filtering as configured on the assistant: `None` means every tool
+/// declared by the character's mixins is allowed.
+fn enabled_tools(assistant: Option<&assistant::Model>) -> Option<Vec<String>> {
+    assistant.and_then(|a| a.enabled_tools.as_ref().map(|tools| tools.0.clone()))
 }
 
 #[cfg(test)]
@@ -329,7 +306,7 @@ mod tests {
         execute_for_tests(db, statement).await.unwrap();
     }
 
-    fn assistant_with(preset: Option<&str>, enabled: Option<&str>) -> assistant::Model {
+    fn assistant_with(enabled: Option<&str>) -> assistant::Model {
         assistant::Model {
             id: "a1".into(),
             name: "A".into(),
@@ -350,7 +327,6 @@ mod tests {
             enabled_tools: enabled.map(|json| crate::db::types::Json::decode(json).unwrap()),
             thinking_enabled: crate::db::types::SqlBool::FALSE,
             thinking_budget: None,
-            tool_preset_id: preset.map(str::to_string),
             auto_compact_enabled: crate::db::types::SqlBool::FALSE,
             cache_ttl: None,
             cache_expiry_policy: crate::agent::cache_warmer::CacheExpiryPolicy::Compact,
@@ -359,16 +335,6 @@ mod tests {
             logical_model_id: None,
             deployment_id: None,
         }
-    }
-
-    async fn seed_preset(db: &Db, id: &str, tools: &str) {
-        sql(
-            db,
-            &format!(
-                "INSERT INTO tool_presets (id, name, tool_names, created_at, updated_at) VALUES ('{id}', '{id}', '{tools}', 1, 1)"
-            ),
-        )
-        .await;
     }
 
     fn switchable(id: Option<&str>) -> Modes {
@@ -489,41 +455,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_preset_beats_the_explicit_list_for_every_caller() {
+    async fn explicit_allow_list_narrows_mounted_tools() {
         let (db, reg) = setup().await;
-        seed_preset(&db, "p1", r#"["read_file","glob"]"#).await;
 
-        let assistant = assistant_with(Some("p1"), Some(r#"["write_file","run_command"]"#));
+        let assistant = assistant_with(Some(r#"["read_file","glob"]"#));
         let cfg = resolve_ok(&db, &reg, input(switchable(None), Some(assistant))).await;
 
         assert!(cfg.offered.contains("read_file"));
         assert!(cfg.offered.contains("glob"));
         assert!(!cfg.offered.contains("write_file"));
         assert!(!cfg.offered.contains("run_command"));
-    }
-
-    #[tokio::test]
-    async fn a_missing_preset_is_an_error() {
-        let (db, reg) = setup().await;
-        let assistant = assistant_with(Some("gone"), None);
-        let error = resolve_on(&db, &reg, input(switchable(None), Some(assistant)))
-            .await
-            .err()
-            .expect("dangling preset must fail");
-        assert!(error.contains("unreadable tool preset"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn a_corrupt_preset_payload_is_an_error() {
-        let (db, reg) = setup().await;
-        seed_preset(&db, "broken", "not json at all").await;
-        let assistant = assistant_with(Some("broken"), None);
-        let error = resolve_on(&db, &reg, input(switchable(None), Some(assistant)))
-            .await
-            .err()
-            .expect("malformed preset JSON must fail");
-        assert!(error.contains("unreadable tool preset broken"), "{error}");
-        assert!(error.contains("malformed"), "{error}");
     }
 
     #[tokio::test]
@@ -562,7 +503,7 @@ mod tests {
     #[tokio::test]
     async fn assistant_allow_list_cannot_widen_character_mixins() {
         let (db, reg) = setup().await;
-        let assistant = assistant_with(None, Some(r#"["read_file","write_file","web_search"]"#));
+        let assistant = assistant_with(Some(r#"["read_file","write_file","web_search"]"#));
         let cfg = resolve_ok(
             &db,
             &reg,
