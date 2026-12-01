@@ -17,6 +17,7 @@ use meridian_provider_sdk::client::{HttpTransport, Request, RequestBody, Reqwest
 pub struct AnthropicMessagesProvider {
     base_url: String,
     api_key: String,
+    provider_id: Option<String>,
 }
 
 /// Compatibility alias for callers migrating from `AnthropicProvider`.
@@ -39,19 +40,25 @@ impl AnthropicMessagesProvider {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
+            provider_id: None,
         }
     }
 
+    pub fn with_provider_id(mut self, provider_id: Option<String>) -> Self {
+        self.provider_id = provider_id.filter(|id| !id.is_empty());
+        self
+    }
+
     /// Whether an assistant row has Messages-API blocks to put back.
-    fn has_replayable_state(m: &ChatMessage, model: &str) -> bool {
-        m.provider_state
-            .as_ref()
-            .is_some_and(|s| s.anthropic_blocks_for(model).is_some() || s.anthropic_signature_for(model).is_some())
+    fn has_replayable_state(m: &ChatMessage, model: &str, provider_id: Option<&str>) -> bool {
+        m.provider_state.as_ref().is_some_and(|s| {
+            s.anthropic_blocks_for_provider(model, provider_id).is_some() || s.anthropic_signature_for(model).is_some()
+        })
     }
 
     #[cfg(test)]
     fn serialize_messages(messages: &[ChatMessage], model: &str) -> Result<Vec<serde_json::Value>, ProviderError> {
-        Self::serialize_messages_marking_user(messages, model, false).map(|(out, _)| out)
+        Self::serialize_messages_marking_user(messages, model, None, false).map(|(out, _)| out)
     }
 
     /// The wire messages, and the index of the last one that is a persisted user
@@ -63,6 +70,7 @@ impl AnthropicMessagesProvider {
     fn serialize_messages_marking_user(
         messages: &[ChatMessage],
         model: &str,
+        provider_id: Option<&str>,
         use_client_tool_reference: bool,
     ) -> Result<(Vec<serde_json::Value>, Option<usize>), ProviderError> {
         let mut out: Vec<serde_json::Value> = Vec::new();
@@ -139,41 +147,88 @@ impl AnthropicMessagesProvider {
             // left blocks behind — a `pause_turn` round has neither text nor a
             // client call and still has to be replayed whole, or the server
             // tool it ran is lost and the model starts the search over.
-            if m.role == "assistant" && (m.tool_calls.is_some() || Self::has_replayable_state(m, model)) {
+            if m.role == "assistant" && (m.tool_calls.is_some() || Self::has_replayable_state(m, model, provider_id)) {
                 let mut content: Vec<serde_json::Value> = Vec::new();
-                if let Some(blocks) = m.provider_state.as_ref().and_then(|s| s.anthropic_blocks_for(model)) {
-                    // Verbatim, in order. Thinking has to come first and a
-                    // server tool's result has to follow its call, and both
-                    // are true of the order they were produced in.
+                if let Some(blocks) = m
+                    .provider_state
+                    .as_ref()
+                    .and_then(|s| s.anthropic_blocks_for_provider(model, provider_id))
+                {
+                    // Replay verbatim at each block's recorded `position`,
+                    // interleaving any rebuilt `text` / `tool_use` blocks into
+                    // the gaps rather than shoving every stored block ahead of
+                    // text. Preserves chronological block order required by
+                    // Anthropic's thinking signature and prefix binding rules.
+                    let mut parsed_blocks: Vec<(usize, serde_json::Value)> = Vec::with_capacity(blocks.len());
                     for block in blocks {
                         let value: serde_json::Value = serde_json::from_str(&block.block_json).map_err(|e| {
                             ProviderError::Parse(format!("stored Anthropic block {} is not JSON: {e}", block.position))
                         })?;
-                        content.push(value);
+                        parsed_blocks.push((block.position, value));
                     }
-                } else if let (Some(reasoning), Some(sig)) = (
-                    m.reasoning_content.as_ref(),
-                    m.provider_state.as_ref().and_then(|s| s.anthropic_signature_for(model)),
-                ) && !reasoning.is_empty()
-                    && !sig.is_empty()
-                {
-                    // Rows from before whole blocks were kept: the signature
-                    // alone, re-attached to the reasoning it signed.
-                    content.push(serde_json::json!({
-                        "type": "thinking", "thinking": reasoning, "signature": sig,
-                    }));
-                }
-                if !m.content.is_empty() {
-                    content.push(serde_json::json!({"type": "text", "text": m.content}));
-                }
-                for tc in m.tool_calls.iter().flatten() {
-                    let args = crate::decode_tool_arguments(&tc.arguments, &tc.id).map_err(ProviderError::Parse)?;
-                    content.push(serde_json::json!({
-                        "type": "tool_use",
-                        "id": tc.id,
-                        "name": crate::wire_tool_call_name(&tc.name),
-                        "input": args,
-                    }));
+                    parsed_blocks.sort_by_key(|(pos, _)| *pos);
+
+                    let has_stored_text = parsed_blocks
+                        .iter()
+                        .any(|(_, b)| b.get("type").and_then(|t| t.as_str()) == Some("text"));
+                    let mut others = std::collections::VecDeque::new();
+                    if !has_stored_text && !m.content.is_empty() {
+                        others.push_back(serde_json::json!({"type": "text", "text": m.content}));
+                    }
+                    for tc in m.tool_calls.iter().flatten() {
+                        let already_stored = parsed_blocks.iter().any(|(_, b)| {
+                            b.get("type").and_then(|t| t.as_str()) == Some("tool_use")
+                                && b.get("id").and_then(|id| id.as_str()) == Some(tc.id.as_str())
+                        });
+                        if !already_stored {
+                            let args =
+                                crate::decode_tool_arguments(&tc.arguments, &tc.id).map_err(ProviderError::Parse)?;
+                            others.push_back(serde_json::json!({
+                                "type": "tool_use",
+                                "id": tc.id,
+                                "name": crate::wire_tool_call_name(&tc.name),
+                                "input": args,
+                            }));
+                        }
+                    }
+
+                    let total = parsed_blocks.len() + others.len();
+                    let mut stored = parsed_blocks.into_iter().peekable();
+                    for index in 0..total {
+                        let its_turn = stored.peek().is_some_and(|(pos, _)| *pos <= index);
+                        if its_turn || others.is_empty() {
+                            if let Some((_, value)) = stored.next() {
+                                content.push(value);
+                            }
+                        } else if let Some(other) = others.pop_front() {
+                            content.push(other);
+                        }
+                    }
+                } else {
+                    if let (Some(reasoning), Some(sig)) = (
+                        m.reasoning_content.as_ref(),
+                        m.provider_state.as_ref().and_then(|s| s.anthropic_signature_for(model)),
+                    ) && !reasoning.is_empty()
+                        && !sig.is_empty()
+                    {
+                        // Rows from before whole blocks were kept: the signature
+                        // alone, re-attached to the reasoning it signed.
+                        content.push(serde_json::json!({
+                            "type": "thinking", "thinking": reasoning, "signature": sig,
+                        }));
+                    }
+                    if !m.content.is_empty() {
+                        content.push(serde_json::json!({"type": "text", "text": m.content}));
+                    }
+                    for tc in m.tool_calls.iter().flatten() {
+                        let args = crate::decode_tool_arguments(&tc.arguments, &tc.id).map_err(ProviderError::Parse)?;
+                        content.push(serde_json::json!({
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": crate::wire_tool_call_name(&tc.name),
+                            "input": args,
+                        }));
+                    }
                 }
                 // An assistant message with nothing in it is a 400, and there
                 // is nothing to say for it anyway.
@@ -258,34 +313,57 @@ impl AnthropicMessagesProvider {
         serde_json::json!({ "type": "url", "url": url })
     }
 
-    /// Put a breakpoint on the last block of the last message.
+    /// Anthropic forbids placing `cache_control` directly on `thinking` or
+    /// `redacted_thinking` blocks (400 validation error).
+    fn is_cacheable_block(block: &serde_json::Value) -> bool {
+        block.as_object().is_some_and(|obj| {
+            !matches!(
+                obj.get("type").and_then(|t| t.as_str()),
+                Some("thinking" | "redacted_thinking")
+            )
+        })
+    }
+
+    /// Put a breakpoint on the last cacheable block of the conversation.
     ///
     /// Within a turn, the prefix up to here is what the next round repeats
     /// verbatim, so this is the marker that makes the tool loop cacheable rather
-    /// than only the system prompt.
+    /// than only the system prompt. Walks backwards when the trailing message
+    /// contains only uncacheable thinking blocks (e.g. `pause_turn`).
     fn mark_last_block_cacheable(messages: &mut [serde_json::Value], ttl: Option<PromptCacheTtl>) {
-        if let Some(last) = messages.last_mut() {
-            Self::mark_block_cacheable(last, ttl);
+        for message in messages.iter_mut().rev() {
+            if Self::mark_block_cacheable(message, ttl) {
+                break;
+            }
         }
     }
 
-    /// Put a breakpoint on the last block of one message. A string body is
-    /// promoted to one text block, since only a block can carry the marker.
-    /// Idempotent: marking a message twice leaves one marker, which is what
-    /// lets the "last user message" and "last message" breakpoints coincide.
-    fn mark_block_cacheable(message: &mut serde_json::Value, ttl: Option<PromptCacheTtl>) {
+    /// Put a breakpoint on the last cacheable block of one message. A string
+    /// body is promoted to one text block, since only a block can carry the
+    /// marker. Idempotent: marking a message twice leaves one marker, which is
+    /// what lets the "last user message" and "last message" breakpoints coincide.
+    /// Returns `false` if the message has no cacheable block (e.g. only
+    /// `thinking` / `redacted_thinking`).
+    fn mark_block_cacheable(message: &mut serde_json::Value, ttl: Option<PromptCacheTtl>) -> bool {
         match message.get_mut("content") {
             Some(serde_json::Value::Array(blocks)) => {
-                if let Some(serde_json::Value::Object(block)) = blocks.last_mut() {
+                if let Some(serde_json::Value::Object(block)) = blocks
+                    .iter_mut()
+                    .rev()
+                    .find(|candidate| Self::is_cacheable_block(candidate))
+                {
                     block.insert("cache_control".into(), ephemeral(ttl));
+                    return true;
                 }
+                false
             }
             Some(serde_json::Value::String(text)) if !text.is_empty() => {
                 let text = std::mem::take(text);
                 message["content"] =
                     serde_json::json!([{ "type": "text", "text": text, "cache_control": ephemeral(ttl) }]);
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -349,8 +427,12 @@ impl AnthropicMessagesProvider {
         let use_client_tool_reference = params.deferred_tool_mode == crate::DeferredToolMode::AnthropicDeferred
             && effective_strategy == crate::AnthropicToolSearchStrategy::ClientToolReference;
 
-        let (mut wire_messages, last_user) =
-            Self::serialize_messages_marking_user(messages, &params.model, use_client_tool_reference)?;
+        let (mut wire_messages, last_user) = Self::serialize_messages_marking_user(
+            messages,
+            &params.model,
+            self.provider_id.as_deref(),
+            use_client_tool_reference,
+        )?;
         if let Some(i) = last_user {
             Self::mark_block_cacheable(&mut wire_messages[i], params.cache_ttl);
         }
@@ -894,6 +976,41 @@ struct StreamState {
     /// opposed to the empty ones `display: "omitted"` returns. Kept apart from
     /// `blocks`, which `content_block_stop` empties as it hands each one over.
     spoke_thinking: bool,
+    /// Completed `text` blocks held back until we know whether this turn needs
+    /// verbatim text replay (because another non-text/non-tool block appears
+    /// after text, or a text block carries citations). Ordinary `[thinking,
+    /// text, tool_use]` turns leave this unemitted so storage stays lean.
+    pending_text_blocks: Vec<(usize, serde_json::Value)>,
+    /// Once true, all remaining `text` blocks in this turn are emitted verbatim
+    /// at their original index so chronological order survives round-trip.
+    interleaved_text: bool,
+    /// Local provider row ID attached to emitted `AnthropicContentBlock` updates.
+    provider_id: Option<String>,
+}
+
+/// Append a streamed delta fragment to a JSON object's string field,
+/// initializing the field when `content_block_start` omitted it (for example,
+/// Anthropic's documented `{"type":"thinking","thinking":""}` omits
+/// `"signature"` until `signature_delta` arrives).
+fn append_block_string_field(block: &mut serde_json::Value, key: &str, piece: &str) {
+    if let Some(serde_json::Value::String(acc)) = block.get_mut(key) {
+        acc.push_str(piece);
+    } else if let Some(obj) = block.as_object_mut() {
+        obj.insert(key.to_string(), serde_json::Value::String(piece.to_string()));
+    }
+}
+
+fn flush_pending_text_blocks(state: &mut StreamState, model: &str, out: &mut Vec<Result<StreamEvent, ProviderError>>) {
+    for (position, text_block) in std::mem::take(&mut state.pending_text_blocks) {
+        out.push(Ok(StreamEvent::ProviderStateUpdate {
+            update: ProviderStateUpdate::AnthropicContentBlock {
+                model: model.to_string(),
+                position,
+                block_json: text_block.to_string(),
+                provider_id: state.provider_id.clone(),
+            },
+        }));
+    }
 }
 
 /// The block types that are reconstructed from the row rather than replayed.
@@ -970,8 +1087,14 @@ fn absorb(
                         }));
                     }
                 }
-                "text" => {}
+                "text" => {
+                    state.blocks.insert(index, block);
+                }
                 "server_tool_use" => {
+                    if !state.pending_text_blocks.is_empty() {
+                        state.interleaved_text = true;
+                        flush_pending_text_blocks(state, model, &mut out);
+                    }
                     if let (Some(id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) {
                         out.push(Ok(StreamEvent::ServerToolCall(ServerToolCall {
                             id: id.to_string(),
@@ -985,6 +1108,10 @@ fn absorb(
                     state.blocks.insert(index, block);
                 }
                 other => {
+                    if !state.pending_text_blocks.is_empty() {
+                        state.interleaved_text = true;
+                        flush_pending_text_blocks(state, model, &mut out);
+                    }
                     if !is_documented_block(other) {
                         warn_unknown_event("anthropic_content_block", other);
                     }
@@ -1022,15 +1149,16 @@ fn absorb(
             match delta.delta_type.as_deref().unwrap_or("") {
                 "text_delta" => {
                     if let Some(t) = delta.text.filter(|t| !t.is_empty()) {
+                        if let Some(block) = state.blocks.get_mut(&index) {
+                            append_block_string_field(block, "text", &t);
+                        }
                         out.push(Ok(StreamEvent::Text { content: t }));
                     }
                 }
                 "thinking_delta" => {
                     if let Some(t) = delta.thinking.filter(|t| !t.is_empty()) {
-                        if let Some(serde_json::Value::String(acc)) =
-                            state.blocks.get_mut(&index).and_then(|b| b.get_mut("thinking"))
-                        {
-                            acc.push_str(&t);
+                        if let Some(block) = state.blocks.get_mut(&index) {
+                            append_block_string_field(block, "thinking", &t);
                         }
                         state.spoke_thinking = true;
                         out.push(Ok(StreamEvent::Reasoning { content: t }));
@@ -1038,10 +1166,9 @@ fn absorb(
                 }
                 "signature_delta" => {
                     if let Some(sig) = delta.signature.filter(|s| !s.is_empty())
-                        && let Some(serde_json::Value::String(acc)) =
-                            state.blocks.get_mut(&index).and_then(|b| b.get_mut("signature"))
+                        && let Some(block) = state.blocks.get_mut(&index)
                     {
-                        acc.push_str(&sig);
+                        append_block_string_field(block, "signature", &sig);
                     }
                 }
                 "input_json_delta" => {
@@ -1088,16 +1215,37 @@ fn absorb(
                     }
                 }
             }
-            if let Some(block) = state.blocks.remove(&index)
-                && !is_rebuilt_from_row(block["type"].as_str().unwrap_or(""))
-            {
-                out.push(Ok(StreamEvent::ProviderStateUpdate {
-                    update: ProviderStateUpdate::AnthropicContentBlock {
-                        model: model.to_string(),
-                        position: index,
-                        block_json: block.to_string(),
-                    },
-                }));
+            if let Some(block) = state.blocks.remove(&index) {
+                let block_type = block["type"].as_str().unwrap_or("");
+                if block_type == "text" {
+                    let has_citations = block
+                        .get("citations")
+                        .and_then(|c| c.as_array())
+                        .is_some_and(|list| !list.is_empty());
+                    if has_citations || state.interleaved_text {
+                        state.interleaved_text = true;
+                        flush_pending_text_blocks(state, model, &mut out);
+                        out.push(Ok(StreamEvent::ProviderStateUpdate {
+                            update: ProviderStateUpdate::AnthropicContentBlock {
+                                model: model.to_string(),
+                                position: index,
+                                block_json: block.to_string(),
+                                provider_id: state.provider_id.clone(),
+                            },
+                        }));
+                    } else {
+                        state.pending_text_blocks.push((index, block));
+                    }
+                } else if !is_rebuilt_from_row(block_type) {
+                    out.push(Ok(StreamEvent::ProviderStateUpdate {
+                        update: ProviderStateUpdate::AnthropicContentBlock {
+                            model: model.to_string(),
+                            position: index,
+                            block_json: block.to_string(),
+                            provider_id: state.provider_id.clone(),
+                        },
+                    }));
+                }
             }
         }
         "message_delta" => {
@@ -1152,7 +1300,10 @@ impl ChatProvider for AnthropicMessagesProvider {
         let req = self.build_request(&messages, tools_opt, &params, true)?;
         let resp = transport.stream(req).await?;
         let model = params.model.clone();
-        let mut state = StreamState::default();
+        let mut state = StreamState {
+            provider_id: self.provider_id.clone(),
+            ..Default::default()
+        };
 
         let stream = resp
             .bytes
@@ -1200,12 +1351,45 @@ impl ChatProvider for AnthropicMessagesProvider {
         let mut tool_calls = Vec::new();
         let mut blocks = Vec::new();
 
+        // Keep `text` blocks verbatim when any carries citations or when a
+        // non-text/non-tool block appears after a `text` block (interleaved
+        // server tools / thinking), so replay preserves exact block order and
+        // citations without duplicating text.
+        let mut seen_text = false;
+        let mut keep_text_blocks = false;
+        for block in &parsed.content {
+            match block["type"].as_str().unwrap_or("") {
+                "text" => {
+                    seen_text = true;
+                    if block
+                        .get("citations")
+                        .and_then(|c| c.as_array())
+                        .is_some_and(|list| !list.is_empty())
+                    {
+                        keep_text_blocks = true;
+                    }
+                }
+                "tool_use" => {}
+                _ => {
+                    if seen_text {
+                        keep_text_blocks = true;
+                    }
+                }
+            }
+        }
+
         for (position, block) in parsed.content.iter().enumerate() {
             let block_type = block["type"].as_str().unwrap_or("");
             match block_type {
                 "text" => {
                     if let Some(t) = block["text"].as_str() {
                         text.push_str(t);
+                    }
+                    if keep_text_blocks {
+                        blocks.push(crate::state::AnthropicContentBlock {
+                            position,
+                            block_json: block.to_string(),
+                        });
                     }
                 }
                 "tool_use" => {
@@ -1255,7 +1439,10 @@ impl ChatProvider for AnthropicMessagesProvider {
                     protocol: "messages".into(),
                     model: params.model,
                 },
-                payload: ProviderStatePayload::AnthropicContentBlocks { blocks },
+                payload: ProviderStatePayload::AnthropicContentBlocks {
+                    blocks,
+                    provider_id: self.provider_id.clone(),
+                },
             }),
         })
     }
@@ -1447,6 +1634,7 @@ mod tests {
                         block_json: (*json).into(),
                     })
                     .collect(),
+                provider_id: None,
             },
         }
     }
@@ -2184,6 +2372,7 @@ mod tests {
                         model,
                         position,
                         block_json,
+                        ..
                     },
             } => {
                 assert_eq!(model, "claude-opus-5");
@@ -2373,6 +2562,226 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn signature_delta_and_thinking_delta_initialize_missing_fields_per_official_sse() {
+        let mut state = StreamState::default();
+        // Anthropic's official SSE omits `"signature"` in `content_block_start`.
+        feed(
+            &mut state,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        );
+        feed(
+            &mut state,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 1"}}"#,
+        );
+        feed(
+            &mut state,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EqQBCgIYAh"}}"#,
+        );
+        let events = feed(&mut state, r#"{"type":"content_block_stop","index":0}"#);
+        let Some(StreamEvent::ProviderStateUpdate {
+            update: ProviderStateUpdate::AnthropicContentBlock { block_json, .. },
+        }) = events.first()
+        else {
+            panic!("expected thinking block update, got {events:?}");
+        };
+        let block: serde_json::Value = serde_json::from_str(block_json).unwrap();
+        assert_eq!(block["thinking"], "step 1");
+        assert_eq!(block["signature"], "EqQBCgIYAh");
+    }
+
+    #[test]
+    fn cache_control_never_lands_on_thinking_or_redacted_thinking_blocks() {
+        let provider = AnthropicMessagesProvider::new("https://api.anthropic.com", "k");
+        let mut paused = ChatMessage::assistant("");
+        paused.provider_state = Some(blocks_state(
+            "claude-opus-5",
+            &[
+                (0, r#"{"type":"thinking","thinking":"hm","signature":"sig"}"#),
+                (1, r#"{"type":"redacted_thinking","data":"opaque"}"#),
+            ],
+        ));
+        let params = ChatParams {
+            model: "claude-opus-5".into(),
+            max_tokens: Some(4096),
+            ..Default::default()
+        };
+        let req = provider
+            .build_request(&[ChatMessage::user("hi"), paused], None, &params, true)
+            .unwrap();
+        let RequestBody::Json(body) = req.body.unwrap() else {
+            panic!("expected json body");
+        };
+        let msgs = body["messages"].as_array().unwrap();
+        for block in msgs[1]["content"].as_array().unwrap() {
+            assert!(
+                block.get("cache_control").is_none(),
+                "thinking / redacted_thinking must never receive cache_control: {block}"
+            );
+        }
+        assert!(
+            msgs[0]["content"][0].get("cache_control").is_some(),
+            "breakpoint falls back to preceding cacheable message"
+        );
+    }
+
+    #[test]
+    fn interleaved_text_and_citations_preserve_chronological_order_on_replay() {
+        let mut state = StreamState {
+            provider_id: Some("prov-anth".into()),
+            ..Default::default()
+        };
+        let mut acc = crate::state::ProviderStateAccumulator::default();
+        let mut apply_events = |events: Vec<StreamEvent>| {
+            for ev in events {
+                if let StreamEvent::ProviderStateUpdate { update } = ev {
+                    acc.apply(update).unwrap();
+                }
+            }
+        };
+
+        apply_events(feed(
+            &mut state,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        ));
+        apply_events(feed(
+            &mut state,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"t0"}}"#,
+        ));
+        apply_events(feed(
+            &mut state,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"s0"}}"#,
+        ));
+        apply_events(feed(&mut state, r#"{"type":"content_block_stop","index":0}"#));
+
+        apply_events(feed(
+            &mut state,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+        ));
+        apply_events(feed(
+            &mut state,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"searching..."}}"#,
+        ));
+        apply_events(feed(&mut state, r#"{"type":"content_block_stop","index":1}"#));
+
+        apply_events(feed(
+            &mut state,
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"server_tool_use","id":"srv_1","name":"web_search","input":{}}}"#,
+        ));
+        apply_events(feed(
+            &mut state,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"rust\"}"}}"#,
+        ));
+        apply_events(feed(&mut state, r#"{"type":"content_block_stop","index":2}"#));
+
+        apply_events(feed(
+            &mut state,
+            r#"{"type":"content_block_start","index":3,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_1","content":[]}}"#,
+        ));
+        apply_events(feed(&mut state, r#"{"type":"content_block_stop","index":3}"#));
+
+        apply_events(feed(
+            &mut state,
+            r#"{"type":"content_block_start","index":4,"content_block":{"type":"thinking","thinking":""}}"#,
+        ));
+        apply_events(feed(
+            &mut state,
+            r#"{"type":"content_block_delta","index":4,"delta":{"type":"thinking_delta","thinking":"t4"}}"#,
+        ));
+        apply_events(feed(
+            &mut state,
+            r#"{"type":"content_block_delta","index":4,"delta":{"type":"signature_delta","signature":"s4"}}"#,
+        ));
+        apply_events(feed(&mut state, r#"{"type":"content_block_stop","index":4}"#));
+
+        apply_events(feed(
+            &mut state,
+            r#"{"type":"content_block_start","index":5,"content_block":{"type":"text","text":""}}"#,
+        ));
+        apply_events(feed(
+            &mut state,
+            r#"{"type":"content_block_delta","index":5,"delta":{"type":"text_delta","text":"found it"}}"#,
+        ));
+        apply_events(feed(
+            &mut state,
+            r#"{"type":"content_block_delta","index":5,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","url":"https://rust-lang.org"}}}"#,
+        ));
+        apply_events(feed(&mut state, r#"{"type":"content_block_stop","index":5}"#));
+
+        let mut assistant = ChatMessage::assistant_with_tools(
+            "searching...found it",
+            Some("t0\n\nt4".into()),
+            vec![ToolCall {
+                id: "toolu_1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        assistant.provider_state = acc.finish();
+
+        let (out, _) =
+            AnthropicProvider::serialize_messages_marking_user(&[assistant], "claude-opus-5", Some("prov-anth"), false)
+                .unwrap();
+        let blocks = out[0]["content"].as_array().unwrap();
+        let types: Vec<&str> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            types,
+            [
+                "thinking",
+                "text",
+                "server_tool_use",
+                "web_search_tool_result",
+                "thinking",
+                "text",
+                "tool_use",
+            ]
+        );
+        assert_eq!(blocks[1]["text"], "searching...");
+        assert_eq!(blocks[5]["text"], "found it");
+        assert_eq!(blocks[5]["citations"][0]["url"], "https://rust-lang.org");
+    }
+
+    #[test]
+    fn anthropic_blocks_are_scoped_by_provider_id_and_keep_legacy_rows_replayable() {
+        let mut acc = crate::state::ProviderStateAccumulator::default();
+        acc.apply(ProviderStateUpdate::AnthropicContentBlock {
+            model: "claude-opus-5".into(),
+            position: 0,
+            block_json: r#"{"type":"thinking","thinking":"hm","signature":"sig"}"#.into(),
+            provider_id: Some("prov-a".into()),
+        })
+        .unwrap();
+        let mut assistant = ChatMessage::assistant("ok");
+        assistant.provider_state = acc.finish();
+
+        // Same provider replays the thinking block.
+        let (same, _) = AnthropicProvider::serialize_messages_marking_user(
+            &[assistant.clone()],
+            "claude-opus-5",
+            Some("prov-a"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(same[0]["content"][0]["type"], "thinking");
+
+        // Different provider drops the foreign thinking block rather than sending a foreign signature.
+        let (other, _) =
+            AnthropicProvider::serialize_messages_marking_user(&[assistant], "claude-opus-5", Some("prov-b"), false)
+                .unwrap();
+        assert_eq!(other[0]["content"], "ok");
+
+        // Legacy row (provider_id: None) still replays to matching model.
+        let mut legacy = ChatMessage::assistant("ok");
+        legacy.provider_state = Some(blocks_state(
+            "claude-opus-5",
+            &[(0, r#"{"type":"thinking","thinking":"hm","signature":"sig"}"#)],
+        ));
+        let (replayed_legacy, _) =
+            AnthropicProvider::serialize_messages_marking_user(&[legacy], "claude-opus-5", Some("prov-b"), false)
+                .unwrap();
+        assert_eq!(replayed_legacy[0]["content"][0]["type"], "thinking");
     }
 }
 

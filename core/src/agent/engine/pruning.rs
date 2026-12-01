@@ -92,8 +92,22 @@ pub(crate) fn prune_tool_results(messages: &mut [ChatMessage], config: &PruningC
         };
     }
 
+    // Anthropic binds every `thinking` / `redacted_thinking` block to the exact
+    // byte prefix preceding it; mutating any earlier tool result triggers an
+    // unrecoverable 400 ("The block is bound to a different conversation").
+    // Leave every message before the latest prefix-bound thinking row intact
+    // and let compaction rewrite the history cleanly instead.
+    let prefix_bound_floor = messages.iter().rposition(|m| {
+        m.provider_state
+            .as_ref()
+            .is_some_and(|state| state.has_prefix_bound_thinking())
+    });
+
     for (i, msg) in messages.iter_mut().enumerate() {
         if msg.role != "tool" {
+            continue;
+        }
+        if prefix_bound_floor.is_some_and(|floor| i < floor) {
             continue;
         }
 
@@ -315,5 +329,47 @@ mod tests {
         let config = PruningConfig::default();
         prune_tool_results(&mut msgs, &config);
         assert_eq!(msgs[0].content.len(), 5000);
+    }
+
+    #[test]
+    fn tool_results_before_anthropic_thinking_block_are_never_pruned() {
+        use crate::provider::state::{
+            AnthropicContentBlock, ProviderState, ProviderStatePayload, ProviderStateProducer,
+        };
+
+        let big = big_content(5000);
+        let mut msgs = vec![user("hi"), assistant("old"), tool("c1", &big)];
+        for i in 0..10 {
+            msgs.push(user("ok"));
+            let mut reply = assistant(&format!("round {}", i + 1));
+            if i == 9 {
+                reply.provider_state = Some(ProviderState {
+                    version: 1,
+                    producer: ProviderStateProducer {
+                        vendor: "anthropic".into(),
+                        protocol: "messages".into(),
+                        model: "claude-opus-5".into(),
+                    },
+                    payload: ProviderStatePayload::AnthropicContentBlocks {
+                        blocks: vec![AnthropicContentBlock {
+                            position: 0,
+                            block_json: r#"{"type":"thinking","thinking":"hm","signature":"sig"}"#.into(),
+                        }],
+                        provider_id: None,
+                    },
+                });
+            }
+            msgs.push(reply);
+        }
+        let config = PruningConfig {
+            keep_last_n: 3,
+            hard_age: 10,
+            ..Default::default()
+        };
+        prune_tool_results(&mut msgs, &config);
+        assert_eq!(
+            msgs[2].content, big,
+            "mutating a tool result before a prefix-bound Anthropic thinking block triggers 400"
+        );
     }
 }

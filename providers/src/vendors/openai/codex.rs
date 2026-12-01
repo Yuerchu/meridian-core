@@ -237,7 +237,13 @@ fn serialize_codex_input(
                     "content": [{"type": "input_text", "text": rendered.content}],
                 }));
             }
-            "assistant" => input.extend(replay_assistant_turn_with_search(m, model, false)?),
+            "assistant" => input.extend(replay_assistant_turn_with_search(
+                m,
+                "openai",
+                crate::state::CODEX_RESPONSES_PROTOCOL,
+                model,
+                false,
+            )?),
             "tool" => {
                 if let Some(ref call_id) = m.tool_call_id {
                     let output = if m.origin == crate::MessageOrigin::ToolSearchResult {
@@ -268,6 +274,8 @@ fn serialize_codex_input(
 /// not fail loudly.
 pub(crate) fn replay_assistant_turn_with_search(
     m: &ChatMessage,
+    vendor: &str,
+    protocol: &str,
     model: &str,
     native_tool_search: bool,
 ) -> Result<Vec<serde_json::Value>, ProviderError> {
@@ -286,7 +294,7 @@ pub(crate) fn replay_assistant_turn_with_search(
     let mut replayed: Vec<_> = m
         .provider_state
         .as_ref()
-        .and_then(|state| state.codex_reasoning_for(model))
+        .and_then(|state| state.responses_reasoning_for(vendor, protocol, model))
         .unwrap_or_default()
         .iter()
         .filter_map(|item| {
@@ -413,6 +421,7 @@ impl ChatProvider for CodexProvider {
                             }
                             if let Some(captured) = crate::openai_responses::message_phase_update(
                                 &ev.data,
+                                "openai",
                                 crate::state::CODEX_RESPONSES_PROTOCOL,
                                 &model,
                             ) {

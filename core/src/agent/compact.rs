@@ -577,6 +577,7 @@ pub async fn do_compact_with_warm_cache(
     let forked_params = provider::ChatParams {
         max_tokens: Some(ceiling as i32),
         cache_read_only_tail: true,
+        allow_server_store: false,
         ..req.params
     };
 

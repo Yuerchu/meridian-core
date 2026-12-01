@@ -88,6 +88,7 @@ async fn destination(
     )
     .await;
     let credential = resolve_credential(secrets, &provider).await?;
+    let server_store = resolve_server_store(&provider)?;
     Ok(ResolvedProvider {
         base_url: provider.base_url.trim_end_matches('/').to_string(),
         provider_id: provider.id,
@@ -102,7 +103,43 @@ async fn destination(
         codex_client_version,
         google_compat_thinking_mode,
         google_include_thoughts_when_off,
+        server_store,
     })
+}
+
+/// Read the opt-in server-side state toggle from `provider.config_json`,
+/// gated strictly by each vendor's documented protocol support:
+/// - OpenAI Responses (`standard`, non-Codex, non-OpenRouter): `"responses.store"`
+/// - xAI Responses (`standard`, non-Codex): `"responses.store"`
+/// - Google Gemini Interactions: `"interactions.store"`
+/// - DeepSeek, OpenRouter, ChatGPT Codex, and all other protocols: always `false`.
+fn resolve_server_store(provider: &provider_entity::Model) -> Result<bool, String> {
+    use crate::provider::registry::{ApiFormat, ProviderType, TransportProfile};
+
+    if provider.codex_request_shape.get() || provider.transport_profile != TransportProfile::Standard {
+        return Ok(false);
+    }
+    if provider.catalog_id.as_deref() == Some("openrouter") {
+        return Ok(false);
+    }
+    let key = match (provider.provider_type, provider.api_format) {
+        (ProviderType::Openai | ProviderType::Xai, ApiFormat::Responses) => "responses.store",
+        (ProviderType::Google, ApiFormat::GeminiInteractions) => "interactions.store",
+        _ => return Ok(false),
+    };
+    let Some(raw) = provider.config_json.as_deref() else {
+        return Ok(false);
+    };
+    let map: std::collections::BTreeMap<String, serde_json::Value> = serde_json::from_str(raw)
+        .map_err(|error| format!("provider `{}` has invalid persisted config_json: {error}", provider.id))?;
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Bool(enabled)) => Ok(*enabled),
+        Some(_) => Err(format!(
+            "provider `{}` config_json.{key} must be a boolean",
+            provider.id
+        )),
+    }
 }
 
 pub async fn resolve_provider_config(
@@ -176,6 +213,7 @@ pub struct ResolvedProvider {
     pub local_backend: Option<LocalInferenceBackend>,
     pub google_compat_thinking_mode: provider::openai_compat::GoogleCompatThinkingMode,
     pub google_include_thoughts_when_off: bool,
+    pub server_store: bool,
 }
 
 impl ResolvedProvider {
@@ -196,6 +234,8 @@ impl ResolvedProvider {
             local_backend: self.local_backend,
             google_compat_thinking_mode: self.google_compat_thinking_mode,
             google_include_thoughts_when_off: self.google_include_thoughts_when_off,
+            provider_id: Some(&self.provider_id),
+            server_store: self.server_store,
         }
     }
 }
@@ -400,6 +440,7 @@ pub(crate) fn without_thinking(params: ChatParams) -> ChatParams {
         cache_key: None,
         cache_ttl: None,
         cache_read_only_tail: false,
+        allow_server_store: false,
         ..params
     }
 }
@@ -1565,5 +1606,144 @@ mod tests {
         .unwrap();
         assert_eq!(excluded.params.server_tools, vec![ServerToolKind::WebSearch]);
         assert_eq!(excluded.params.deferred_tool_mode, provider::DeferredToolMode::None);
+    }
+
+    #[test]
+    fn server_store_defaults_off_and_obeys_vendor_rules() {
+        use crate::db::types::SqlBool;
+        use crate::provider::CapabilityDomain;
+        use crate::provider::registry::{ApiFormat, CredentialKind, ProviderType, TransportProfile};
+
+        let make =
+            |provider_type, api_format, transport_profile, catalog_id: Option<&str>, codex: bool, cfg: Option<&str>| {
+                provider_entity::Model {
+                    id: "p1".into(),
+                    name: "Test".into(),
+                    provider_type,
+                    base_url: "https://example.test".into(),
+                    is_enabled: SqlBool::TRUE,
+                    sort_order: 0,
+                    created_at: 0,
+                    updated_at: 0,
+                    api_format,
+                    catalog_id: catalog_id.map(str::to_string),
+                    credential_kind: CredentialKind::ApiKey,
+                    transport_profile,
+                    icon: None,
+                    codex_request_shape: SqlBool::from(codex),
+                    local_backend: None,
+                    capability_domain: CapabilityDomain::Chat,
+                    config_json: cfg.map(str::to_string),
+                }
+            };
+
+        // Default off when config_json is absent.
+        assert!(
+            !resolve_server_store(&make(
+                ProviderType::Openai,
+                ApiFormat::Responses,
+                TransportProfile::Standard,
+                Some("openai"),
+                false,
+                None,
+            ))
+            .unwrap()
+        );
+
+        // OpenAI and xAI Responses allow opt-in `responses.store: true`.
+        assert!(
+            resolve_server_store(&make(
+                ProviderType::Openai,
+                ApiFormat::Responses,
+                TransportProfile::Standard,
+                Some("openai"),
+                false,
+                Some(r#"{"responses.store":true}"#),
+            ))
+            .unwrap()
+        );
+        assert!(
+            resolve_server_store(&make(
+                ProviderType::Xai,
+                ApiFormat::Responses,
+                TransportProfile::Standard,
+                Some("xai"),
+                false,
+                Some(r#"{"responses.store":true}"#),
+            ))
+            .unwrap()
+        );
+
+        // Google Interactions allows opt-in `interactions.store: true`.
+        assert!(
+            resolve_server_store(&make(
+                ProviderType::Google,
+                ApiFormat::GeminiInteractions,
+                TransportProfile::Standard,
+                Some("google"),
+                false,
+                Some(r#"{"interactions.store":true}"#),
+            ))
+            .unwrap()
+        );
+
+        // DeepSeek, OpenRouter, Codex Request Shape, and ChatGPT Codex are strictly stateless.
+        assert!(
+            !resolve_server_store(&make(
+                ProviderType::Deepseek,
+                ApiFormat::Responses,
+                TransportProfile::Standard,
+                Some("deepseek"),
+                false,
+                Some(r#"{"responses.store":true}"#),
+            ))
+            .unwrap()
+        );
+        assert!(
+            !resolve_server_store(&make(
+                ProviderType::Openai,
+                ApiFormat::Responses,
+                TransportProfile::Standard,
+                Some("openrouter"),
+                false,
+                Some(r#"{"responses.store":true}"#),
+            ))
+            .unwrap()
+        );
+        assert!(
+            !resolve_server_store(&make(
+                ProviderType::Openai,
+                ApiFormat::Responses,
+                TransportProfile::Standard,
+                Some("openai"),
+                true,
+                Some(r#"{"responses.store":true}"#),
+            ))
+            .unwrap()
+        );
+        assert!(
+            !resolve_server_store(&make(
+                ProviderType::Openai,
+                ApiFormat::Responses,
+                TransportProfile::ChatgptCodex,
+                Some("openai"),
+                false,
+                Some(r#"{"responses.store":true}"#),
+            ))
+            .unwrap()
+        );
+
+        // Non-boolean value fails fast instead of silently defaulting.
+        assert!(
+            resolve_server_store(&make(
+                ProviderType::Openai,
+                ApiFormat::Responses,
+                TransportProfile::Standard,
+                Some("openai"),
+                false,
+                Some(r#"{"responses.store":"yes"}"#),
+            ))
+            .is_err()
+        );
     }
 }

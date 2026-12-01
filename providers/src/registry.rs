@@ -5,7 +5,7 @@ use crate::protocols::gemma_tool::GemmaToolProvider;
 use crate::protocols::google_generate_content::GoogleGenerateContentProvider;
 use crate::protocols::google_interactions::GoogleInteractionsProvider;
 use crate::protocols::openai_chat::OpenAIChatProvider;
-use crate::protocols::openai_responses::OpenAIResponsesProvider;
+use crate::protocols::openai_responses::{OpenAIResponsesProvider, ResponsesVendor};
 use crate::vendors::deepseek::DeepSeekChatProvider;
 use crate::vendors::google::{GoogleCompatThinkingMode, GoogleOpenAIChatProvider};
 use crate::vendors::xai::XaiOpenAIChatProvider;
@@ -326,6 +326,14 @@ pub struct ProviderWire<'a> {
     /// Whether `gemini_generate_content` keeps `includeThoughts: true` when
     /// `thinking_enabled` is false (for relays that require it).
     pub google_include_thoughts_when_off: bool,
+    /// Local provider row ID scoping server-stored continuation anchors
+    /// (`previous_response_id` / `previous_interaction_id`).
+    pub provider_id: Option<&'a str>,
+    /// Opt-in server-side state storage (`store: true` + `previous_response_id`
+    /// on OpenAI/xAI Responses, or `previous_interaction_id` on Gemini
+    /// Interactions). Always `false` by default and ignored on stateless
+    /// backends (DeepSeek, OpenRouter, ChatGPT Codex, `codex_request_shape`).
+    pub server_store: bool,
 }
 
 /// Pick the adapter for a provider row.
@@ -351,6 +359,8 @@ pub fn create_provider(wire: ProviderWire<'_>) -> Result<Box<dyn ChatProvider>, 
         local_backend,
         google_compat_thinking_mode,
         google_include_thoughts_when_off,
+        provider_id,
+        server_store,
     } = wire;
     let codex_shape = super::openai_responses::CodexShape {
         enabled: codex_request_shape,
@@ -385,14 +395,18 @@ pub fn create_provider(wire: ProviderWire<'_>) -> Result<Box<dyn ChatProvider>, 
     }
 
     let provider: Box<dyn ChatProvider> = match provider_type {
-        ProviderType::Anthropic if api_format == ApiFormat::ChatCompletions => {
-            Box::new(AnthropicMessagesProvider::new(base_url, api_key))
-        }
+        ProviderType::Anthropic if api_format == ApiFormat::ChatCompletions => Box::new(
+            AnthropicMessagesProvider::new(base_url, api_key).with_provider_id(provider_id.map(str::to_string)),
+        ),
         ProviderType::Anthropic => {
             return Err("provider type `anthropic` requires the `chat_completions` API format".into());
         }
         ProviderType::Deepseek => match api_format {
-            ApiFormat::Responses => Box::new(OpenAIResponsesProvider::new(base_url, api_key, codex_shape.clone())),
+            ApiFormat::Responses => Box::new(
+                OpenAIResponsesProvider::new(base_url, api_key, codex_shape.clone())
+                    .with_vendor(ResponsesVendor::DeepSeek)
+                    .with_provider_id(provider_id.map(str::to_string)),
+            ),
             ApiFormat::ChatCompletions => Box::new(DeepSeekChatProvider::build(base_url, api_key)),
             other => {
                 return Err(format!(
@@ -401,7 +415,12 @@ pub fn create_provider(wire: ProviderWire<'_>) -> Result<Box<dyn ChatProvider>, 
             }
         },
         ProviderType::Xai => match api_format {
-            ApiFormat::Responses => Box::new(OpenAIResponsesProvider::new(base_url, api_key, codex_shape.clone())),
+            ApiFormat::Responses => Box::new(
+                OpenAIResponsesProvider::new(base_url, api_key, codex_shape.clone())
+                    .with_vendor(ResponsesVendor::Xai)
+                    .with_server_store(server_store)
+                    .with_provider_id(provider_id.map(str::to_string)),
+            ),
             ApiFormat::ChatCompletions => Box::new(XaiOpenAIChatProvider::build(base_url, api_key)),
             other => {
                 return Err(format!(
@@ -415,10 +434,16 @@ pub fn create_provider(wire: ProviderWire<'_>) -> Result<Box<dyn ChatProvider>, 
                     .with_include_thoughts_when_off(google_include_thoughts_when_off),
             ),
             ApiFormat::GeminiInteractions => match credential {
-                super::Credential::ApiKey(api_key) => Box::new(GoogleInteractionsProvider::new(base_url, api_key)),
-                super::Credential::GoogleVertexServiceAccount(json) => {
-                    Box::new(GoogleInteractionsProvider::new_vertex(base_url, json)?)
-                }
+                super::Credential::ApiKey(api_key) => Box::new(
+                    GoogleInteractionsProvider::new(base_url, api_key)
+                        .with_server_store(server_store)
+                        .with_provider_id(provider_id.map(str::to_string)),
+                ),
+                super::Credential::GoogleVertexServiceAccount(json) => Box::new(
+                    GoogleInteractionsProvider::new_vertex(base_url, json)?
+                        .with_server_store(server_store)
+                        .with_provider_id(provider_id.map(str::to_string)),
+                ),
                 super::Credential::ChatGpt(_) | super::Credential::None => unreachable!(),
             },
             ApiFormat::ChatCompletions => Box::new(GoogleOpenAIChatProvider::build(
@@ -434,7 +459,12 @@ pub fn create_provider(wire: ProviderWire<'_>) -> Result<Box<dyn ChatProvider>, 
         },
         ProviderType::Openai => match api_format {
             ApiFormat::ChatCompletions => Box::new(OpenAIChatProvider::new(base_url, api_key)),
-            ApiFormat::Responses => Box::new(OpenAIResponsesProvider::new(base_url, api_key, codex_shape.clone())),
+            ApiFormat::Responses => Box::new(
+                OpenAIResponsesProvider::new(base_url, api_key, codex_shape.clone())
+                    .with_vendor(ResponsesVendor::OpenAi)
+                    .with_server_store(server_store)
+                    .with_provider_id(provider_id.map(str::to_string)),
+            ),
             ApiFormat::GemmaTool => Box::new(GemmaToolProvider::new(base_url, api_key)),
             ApiFormat::GeminiGenerateContent | ApiFormat::GeminiInteractions => {
                 return Err(format!(
@@ -669,6 +699,8 @@ mod tests {
             local_backend: None,
             google_compat_thinking_mode: crate::openai_compat::GoogleCompatThinkingMode::Auto,
             google_include_thoughts_when_off: false,
+            provider_id: None,
+            server_store: false,
         }
     }
 

@@ -25,7 +25,20 @@
       }
     }
   ],
-  "config_fields": [],
+  "config_fields": [
+    {
+      "key": "responses.store",
+      "label": "Store Responses on Server (previous_response_id)",
+      "kind": "boolean",
+      "required": false,
+      "secret": false,
+      "default_value": "false",
+      "placeholder": null,
+      "options": [],
+      "visible_when_protocol": ["openai_responses"],
+      "visible_when_auth": ["api_key"]
+    }
+  ],
   "models_dev": {
     "default": ["xai"],
     "cn": []

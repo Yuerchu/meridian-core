@@ -513,6 +513,7 @@ impl CoreSubAgentRunner {
 
         let mut params = turn_params.params.clone();
         params.cache_key = Some(sub_conversation_id.to_string());
+        params.allow_server_store = true;
         let user_media = match crate::provider::registry::WireMediaPolicy::from_resolved(
             &provider.1.provider_type,
             &provider.1.api_format,

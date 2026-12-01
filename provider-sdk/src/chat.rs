@@ -856,6 +856,14 @@ pub struct ChatParams {
     /// forked compaction so the throwaway summary prompt does not trigger a
     /// cache write).
     pub cache_read_only_tail: bool,
+    /// Whether this request belongs to a real conversation turn and may opt
+    /// into upstream server-side state (`store: true` + `previous_response_id` /
+    /// `previous_interaction_id`) when the provider row enables it.
+    ///
+    /// Defaults to `false` so one-shot side requests (titles, summaries,
+    /// compaction, auto-review, dream, cache warm) always send `store: false`
+    /// and never chain onto or pollute a conversation's upstream state.
+    pub allow_server_store: bool,
     pub server_tools: Vec<ServerToolKind>,
     pub thinking_style: ThinkingStyle,
     pub supports_remote_compaction: bool,
