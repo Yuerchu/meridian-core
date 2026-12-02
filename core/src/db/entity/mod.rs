@@ -55,6 +55,8 @@ pub mod provider;
 pub mod queued_prompt;
 pub mod queued_prompt_context_item;
 pub mod redaction_rule;
+pub mod remote_agent_session;
+pub mod remote_message_link;
 pub mod skill;
 pub mod skill_binding_assistant;
 pub mod skill_binding_global;
@@ -161,6 +163,8 @@ pub fn registered() -> Vec<EntityShape> {
         shape_of::<queued_prompt::Entity>(),
         shape_of::<queued_prompt_context_item::Entity>(),
         shape_of::<redaction_rule::Entity>(),
+        shape_of::<remote_agent_session::Entity>(),
+        shape_of::<remote_message_link::Entity>(),
         shape_of::<skill::Entity>(),
         shape_of::<skill_binding_assistant::Entity>(),
         shape_of::<skill_binding_global::Entity>(),

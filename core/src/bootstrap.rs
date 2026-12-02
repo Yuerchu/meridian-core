@@ -375,6 +375,7 @@ pub async fn bootstrap_with_secrets(
         plan_files,
         #[cfg(not(target_os = "android"))]
         acp: crate::acp::AcpRegistry::new(),
+        remote_agents: crate::remote_agent::RemoteAgentRegistry::new(),
         #[cfg(not(target_os = "android"))]
         background_tasks: crate::background::BackgroundTasks::new(),
         #[cfg(not(target_os = "android"))]

@@ -61,6 +61,9 @@ pub enum TurnOrigin {
     /// in another process, so an interruption report must not claim this app
     /// knows how far it got.
     ClaudeCode,
+    /// A turn running inside a platform-neutral remote hosted agent session
+    /// (registered via `crate::remote_agent`).
+    RemoteAgent,
     /// A command the person typed with the composer's `!` prefix. It is a
     /// cancellable occupant because it may run for minutes and write files,
     /// but it does not query a model or create a `turns` row.
@@ -214,6 +217,12 @@ impl std::fmt::Display for Busy {
                 write!(
                     f,
                     "Claude Code is still working on this. Wait for it to finish, or stop it first."
+                )
+            }
+            Busy::Turn(TurnOrigin::RemoteAgent) => {
+                write!(
+                    f,
+                    "A remote agent is still working on this. Wait for it to finish, or stop it first."
                 )
             }
             Busy::Turn(TurnOrigin::UserShell) => {

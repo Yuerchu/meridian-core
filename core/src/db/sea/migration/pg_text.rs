@@ -14,6 +14,7 @@ use super::{
     m0007_compact_keep_recent_tokens, m0008_mcp_disabled_tools, m0009_readable_mime_overrides,
     m0011_custom_tool_execution, m0012_many_to_many_models, m0013_media_generations, m0014_emoji_embeddings,
     m0015_cache_ttl_and_lifecycle, m0016_generalize_channel_sources, m0017_mcp_tool_policies,
+    m0022_remote_agent_sessions,
 };
 
 /// The SQLite money checks allow zero or an unsigned canonical decimal with
@@ -412,6 +413,7 @@ pub(super) fn statements(name: &str, set: TableSet) -> Result<Vec<String>, DbErr
         ),
         "m0020_drop_tool_presets" => raw(vec!["ALTER TABLE assistants DROP COLUMN tool_preset_id".into()], set),
         "m0021_drop_tool_categories" => raw(vec!["ALTER TABLE custom_tools DROP COLUMN category_id".into()], set),
+        "m0022_remote_agent_sessions" => render(&m0022_remote_agent_sessions::objects(), set)?,
         other => return Err(DbErr::Migration(format!("unknown PostgreSQL migration {other}"))),
     };
     Ok(statements)

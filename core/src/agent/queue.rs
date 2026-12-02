@@ -55,11 +55,27 @@ pub async fn pump(services: &Services, conversation_id: &str) {
     //
     // A session is a child process, so Android has none, and `agent_kind` can
     // never be `claude_code` there.
+    if is_remote_agent(services, conversation_id).await {
+        return;
+    }
     #[cfg(not(target_os = "android"))]
     if is_hosted(services, conversation_id).await {
         return hosted::pump(services, conversation_id).await;
     }
     native::pump(services, conversation_id).await;
+}
+
+/// Remote hosted agent conversations manage their own delivery and must never
+/// fall through into `native::pump`.
+async fn is_remote_agent(services: &Services, conversation_id: &str) -> bool {
+    match crate::db::sea::ops::conversation::get(&services.db, conversation_id).await {
+        Ok(Some(conversation)) => conversation.agent_kind.as_deref() == Some(crate::remote_agent::AGENT_KIND),
+        Ok(None) => false,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not inspect conversation agent_kind for remote_agent");
+            true
+        }
+    }
 }
 
 /// Whether this conversation belongs to a hosted agent, from the row rather
