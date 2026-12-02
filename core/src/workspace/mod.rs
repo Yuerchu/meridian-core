@@ -96,6 +96,14 @@ pub async fn configured_dir_in(db: &impl Snapshot, conversation_id: &str) -> Res
         return Ok((cwd, false));
     }
 
+    if conv.agent_kind.as_deref() == Some(crate::remote_agent::AGENT_KIND) {
+        let cwd = sea_ops::remote_agent_session::get(db, conversation_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|row| PathBuf::from(row.cwd));
+        return Ok((cwd, false));
+    }
+
     match conv.project_id.as_deref() {
         Some(pid) => {
             let path = sea_ops::project::get(db, pid)

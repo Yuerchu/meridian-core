@@ -36,6 +36,7 @@ pub mod m0018_dream_memory;
 pub mod m0019_turn_sequence;
 pub mod m0020_drop_tool_presets;
 pub mod m0021_drop_tool_categories;
+pub mod m0022_remote_agent_sessions;
 #[cfg(feature = "postgres")]
 pub mod pg;
 #[cfg(feature = "postgres")]
@@ -75,6 +76,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0019TurnSequence),
             Box::new(M0020DropToolPresets),
             Box::new(M0021DropToolCategories),
+            Box::new(M0022RemoteAgentSessions),
         ]
     }
 }
@@ -142,6 +144,7 @@ pub fn sqlite_statements() -> Vec<String> {
     all.extend(m0019_turn_sequence::sqlite_statements());
     all.extend(m0020_drop_tool_presets::sqlite_statements());
     all.extend(m0021_drop_tool_categories::sqlite_statements());
+    all.extend(m0022_remote_agent_sessions::sqlite_statements());
     all
 }
 
@@ -880,6 +883,34 @@ impl MigrationTrait for M0021DropToolCategories {
             return Err(DbErr::Migration(format!(
                 "m0021_drop_tool_categories changed custom_tools row count from {count_before} to {count_after}"
             )));
+        }
+        Ok(())
+    }
+}
+
+pub struct M0022RemoteAgentSessions;
+
+impl MigrationName for M0022RemoteAgentSessions {
+    fn name(&self) -> &str {
+        "m0022_remote_agent_sessions"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0022RemoteAgentSessions {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        if conn.get_database_backend() != DbBackend::Sqlite {
+            return Err(DbErr::Migration(
+                "m0022_remote_agent_sessions is rendered for SQLite only".into(),
+            ));
+        }
+        for statement in m0022_remote_agent_sessions::sqlite_statements() {
+            conn.execute_unprepared(&statement).await?;
         }
         Ok(())
     }

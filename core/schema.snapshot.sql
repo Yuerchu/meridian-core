@@ -427,3 +427,11 @@ CREATE TABLE "assistants" ( "id" text NOT NULL PRIMARY KEY, "name" text NOT NULL
 
 CREATE TABLE "custom_tools" ( "id" text NOT NULL PRIMARY KEY, "name" text NOT NULL, "description" text NOT NULL, "parameters_schema" text NOT NULL DEFAULT '{"type":"object","properties":{}}', "command" text NOT NULL, "args_template" text, "working_directory" text, "timeout_ms" integer DEFAULT 30000, "permission" text NOT NULL DEFAULT 'ask', "is_enabled" integer NOT NULL DEFAULT 1, "sort_order" integer NOT NULL DEFAULT 0, "created_at" integer NOT NULL, "updated_at" integer NOT NULL, "execution" text, UNIQUE ("name") );
 
+CREATE TABLE "remote_agent_sessions" ( "conversation_id" text NOT NULL PRIMARY KEY, "adapter_kind" text NOT NULL, "remote_session_id" text NOT NULL, "remote_agent_id" text NOT NULL, "remote_agent_name" text NOT NULL, "cwd" text NOT NULL, "last_synced_sequence" integer, "last_synced_message_count" integer NOT NULL DEFAULT 0, "adapter_state_json" text, "created_at" integer NOT NULL, "updated_at" integer NOT NULL, FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE CASCADE, CHECK (adapter_state_json IS NULL OR json_valid(adapter_state_json)), CHECK (last_synced_message_count >= 0) );
+
+CREATE UNIQUE INDEX "idx_remote_agent_sessions_adapter_remote" ON "remote_agent_sessions" ("adapter_kind" ASC, "remote_session_id" ASC);
+
+CREATE TABLE "remote_message_links" ( "conversation_id" text NOT NULL, "remote_message_id" text NOT NULL, "remote_sequence" integer, "meridian_message_id" text NOT NULL, "updated_at" integer NOT NULL, PRIMARY KEY ("conversation_id", "remote_message_id"), FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE CASCADE, FOREIGN KEY ("meridian_message_id") REFERENCES "messages" ("id") ON DELETE CASCADE );
+
+CREATE INDEX "idx_remote_message_links_meridian_message" ON "remote_message_links" ("meridian_message_id" ASC);
+

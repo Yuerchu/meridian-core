@@ -91,6 +91,8 @@ pub struct ServicesInner {
     /// child process — cannot exist.
     #[cfg(not(target_os = "android"))]
     pub acp: Arc<crate::acp::AcpRegistry>,
+    /// Platform-neutral remote hosted agent adapters and live sessions.
+    pub remote_agents: Arc<crate::remote_agent::RemoteAgentRegistry>,
     /// Background commands this process is running. See [`crate::background`].
     #[cfg(not(target_os = "android"))]
     pub background_tasks: Arc<crate::background::BackgroundTasks>,
@@ -215,7 +217,7 @@ impl std::ops::Deref for Services {
 /// It lived in `acp::session`'s tests while that was the only module driving
 /// these directly, with a note saying the second caller should move it here.
 /// `acp::bridge` is the second caller.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn bare_services(dir: &std::path::Path) -> Services {
     let sea = crate::db::sea::file_test_db(dir).await;
     let secrets = Arc::new(crate::secrets::SecretsManager::new(dir.to_path_buf()));
@@ -256,6 +258,7 @@ pub async fn bare_services(dir: &std::path::Path) -> Services {
         plan_files: Arc::new(crate::plan_files::PlanFileStore::new(dir)),
         #[cfg(not(target_os = "android"))]
         acp: crate::acp::AcpRegistry::new(),
+        remote_agents: crate::remote_agent::RemoteAgentRegistry::new(),
         #[cfg(not(target_os = "android"))]
         background_tasks: crate::background::BackgroundTasks::new(),
         #[cfg(not(target_os = "android"))]

@@ -176,8 +176,11 @@ async fn billing_mode_for(
 ) -> Result<BillingMode, DbErr> {
     const CLAUDE_CODE_AGENT_KIND: &str = "claude_code";
     let hosted = match turn_origin {
-        Some(origin) => origin == crate::turn::TurnOrigin::ClaudeCode.as_str(),
-        None => agent_kind == Some(CLAUDE_CODE_AGENT_KIND),
+        Some(origin) => {
+            origin == crate::turn::TurnOrigin::ClaudeCode.as_str()
+                || origin == crate::turn::TurnOrigin::RemoteAgent.as_str()
+        }
+        None => agent_kind == Some(CLAUDE_CODE_AGENT_KIND) || agent_kind == Some(crate::remote_agent::AGENT_KIND),
     };
     if hosted {
         return Ok(BillingMode::External);

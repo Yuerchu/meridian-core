@@ -42,6 +42,7 @@ pub mod notify;
 pub mod plan_files;
 pub mod provider;
 pub mod redaction;
+pub mod remote_agent;
 #[cfg(not(target_os = "android"))]
 pub mod sandbox;
 pub mod secrets;
