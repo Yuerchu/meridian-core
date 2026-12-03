@@ -42,24 +42,14 @@ use super::mapping::{self, Effect};
 use super::peer::{Handler, Peer, PeerError};
 use super::process::AdapterProcess;
 use super::protocol::{self, SessionNotification};
-use super::{AcpConfig, approvals, bridge, elicitation};
+use super::{AcpAgentProfile, approvals, bridge, elicitation};
 
 /// What this app calls itself when it introduces itself to the adapter.
 const CLIENT_NAME: &str = "meridian";
-/// Stands in until the agent says which model it is using, and means exactly
-/// "it has not said". Not a model id, and nothing should treat it as one.
-///
-/// It usually does say: ACP carries the model as a session configuration option
-/// (`category: "model"`), present in the `session/new` response and re-sent
-/// whenever it changes, so a row normally records the real id. This is what a
-/// row gets when the adapter is old enough, or quiet enough, not to report one.
-const MODEL_LABEL: &str = "claude-code";
-/// Copied onto every row beside the model label, the way a provider's name is.
-///
-/// `pub(super)` for the import path, which writes the same rows a live turn
-/// does and must label them identically — two spellings of the provider in one
-/// transcript would look like two providers.
-pub(super) const PROVIDER_LABEL: &str = "Claude Code";
+/// Fallback provider label used only by isolated unit tests that build a
+/// `Shared` without a profile.
+#[cfg(test)]
+const TEST_PROVIDER_LABEL: &str = "Claude Code";
 
 /// One assistant row, while it is still being written.
 ///
@@ -251,6 +241,8 @@ const QUIET_FOR: Duration = Duration::from_secs(600);
 struct Shared {
     services: Services,
     conversation_id: String,
+    provider_label: String,
+    default_model_label: String,
     turn: Mutex<Option<TurnState>>,
     /// The agent's id for the model that is answering, once it has said.
     ///
@@ -414,7 +406,7 @@ impl Shared {
             .lock()
             .ok()
             .and_then(|m| m.clone())
-            .unwrap_or_else(|| MODEL_LABEL.to_string())
+            .unwrap_or_else(|| self.default_model_label.clone())
     }
 
     fn set_model(&self, model: String) {
@@ -1076,7 +1068,7 @@ impl Shared {
             &self.services.db,
             &self.conversation_id,
             &turn_id,
-            (None, Some(PROVIDER_LABEL)),
+            (None, Some(self.provider_label.as_str())),
             &self.model(),
             Some(&last),
         )
@@ -1358,7 +1350,7 @@ impl Shared {
         let cancel = CancellationToken::new();
         let lease = match Arc::clone(&self.services.turns).try_acquire_turn_with(
             &self.conversation_id,
-            TurnOrigin::ClaudeCode,
+            TurnOrigin::Acp,
             turn_id.clone(),
             cancel.clone(),
         ) {
@@ -1402,7 +1394,7 @@ impl Shared {
             &self.services.db,
             &turn_id,
             &self.conversation_id,
-            TurnOrigin::ClaudeCode,
+            TurnOrigin::Acp,
             None,
             trigger,
             woken_by.as_deref(),
@@ -1416,7 +1408,7 @@ impl Shared {
             &self.services.db,
             &self.conversation_id,
             &turn_id,
-            (None, Some(PROVIDER_LABEL)),
+            (None, Some(self.provider_label.as_str())),
             &self.model(),
             Some(&head),
         )
@@ -1989,34 +1981,15 @@ pub struct AcpSession {
     peer: Arc<Peer>,
     shared: Arc<Shared>,
     pub conversation_id: String,
+    pub agent_id: String,
     pub acp_session_id: String,
     pub cwd: String,
-    /// Whether this adapter advertised `_session/steering`.
-    ///
-    /// Read once, at the handshake, because that is the only time it is said.
-    /// An adapter without it cannot be steered at all — an interjection has to
-    /// wait for the turn to end and go as an ordinary prompt, which is what
-    /// Claude Code did before the extension existed.
     steering: bool,
-    /// What a prompt may carry besides text and links, also said once, at the
-    /// handshake. See [`super::attachments`] for what is refused without it.
+    closes_sessions: bool,
     prompt_capabilities: protocol::PromptCapabilities,
-    /// How the agent names a host path, and whether it sees only what its
-    /// container mounts — the two facts the working directory is translated
-    /// with, kept because an attachment link is a path too.
     mounts: super::mounts::MountMap,
     containerised: bool,
-    /// Whether the agent picked up the session it had rather than starting one.
-    ///
-    /// The caller writes the id back either way — a resume answers with
-    /// whichever session the SDK actually recovered, which need not be the one
-    /// asked for.
     pub resumed: bool,
-    /// This session's tool bridge, when it came up.
-    ///
-    /// Held so a turn can open and shut its window, and so [`Self::close`] can
-    /// take the port down with the process — a bridge outliving its session
-    /// would be an open endpoint onto a conversation nothing is answering.
     bridge: Option<Arc<bridge::Bridge>>,
 }
 
@@ -2024,6 +1997,8 @@ pub struct AcpSession {
 struct Handshook {
     acp_session_id: String,
     steering: bool,
+    closes_sessions: bool,
+    http_mcp: bool,
     prompt_capabilities: protocol::PromptCapabilities,
     resumed: bool,
 }
@@ -2091,25 +2066,11 @@ impl AcpSession {
     /// start is worse than none.
     async fn open_with(
         services: Services,
-        config: &AcpConfig,
+        profile: &AcpAgentProfile,
         conversation_id: String,
         opening: Opening<'_>,
     ) -> Result<Arc<Self>, String> {
-        // Before the adapter, because its descriptor has to go in the very
-        // first thing said to it. A failure here is *not* a failure to open —
-        // see [`NO_TOOLS`] — but it does have to be visible, which is what
-        // `tools_lost` is for.
-        //
-        // **A containerised adapter is not offered the bridge at all.** The
-        // endpoint binds this host's loopback, and `127.0.0.1` inside the
-        // container is the container — so a descriptor sent in would advertise
-        // tools every call to which dials nowhere, and the model would keep
-        // trying them or claim to have used them. Reaching through the
-        // boundary (`host.docker.internal`, wider binds) is measured to work
-        // only on Docker Desktop and weakens the loopback boundary elsewhere,
-        // so until that is built the honest answer is the one `NO_TOOLS`
-        // already says: the tools are missing, and the agent is told so.
-        let containerised = super::process::launches_in_container(&config.command, &config.args);
+        let containerised = super::process::launches_in_container(&profile.command, &profile.args);
         let bridge = if opening.wants_tools && !containerised {
             match Self::start_bridge(&services, &conversation_id, opening.project).await {
                 Ok(bridge) => Some(bridge),
@@ -2132,23 +2093,13 @@ impl AcpSession {
             }
             None
         };
-        // Asked for and not got. An import asks for none, so its `None` is not
-        // a loss and must not produce a notice — which is why this is the
-        // conjunction rather than `bridge.is_none()`.
         let tools_lost = opening.wants_tools && bridge.is_none();
 
-        // From the command the user configured, which is the only place the
-        // mapping exists — see `cwd_for_agent`. Empty for every adapter that
-        // is not containerised, which makes the translation the identity.
-        let mounts = super::mounts::MountMap::from_command(&config.command, &config.args);
+        let mounts = super::mounts::MountMap::from_command(&profile.command, &profile.args);
 
-        let process = match AdapterProcess::spawn(&config.command, &config.args).await {
+        let process = match AdapterProcess::spawn_with_env(&profile.command, &profile.args, &profile.env).await {
             Ok(process) => process,
             Err(e) => {
-                // The bridge is already listening on a port with a task behind
-                // it. Returning without this leaks both for every failed
-                // launch, and failing to launch is the ordinary case on a
-                // machine without node.
                 if let Some(bridge) = &bridge {
                     bridge.stop();
                 }
@@ -2164,6 +2115,8 @@ impl AcpSession {
             opening: tokio::sync::Mutex::new(()),
             services,
             conversation_id: conversation_id.clone(),
+            provider_label: profile.name.clone(),
+            default_model_label: profile.default_model_label(),
             turn: Mutex::new(None),
             model: Mutex::new(None),
             config: Mutex::new(Vec::new()),
@@ -2174,25 +2127,33 @@ impl AcpSession {
             tools_lost: Mutex::new(tools_lost),
             plan_reviews: Arc::new(crate::acp::plan_review::ReviewControl::default()),
             agent_title: Mutex::new(None),
-            placeholder_title: super::title_for(opening.cwd),
+            placeholder_title: super::title_for(&profile.name, opening.cwd),
         });
         let peer = Peer::start(process, shared.clone() as Arc<dyn Handler>);
         let _ = shared.peer.set(Arc::downgrade(&peer));
 
-        // From here on the adapter is running, so every failure has to take it
-        // down again. `?` alone would return leaving the peer's tasks holding a
-        // live child nobody has a handle to any more — an orphaned node process
-        // per failed attempt, and the usual reason to fail (not signed in) is
-        // one the user retries.
-        match Self::handshake(&peer, &shared, &opening, bridge.as_ref(), &mounts).await {
+        match Self::handshake(&peer, &shared, profile, &opening, bridge.as_ref(), &mounts).await {
             Ok(Handshook {
                 acp_session_id,
                 steering,
+                closes_sessions,
+                http_mcp,
                 prompt_capabilities,
                 resumed,
             }) => {
-                // Only now, because only now is it true. A conversation with a
-                // transcript whose agent did not resume is answering blind.
+                let effective_bridge = if http_mcp {
+                    bridge
+                } else {
+                    if let Some(unused) = bridge {
+                        unused.stop();
+                    }
+                    if opening.wants_tools
+                        && let Ok(mut slot) = shared.tools_lost.lock()
+                    {
+                        *slot = true;
+                    }
+                    None
+                };
                 if opening.transcript_above
                     && !resumed
                     && let Ok(mut slot) = shared.memory_lost.lock()
@@ -2201,8 +2162,11 @@ impl AcpSession {
                 }
                 tracing::info!(
                     conversation_id = %conversation_id,
+                    agent_id = %profile.id,
                     acp_session_id = %acp_session_id,
                     steering,
+                    http_mcp,
+                    closes_sessions,
                     images = prompt_capabilities.image,
                     embedded_context = prompt_capabilities.embedded_context,
                     resumed,
@@ -2212,14 +2176,16 @@ impl AcpSession {
                     peer,
                     shared,
                     conversation_id,
+                    agent_id: profile.id.clone(),
                     acp_session_id,
                     cwd: opening.cwd.to_string(),
                     steering,
+                    closes_sessions,
                     prompt_capabilities,
                     mounts,
                     containerised,
                     resumed,
-                    bridge,
+                    bridge: effective_bridge,
                 }))
             }
             Err(e) => {
@@ -2268,14 +2234,14 @@ impl AcpSession {
     /// the caller is about to file the conversation under — see [`ProjectOf`].
     pub async fn open(
         services: Services,
-        config: &AcpConfig,
+        profile: &AcpAgentProfile,
         conversation_id: String,
         cwd: String,
         project_id: Option<&str>,
     ) -> Result<Arc<Self>, String> {
         Self::open_with(
             services,
-            config,
+            profile,
             conversation_id,
             Opening {
                 cwd: &cwd,
@@ -2294,7 +2260,7 @@ impl AcpSession {
     /// the agent still has it.
     pub async fn reopen(
         services: Services,
-        config: &AcpConfig,
+        profile: &AcpAgentProfile,
         conversation_id: String,
         cwd: String,
         resume: Option<String>,
@@ -2302,7 +2268,7 @@ impl AcpSession {
     ) -> Result<Arc<Self>, String> {
         Self::open_with(
             services,
-            config,
+            profile,
             conversation_id,
             Opening {
                 cwd: &cwd,
@@ -2317,30 +2283,16 @@ impl AcpSession {
         .await
     }
 
-    /// A session opened only to be read.
-    ///
-    /// The conversation id is minted by the caller and does **not** exist in
-    /// the database yet: nothing is written until the recital is complete, so
-    /// that the conversation row, the `acp_sessions` row and every message land
-    /// in one transaction or not at all. A half-imported conversation sitting
-    /// in the sidebar is the failure this shape rules out.
-    ///
-    /// Fails rather than falling back when the session cannot be loaded, and
-    /// the failure carries the agent's own words. For a reopen a fresh session
-    /// is the right answer; here there is nothing to import from one, and
-    /// making one anyway leaves a stray session on the agent's disk for every
-    /// attempt while replacing three distinguishable reasons — gone, wrong
-    /// directory, adapter cannot load — with one guess.
     pub(super) async fn open_for_import(
         services: Services,
-        config: &AcpConfig,
+        profile: &AcpAgentProfile,
         conversation_id: String,
         cwd: &str,
         session_id: &str,
     ) -> Result<Arc<Self>, String> {
         Self::open_with(
             services,
-            config,
+            profile,
             conversation_id,
             Opening {
                 cwd,
@@ -2395,23 +2347,19 @@ impl AcpSession {
     async fn handshake(
         peer: &Arc<Peer>,
         shared: &Shared,
+        profile: &AcpAgentProfile,
         opening: &Opening<'_>,
         bridge: Option<&Arc<bridge::Bridge>>,
         mounts: &super::mounts::MountMap,
     ) -> Result<Handshook, String> {
         let cwd = opening.cwd;
+        let allow_terminal_auth = super::process::supports_safe_terminal_auth(&profile.command, &profile.args);
         let init = peer
             .request(
                 "initialize",
                 serde_json::to_value(protocol::InitializeParams {
                     protocol_version: protocol::PROTOCOL_VERSION,
-                    // `fs` and `terminal` off, form elicitation on. Turning `fs`
-                    // on means answering `fs/read_text_file` and
-                    // `fs/write_text_file`, which is the step that would put
-                    // every file the agent touches through this app. The
-                    // elicitation half is not a nicety: the adapter withdraws
-                    // `AskUserQuestion` from the model when it is missing.
-                    client_capabilities: protocol::ClientCapabilities::default(),
+                    client_capabilities: protocol::ClientCapabilities::with_terminal_auth(allow_terminal_auth),
                     client_info: protocol::Implementation {
                         name: CLIENT_NAME.into(),
                         title: Some("Meridian".into()),
@@ -2425,50 +2373,83 @@ impl AcpSession {
 
         let init: protocol::InitializeResult = serde_json::from_value(init).map_err(|e| e.to_string())?;
         let steering = init.steering_supported();
+        let closes_sessions = init.agent_capabilities.closes_sessions();
+        let http_mcp = init.agent_capabilities.supports_http_mcp();
         let prompt_capabilities = init.agent_capabilities.prompt_capabilities;
+        let effective_bridge = bridge.filter(|_| http_mcp);
+        let use_claude_meta = profile.is_claude_code();
+
+        if opening.wants_tools && bridge.is_some() && !http_mcp {
+            tracing::warn!(
+                agent_id = %profile.id,
+                conversation_id = %shared.conversation_id,
+                "ACP agent did not advertise mcpCapabilities.http; skipping Meridian tool bridge"
+            );
+        }
+
         tracing::info!(
             protocol_version = init.protocol_version,
-            // The default command pins a version, but `acp.args` can name any
-            // adapter, so which one answered is still worth a line. Everything this client knows about replay shapes,
-            // `messageId` stamping and what `session/list` returns was measured
-            // against one version; when that stops being true the symptom will
-            // be a transcript that is subtly wrong, and this line is the only
-            // place that will say which build produced it.
+            agent_id = %profile.id,
             agent = init.agent_info.as_ref().map(|a| format!("{} {}", a.name, a.version)),
             load_session = init.agent_capabilities.load_session,
+            resume_session = init.agent_capabilities.resumes_sessions(),
+            close_session = closes_sessions,
             lists_sessions = init.agent_capabilities.lists_sessions(),
+            http_mcp,
             auth_method_count = init.auth_methods.len(),
             steering,
             "ACP adapter initialised"
         );
 
-        // Picking the session back up, when there is one and the agent can.
-        // Tried first and — for a reopen — allowed to fail: a session id
-        // outlives the session it names, the user can delete it and `claude`
-        // can prune it, and the right answer to "that one is gone" is a fresh
-        // session rather than a dead conversation. `fall_back_to_new` is where
-        // that stops being right.
+        let notify_auth_required = |err: &PeerError| {
+            if err.is_auth_required() {
+                let event = super::auth::build_auth_required_event(
+                    profile,
+                    Some(shared.conversation_id.clone()),
+                    &init,
+                    allow_terminal_auth,
+                );
+                let _ = shared.services.events.emit_acp_auth_required(&event);
+            }
+        };
+
         if let Some(resume) = opening.resume {
-            let refused = (!init.agent_capabilities.load_session)
-                .then(|| "this adapter cannot load existing sessions".to_string());
-            let outcome = match refused {
-                Some(why) => Err(why),
-                None => Self::load(peer, shared, cwd, resume, opening.keep_recital, bridge, mounts).await,
+            let outcome: Result<String, PeerError> = if !opening.keep_recital
+                && init.agent_capabilities.resumes_sessions()
+            {
+                Self::resume_without_replay(peer, shared, cwd, resume, effective_bridge, mounts, use_claude_meta).await
+            } else if init.agent_capabilities.load_session {
+                Self::load(
+                    peer,
+                    shared,
+                    cwd,
+                    resume,
+                    opening.keep_recital,
+                    effective_bridge,
+                    mounts,
+                    use_claude_meta,
+                )
+                .await
+            } else {
+                Err(PeerError::rpc("this adapter cannot load or resume existing sessions"))
             };
             match outcome {
                 Ok(session) => {
                     return Ok(Handshook {
                         acp_session_id: session,
                         steering,
+                        closes_sessions,
+                        http_mcp,
                         prompt_capabilities,
                         resumed: true,
                     });
                 }
-                // Nothing to fall back *to*: an import wants that session or
-                // none, and a `session/new` here would create one on the
-                // agent's disk that nobody asked for and nothing will use.
+                Err(e) if e.is_auth_required() => {
+                    notify_auth_required(&e);
+                    return Err(describe(peer, e));
+                }
                 Err(e) if !opening.fall_back_to_new => {
-                    return Err(format!("could not open session `{resume}`: {e}"));
+                    return Err(format!("could not open session `{resume}`: {}", describe(peer, e)));
                 }
                 Err(e) => tracing::warn!(
                     error = %e,
@@ -2479,77 +2460,88 @@ impl AcpSession {
             }
         }
 
-        // No `authenticate` call. `authMethods` lists what the adapter *can*
-        // do, not what it still needs — `claude-code-acp` reports several while
-        // already signed in as whatever `claude` is signed in as, so treating a
-        // non-empty list as "not authenticated" would refuse every working
-        // setup. If it really is unauthenticated, `session/new` says so and
-        // that message reaches the user unchanged.
-        // Asked for once, given up on rather than insisted on. `_meta` carries
-        // the thinking display down to a CLI this app does not pin, and a
-        // `claude` that has never heard of the flag refuses it *before it runs*
-        // — so without this second attempt one old binary means no hosted
-        // session at all. See [`protocol::SessionMeta`] for the measurement.
-        //
-        // Inlined rather than calling `ask_for_the_thinking` because an
-        // `AsyncFn` closure that captures `&peer` and `&shared` produces a
-        // future whose `Send` bound Tauri's `#[tauri::command]` macro cannot
-        // satisfy for arbitrary lifetimes.
-        let new = |meta| new_session_params(cwd, bridge, meta, mounts);
-        let session = match peer
-            .request(
+        let new = |meta| new_session_params(cwd, effective_bridge, meta, mounts);
+        let session_result = if use_claude_meta {
+            match peer
+                .request(
+                    "session/new",
+                    serde_json::to_value(new(Some(protocol::SessionMeta::with_thinking())))
+                        .map_err(|e| e.to_string())?,
+                )
+                .await
+            {
+                Ok(s) => Ok(s),
+                Err(refused) if refused.is_auth_required() => Err(refused),
+                Err(refused) => {
+                    let plain = peer
+                        .request(
+                            "session/new",
+                            serde_json::to_value(new(Some(protocol::SessionMeta::default())))
+                                .map_err(|e| e.to_string())?,
+                        )
+                        .await;
+                    if plain.is_ok() {
+                        tracing::warn!(
+                            error = %refused,
+                            conversation_id = %shared.conversation_id,
+                            "the agent refused the session options; opened without them, so no thinking will be shown"
+                        );
+                    }
+                    plain
+                }
+            }
+        } else {
+            peer.request(
                 "session/new",
-                serde_json::to_value(new(protocol::SessionMeta::with_thinking())).map_err(|e| e.to_string())?,
+                serde_json::to_value(new(None)).map_err(|e| e.to_string())?,
             )
             .await
-            .map_err(|e| describe(peer, e))
-        {
+        };
+
+        let session = match session_result {
             Ok(s) => s,
-            Err(refused) => {
-                let plain = peer
-                    .request(
-                        "session/new",
-                        serde_json::to_value(new(protocol::SessionMeta::default())).map_err(|e| e.to_string())?,
-                    )
-                    .await
-                    .map_err(|e| describe(peer, e));
-                if plain.is_ok() {
-                    tracing::warn!(
-                        error = %refused,
-                        conversation_id = %shared.conversation_id,
-                        "the agent refused the session options; opened without them, so no thinking will be shown"
-                    );
-                }
-                plain?
+            Err(e) => {
+                notify_auth_required(&e);
+                return Err(describe(peer, e));
             }
         };
         let session: protocol::NewSessionResult = serde_json::from_value(session).map_err(|e| e.to_string())?;
-        // Known from the moment the session exists, so the first row of the
-        // first turn records the real model rather than the placeholder, and
-        // the composer has something to offer before anyone has typed. Re-sent
-        // on every change after this, as a `config_option_update`.
         shared.adopt_config(session.config_options);
         Ok(Handshook {
             acp_session_id: session.session_id,
             steering,
+            closes_sessions,
+            http_mcp,
             prompt_capabilities,
             resumed: false,
         })
     }
 
-    /// Ask the agent to pick a session back up, and deal with the recital.
-    ///
-    /// A load replays the whole conversation as `session/update` notifications.
-    /// `keep` says which kind of recital that is — [`Replay::Discard`] for a
-    /// conversation this database already holds, [`Replay::Collect`] for one it
-    /// has never seen. Either way the gate goes up before the request and comes
-    /// down only after the reply *and* a drain: the reply travels a different
-    /// route from the notifications and routinely overtakes them, which is the
-    /// same reason `prompt` drains before it finishes a turn.
-    ///
-    /// The gate is also still up while the options are merged, because that is
-    /// what keeps an import from announcing knobs for a conversation whose row
-    /// has not been written yet.
+    /// Reopen an existing session via ACP v1 `session/resume` without replaying
+    /// its full history.
+    async fn resume_without_replay(
+        peer: &Arc<Peer>,
+        shared: &Shared,
+        cwd: &str,
+        resume: &str,
+        bridge: Option<&Arc<bridge::Bridge>>,
+        mounts: &super::mounts::MountMap,
+        use_claude_meta: bool,
+    ) -> Result<String, PeerError> {
+        let params = serde_json::to_value(resume_session_params(
+            resume,
+            cwd,
+            bridge,
+            use_claude_meta.then(protocol::SessionMeta::with_thinking),
+            mounts,
+        ))
+        .map_err(|e| PeerError::rpc(e.to_string()))?;
+        let answered = peer.request("session/resume", params).await?;
+        let session = protocol::LoadSessionResult::read(answered).map_err(PeerError::rpc)?;
+        shared.adopt_config(session.config_options);
+        Ok(session.session_id.unwrap_or_else(|| resume.to_string()))
+    }
+
     async fn load(
         peer: &Arc<Peer>,
         shared: &Shared,
@@ -2558,24 +2550,11 @@ impl AcpSession {
         keep: bool,
         bridge: Option<&Arc<bridge::Bridge>>,
         mounts: &super::mounts::MountMap,
-    ) -> Result<String, String> {
-        // One attempt, gate and all. Raised *inside* rather than around the two,
-        // because a refused attempt can have recited before it failed and
-        // `Replay::Collect` starts each one with an empty recital — a retry
-        // appending to the first one's leavings would import the same rows
-        // twice.
-        //
-        // `LoadSessionResult`, not `NewSessionResult`: the schema's load
-        // response has no `sessionId` and no required field at all, so `{}` and
-        // `null` are both conforming answers. Parsed as a new session they
-        // would read as a failure, send a reopen down the `session/new`
-        // fallback and lose the agent's memory of the conversation silently.
-        // `null` reaches here as `Value::Null`, which deserialises to the
-        // default rather than an error.
-        // Same retry shape as `handshake`, inlined for the same `Send` reason.
+        use_claude_meta: bool,
+    ) -> Result<String, PeerError> {
         let load_params = |meta| load_session_params(resume, cwd, bridge, meta, mounts);
-        let load_once = async |meta| {
-            let params = serde_json::to_value(load_params(meta)).map_err(|e| e.to_string())?;
+        let load_once = async |meta| -> Result<protocol::LoadSessionResult, PeerError> {
+            let params = serde_json::to_value(load_params(meta)).map_err(|e| PeerError::rpc(e.to_string()))?;
             shared.set_replay(if keep {
                 Replay::Collect(Vec::new())
             } else {
@@ -2583,46 +2562,39 @@ impl AcpSession {
             });
             let answered = peer.request("session/load", params).await;
             peer.drain_notifications().await;
-            answered
-                .map_err(|e| describe(peer, e))
-                .and_then(protocol::LoadSessionResult::read)
+            answered.and_then(|value| protocol::LoadSessionResult::read(value).map_err(PeerError::rpc))
         };
-        let loaded = match load_once(protocol::SessionMeta::with_thinking()).await {
-            Ok(session) => Ok(session),
-            Err(refused) => {
-                let plain = load_once(protocol::SessionMeta::default()).await;
-                if plain.is_ok() {
-                    tracing::warn!(
-                        error = %refused,
-                        conversation_id = %shared.conversation_id,
-                        "the agent refused the session options; resumed without them, so no thinking will be shown"
-                    );
+        let loaded = if use_claude_meta {
+            match load_once(Some(protocol::SessionMeta::with_thinking())).await {
+                Ok(session) => Ok(session),
+                Err(refused) if refused.is_auth_required() => Err(refused),
+                Err(refused) => {
+                    let plain = load_once(Some(protocol::SessionMeta::default())).await;
+                    if plain.is_ok() {
+                        tracing::warn!(
+                            error = %refused,
+                            conversation_id = %shared.conversation_id,
+                            "the agent refused the session options; resumed without them, so no thinking will be shown"
+                        );
+                    }
+                    plain
                 }
-                plain
             }
+        } else {
+            load_once(None).await
         };
 
         let session = match loaded {
             Ok(session) => session,
-            // The gate has to come down on the failure path as well. A load
-            // that fails falls back to `session/new` on the same session, and
-            // one still set to discard would swallow that session's first turn
-            // — every chunk of it read as more recital.
             Err(e) => {
                 shared.set_replay(Replay::No);
                 return Err(e);
             }
         };
         shared.adopt_config(session.config_options);
-        // A collection stays up until the caller takes it with `take_recital`,
-        // which is also what puts the session back to live.
         if !keep {
             shared.set_replay(Replay::No);
         }
-        // The reply when it names one, because a resume can land on a different
-        // session than the one asked for and storing the request would have the
-        // next resume chase an id that never existed. Silence means it took the
-        // one it was given — there is nothing else it could mean.
         Ok(session.session_id.unwrap_or_else(|| resume.to_string()))
     }
 
@@ -3051,19 +3023,10 @@ impl AcpSession {
         let dropped_before = self.peer.dropped_notifications();
         let lease = Some(
             Arc::clone(&services.turns)
-                .try_acquire_turn_with(
-                    &self.conversation_id,
-                    TurnOrigin::ClaudeCode,
-                    turn_id.clone(),
-                    cancel.clone(),
-                )
+                .try_acquire_turn_with(&self.conversation_id, TurnOrigin::Acp, turn_id.clone(), cancel.clone())
                 .map_err(|busy| busy.to_string())?,
         );
 
-        // Before the row, so that a refusal leaves nothing behind: no message
-        // for an attachment the agent was never sent, no turn to unwind. The
-        // row itself keeps the envelope as it came — the transcript draws the
-        // attachments from it — and only the payload is split.
         let prepared = self.prepare_attachments(services, text).await?;
 
         let user_message_id = self
@@ -3074,7 +3037,7 @@ impl AcpSession {
             &services.db,
             &self.conversation_id,
             &turn_id,
-            (None, Some(PROVIDER_LABEL)),
+            (None, Some(self.shared.provider_label.as_str())),
             &self.shared.model(),
             Some(&user_message_id),
         )
@@ -3140,7 +3103,7 @@ impl AcpSession {
                     .finish(
                         services,
                         &turn_id,
-                        Err(PeerError::Rpc(format!("could not assemble the prompt: {e}"))),
+                        Err(PeerError::rpc(format!("could not assemble the prompt: {e}"))),
                         lease,
                         dropped_before,
                         Owed::default(),
@@ -3337,8 +3300,7 @@ impl AcpSession {
                 crate::db::sea::ops::message::append(tx, row, head.as_deref()).await?;
                 crate::db::sea::ops::message_context_item::insert_prepared(tx, &message_id, context, now).await?;
 
-                crate::db::sea::ops::turn::begin(tx, turn_id, conversation_id, TurnOrigin::ClaudeCode, None, now)
-                    .await?;
+                crate::db::sea::ops::turn::begin(tx, turn_id, conversation_id, TurnOrigin::Acp, None, now).await?;
                 if let Some(queued) = queued {
                     // Refuses an item somebody has already taken, and rolls the
                     // whole thing back rather than writing a second row for it.
@@ -3580,11 +3542,14 @@ impl AcpSession {
     /// End the session and the process behind it.
     pub async fn close(&self) {
         self.cancel().await;
+        if self.closes_sessions && self.peer.is_alive() {
+            if let Ok(params) = serde_json::to_value(protocol::CloseSessionParams {
+                session_id: self.acp_session_id.clone(),
+            }) {
+                let _ = tokio::time::timeout(Duration::from_secs(3), self.peer.request("session/close", params)).await;
+            }
+        }
         self.peer.stop().await;
-        // With it, not after it. The bridge is a listening port and a task, and
-        // both are meaningless once the agent that was given the address is
-        // gone — what would be left is an open endpoint onto a conversation
-        // nothing is answering.
         if let Some(bridge) = &self.bridge {
             bridge.stop();
         }
@@ -3675,7 +3640,7 @@ fn cwd_for_agent(cwd: &str, mounts: &super::mounts::MountMap) -> String {
 fn new_session_params(
     cwd: &str,
     bridge: Option<&Arc<bridge::Bridge>>,
-    meta: protocol::SessionMeta,
+    meta: Option<protocol::SessionMeta>,
     mounts: &super::mounts::MountMap,
 ) -> protocol::NewSessionParams {
     protocol::NewSessionParams {
@@ -3689,7 +3654,7 @@ fn load_session_params(
     resume: &str,
     cwd: &str,
     bridge: Option<&Arc<bridge::Bridge>>,
-    meta: protocol::SessionMeta,
+    meta: Option<protocol::SessionMeta>,
     mounts: &super::mounts::MountMap,
 ) -> protocol::LoadSessionParams {
     protocol::LoadSessionParams {
@@ -3700,16 +3665,26 @@ fn load_session_params(
     }
 }
 
-/// Turn a peer failure into something worth showing a user.
-///
-/// A dead peer's message already carries the adapter's own stderr; an RPC
-/// refusal does not, and the adapter's last words are usually the whole
-/// explanation ("not logged in", "no such directory").
+fn resume_session_params(
+    resume: &str,
+    cwd: &str,
+    bridge: Option<&Arc<bridge::Bridge>>,
+    meta: Option<protocol::SessionMeta>,
+    mounts: &super::mounts::MountMap,
+) -> protocol::ResumeSessionParams {
+    protocol::ResumeSessionParams {
+        session_id: resume.to_string(),
+        cwd: cwd_for_agent(cwd, mounts),
+        mcp_servers: advertised(bridge),
+        meta,
+    }
+}
+
 fn describe(peer: &Peer, error: PeerError) -> String {
     match error {
         PeerError::Dead(m) => m,
-        PeerError::Rpc(m) if peer.is_alive() => m,
-        PeerError::Rpc(m) => format!("{m} (the adapter has since stopped)"),
+        PeerError::Rpc { message, .. } if peer.is_alive() => message,
+        PeerError::Rpc { message, .. } => format!("{message} (the adapter has since stopped)"),
     }
 }
 
@@ -3787,7 +3762,7 @@ mod classify_tests {
     /// record that arrived beside the rejection is the better message.
     #[test]
     fn a_rejection_with_a_session_scoped_record_reports_the_record() {
-        let outcome = Err(PeerError::Rpc("Authentication required".into()));
+        let outcome = Err(PeerError::rpc("Authentication required"));
         let (status, reason, error) = classify(&outcome, Some("Sign in to continue using Claude."));
         assert_eq!(status, TurnStatus::Failed);
         assert_eq!(reason, ChatStopReason::Error);
@@ -3937,7 +3912,7 @@ mod tests {
         .unwrap();
         db.write(async |tx| {
             use crate::db::sea::ops::turn;
-            turn::begin(tx, "dead", "c1", crate::turn::TurnOrigin::ClaudeCode, None, 1000).await?;
+            turn::begin(tx, "dead", "c1", crate::turn::TurnOrigin::Acp, None, 1000).await?;
             turn::set_phase(tx, "dead", TurnPhase::RunningTool, Some("Bash"), 1001).await
         })
         .await
@@ -4071,18 +4046,23 @@ mod tests {
         let opened = new_session_params(
             "/repo",
             Some(&bridge),
-            protocol::SessionMeta::default(),
+            Some(protocol::SessionMeta::default()),
             &mounts::MountMap::default(),
         );
-        let resumed = load_session_params(
+        let loaded = load_session_params(
             "s-1",
             "/repo",
             Some(&bridge),
-            protocol::SessionMeta::default(),
+            Some(protocol::SessionMeta::default()),
             &mounts::MountMap::default(),
         );
+        let resumed = resume_session_params("s-1", "/repo", Some(&bridge), None, &mounts::MountMap::default());
 
         assert_eq!(opened.mcp_servers.len(), 1, "a new session was given no tools");
+        assert_eq!(
+            opened.mcp_servers, loaded.mcp_servers,
+            "a loaded session would have lost its tools"
+        );
         assert_eq!(
             opened.mcp_servers, resumed.mcp_servers,
             "a resumed session would have lost its tools"
@@ -4135,9 +4115,15 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
 
-        let opened = new_session_params("C:\\work\\repo", None, protocol::SessionMeta::default(), &mounts);
+        let opened = new_session_params("C:\\work\\repo", None, Some(protocol::SessionMeta::default()), &mounts);
         assert_eq!(opened.cwd, "/repo");
-        let resumed = load_session_params("s-1", "C:\\work\\repo", None, protocol::SessionMeta::default(), &mounts);
+        let resumed = load_session_params(
+            "s-1",
+            "C:\\work\\repo",
+            None,
+            Some(protocol::SessionMeta::default()),
+            &mounts,
+        );
         assert_eq!(
             resumed.cwd, "/repo",
             "a resumed session was sent a path the container cannot reach"
@@ -4150,11 +4136,18 @@ mod tests {
     fn an_ordinary_adapter_is_told_the_host_path() {
         let none = mounts::MountMap::default();
         assert_eq!(
-            new_session_params("C:\\work\\repo", None, protocol::SessionMeta::default(), &none).cwd,
+            new_session_params("C:\\work\\repo", None, Some(protocol::SessionMeta::default()), &none).cwd,
             "C:\\work\\repo"
         );
         assert_eq!(
-            load_session_params("s-1", "/home/me/repo", None, protocol::SessionMeta::default(), &none).cwd,
+            load_session_params(
+                "s-1",
+                "/home/me/repo",
+                None,
+                Some(protocol::SessionMeta::default()),
+                &none
+            )
+            .cwd,
             "/home/me/repo"
         );
     }
@@ -4172,7 +4165,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         assert_eq!(
-            new_session_params("/somewhere/else", None, protocol::SessionMeta::default(), &mounts).cwd,
+            new_session_params("/somewhere/else", None, Some(protocol::SessionMeta::default()), &mounts).cwd,
             "/somewhere/else"
         );
     }
@@ -4183,7 +4176,7 @@ mod tests {
             new_session_params(
                 "/repo",
                 None,
-                protocol::SessionMeta::default(),
+                Some(protocol::SessionMeta::default()),
                 &mounts::MountMap::default()
             )
             .mcp_servers
@@ -4194,20 +4187,19 @@ mod tests {
                 "s-1",
                 "/repo",
                 None,
-                protocol::SessionMeta::default(),
+                Some(protocol::SessionMeta::default()),
                 &mounts::MountMap::default()
             )
             .mcp_servers
             .is_empty()
         );
-        let encoded = serde_json::to_value(new_session_params(
-            "/repo",
-            None,
-            protocol::SessionMeta::default(),
-            &mounts::MountMap::default(),
-        ))
-        .unwrap();
+        let encoded =
+            serde_json::to_value(new_session_params("/repo", None, None, &mounts::MountMap::default())).unwrap();
         assert_eq!(encoded["mcpServers"], serde_json::json!([]), "{encoded}");
+        assert!(
+            encoded.get("_meta").is_none(),
+            "standard ACP must omit _meta: {encoded}"
+        );
     }
 
     /// What an ended turn proves about the explanations it carried.
@@ -4546,7 +4538,7 @@ mod tests {
             .db
             .write(async |tx| {
                 crate::db::sea::ops::conversation::create(tx, "c1", Some("t"), None, None, 0).await?;
-                crate::db::sea::ops::turn::begin(tx, "t1", "c1", TurnOrigin::ClaudeCode, None, 1000).await
+                crate::db::sea::ops::turn::begin(tx, "t1", "c1", TurnOrigin::Acp, None, 1000).await
             })
             .await
             .unwrap();
@@ -4554,7 +4546,7 @@ mod tests {
             &services.db,
             "c1",
             "t1",
-            (None, Some(PROVIDER_LABEL)),
+            (None, Some(TEST_PROVIDER_LABEL)),
             "claude-code",
             None,
         )
@@ -4563,6 +4555,8 @@ mod tests {
         Shared {
             services,
             conversation_id: "c1".into(),
+            provider_label: TEST_PROVIDER_LABEL.into(),
+            default_model_label: "claude-code".into(),
             turn: Mutex::new(Some(TurnState {
                 turn_id: "t1".into(),
                 cancel: CancellationToken::new(),
@@ -4981,8 +4975,8 @@ mod unprompted {
         assert_eq!(turn.status.as_str(), "done");
         assert_eq!(
             turn.origin.as_str(),
-            "claude_code",
-            "still Claude Code's turn, for billing and blame"
+            "acp",
+            "still the ACP agent's turn, for billing and blame"
         );
 
         let rows = rows(&shared, &turn.id).await;

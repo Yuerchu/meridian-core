@@ -35,7 +35,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::process::{AdapterProcess, StderrTail};
-use super::protocol::{Frame, Incoming, Notification, Request};
+use super::protocol::{ERR_AUTH_REQUIRED, Frame, Incoming, Notification, Request, RpcError};
 
 /// Outbound lines allowed to queue. Small: everything written here is a control
 /// message or one prompt, and a backlog means the adapter has stopped reading.
@@ -48,7 +48,7 @@ const NOTIFY_QUEUE: usize = 1024;
 #[derive(Debug, Clone)]
 pub enum PeerError {
     /// The agent answered, and the answer was a refusal. The pipe is fine.
-    Rpc(String),
+    Rpc { code: Option<i32>, message: String },
     /// The pipe is not usable. Every later call fails the same way; recovery is
     /// a new adapter, never a retry on this one.
     Dead(String),
@@ -57,14 +57,39 @@ pub enum PeerError {
 impl std::fmt::Display for PeerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PeerError::Rpc(m) | PeerError::Dead(m) => write!(f, "{m}"),
+            PeerError::Rpc { message, .. } | PeerError::Dead(message) => write!(f, "{message}"),
         }
     }
 }
 
 impl PeerError {
+    pub fn rpc(message: impl Into<String>) -> Self {
+        Self::Rpc {
+            code: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn from_rpc(error: RpcError) -> Self {
+        Self::Rpc {
+            code: Some(error.code),
+            message: error.to_string(),
+        }
+    }
+
     pub fn is_dead(&self) -> bool {
         matches!(self, PeerError::Dead(_))
+    }
+
+    pub fn rpc_code(&self) -> Option<i32> {
+        match self {
+            PeerError::Rpc { code, .. } => *code,
+            PeerError::Dead(_) => None,
+        }
+    }
+
+    pub fn is_auth_required(&self) -> bool {
+        self.rpc_code() == Some(ERR_AUTH_REQUIRED)
     }
 }
 
@@ -350,7 +375,7 @@ impl Peer {
                                 // `Rpc`, always: getting here means a whole
                                 // frame was read off a working pipe, whatever
                                 // the agent chose to put in it.
-                                let _ = tx.send(result.map_err(PeerError::Rpc));
+                                let _ = tx.send(result.map_err(PeerError::from_rpc));
                             }
                             // A caller that gave up, or a duplicate. Neither is
                             // fatal.
@@ -524,7 +549,7 @@ impl Peer {
         }
 
         let body = serde_json::to_string(&Request::new(id, method, Some(params)))
-            .map_err(|e| PeerError::Rpc(format!("could not encode `{method}`: {e}")))?;
+            .map_err(|e| PeerError::rpc(format!("could not encode `{method}`: {e}")))?;
 
         if self.writes.send(body).await.is_err() {
             self.pending.take(id);
@@ -545,7 +570,7 @@ impl Peer {
             return Err(PeerError::Dead(reason));
         }
         let body = serde_json::to_string(&Notification::new(method, params))
-            .map_err(|e| PeerError::Rpc(format!("could not encode `{method}`: {e}")))?;
+            .map_err(|e| PeerError::rpc(format!("could not encode `{method}`: {e}")))?;
         self.writes
             .send(body)
             .await
@@ -674,7 +699,11 @@ mod tests {
             // A reply for a caller that exists.
             let frame: Incoming = serde_json::from_str(r#"{"id":1,"result":{"sessionId":"s"}}"#).unwrap();
             if let Frame::Response { id, result } = frame.classify() {
-                pending.take(id).unwrap().send(result.map_err(PeerError::Rpc)).unwrap();
+                pending
+                    .take(id)
+                    .unwrap()
+                    .send(result.map_err(PeerError::from_rpc))
+                    .unwrap();
             }
             assert_eq!(rx.await.unwrap().unwrap()["sessionId"], "s");
 

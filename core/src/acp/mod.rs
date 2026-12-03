@@ -14,6 +14,7 @@
 
 pub mod approvals;
 mod attachments;
+pub mod auth;
 pub mod bridge;
 pub mod elicitation;
 pub mod import;
@@ -24,10 +25,12 @@ mod plan_review;
 pub mod process;
 pub mod protocol;
 pub mod session;
+pub mod terminal_auth;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
+use crate::db::entity::acp_agent::{self, AcpBuiltinKind};
 use crate::db::sea::cap::Db;
 
 pub use plan_review::AcpPlanReviewResolution;
@@ -47,6 +50,8 @@ pub struct AcpRegistry {
     /// Keyed by conversation, which is what every caller has: the id in the
     /// sidebar, in the approval card, in the IPC command.
     sessions: Mutex<HashMap<String, Arc<AcpSession>>>,
+    /// Active interactive PTY login sessions for ACP `type: "terminal"` auth.
+    pub terminal_auth: Arc<terminal_auth::AcpTerminalAuthRegistry>,
     /// Sends that have been asked for and have no turn yet, by conversation.
     ///
     /// A send spends a while before there is any turn a stop could reach:
@@ -188,6 +193,7 @@ impl AcpRegistry {
     /// `std::process::exit` runs no destructors. Without this a few node
     /// processes outlive the app that started them.
     pub async fn close_all(&self) {
+        self.terminal_auth.stop_all();
         let sessions: Vec<_> = self.lock().drain().map(|(_, s)| s).collect();
         for session in sessions {
             session.close().await;
@@ -233,19 +239,46 @@ impl AcpRegistry {
     }
 }
 
-/// How to start the adapter.
+/// One configured ACP agent profile (built-in or user-defined).
 ///
-/// Not bundled. `claude-code-acp` is a node package and the machines that want
-/// this feature already have node and `claude` on them; shipping a copy would
-/// mean shipping a second Claude Code that ages separately from the one the
-/// user actually logs into.
+/// Not bundled: each agent binary (`agy`, `npx @agentclientprotocol/claude-agent-acp`,
+/// etc.) lives on the user's machine and manages its own sign-in and runtime.
 #[derive(Debug, Clone)]
-pub struct AcpConfig {
+pub struct AcpAgentProfile {
+    pub id: String,
+    pub name: String,
+    pub builtin_kind: Option<AcpBuiltinKind>,
     pub command: String,
     pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub registry_id: Option<String>,
+    pub enabled: bool,
+    pub is_default: bool,
+    pub sort_order: i32,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
-/// The adapter package.
+impl From<acp_agent::Model> for AcpAgentProfile {
+    fn from(model: acp_agent::Model) -> Self {
+        Self {
+            id: model.id,
+            name: model.name,
+            builtin_kind: model.builtin_kind,
+            command: model.command,
+            args: model.args_json.0,
+            env: model.env_json.0,
+            registry_id: model.registry_id,
+            enabled: model.enabled.get(),
+            is_default: model.is_default.get(),
+            sort_order: model.sort_order,
+            created_at: model.created_at,
+            updated_at: model.updated_at,
+        }
+    }
+}
+
+/// The default Claude Code ACP adapter package.
 ///
 /// Renamed from `@zed-industries/claude-code-acp`, which is deprecated on npm
 /// and stopped at 0.16.2 — a version that announces a tool call twice from its
@@ -253,83 +286,70 @@ pub struct AcpConfig {
 /// (`emittedToolCalls`), and is where updates now go.
 pub const ADAPTER_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp@0.84.0";
 
-/// **Pinned, and upgrading is a change to this repository.** This used to be
-/// unpinned, on the reasoning that a pinned adapter falls behind the `claude`
-/// it wraps. What that cost arrived on 2026-09-29: npx picked up 0.82, whose AIR
-/// tool-call contract stopped repeating unchanged fields and `_meta` keys to a
-/// client that declares `_meta.jetbrains.air` — which this one does — and
-/// every tool card in every hosted conversation was renamed "tool" overnight,
-/// with no commit here to point at. Everything this client knows about the
-/// adapter's behaviour — replay shapes, `messageId` stamping, what
-/// `session/list` returns, which fields an update leaves out — was measured
-/// against one build.
-///
-/// So the default names the build that was measured, and an upgrade reads the
-/// adapter's CHANGELOG and `docs/air-extensions.md`, runs the `#[ignore]`d
-/// probes (`tests/mcp_bridge_probe.rs`) and moves this constant together
-/// with whatever the new version needs. `acp.args` still overrides it: the
-/// user may point at any adapter, and `handshake` logs which one answered.
-impl Default for AcpConfig {
+impl Default for AcpAgentProfile {
     fn default() -> Self {
         Self {
-            // `-y` because the first launch on a machine would otherwise stop
-            // on npx's install prompt, on a stdin that is a JSON-RPC pipe with
-            // nobody to type into it.
+            id: crate::db::sea::ops::acp_agent::BUILTIN_CLAUDE_CODE_ID.into(),
+            name: "Claude Code".into(),
+            builtin_kind: Some(AcpBuiltinKind::ClaudeCode),
             command: "npx".into(),
             args: vec!["-y".into(), ADAPTER_PACKAGE.into()],
+            env: BTreeMap::new(),
+            registry_id: Some("claude-acp".into()),
+            enabled: true,
+            is_default: true,
+            sort_order: 0,
+            created_at: 0,
+            updated_at: 0,
         }
     }
 }
 
-impl AcpConfig {
-    pub async fn load(db: &Db) -> Result<Self, String> {
-        let get = async |key: &str| -> Result<Option<String>, String> {
-            crate::db::sea::ops::preference::get(db, key)
-                .await
-                .map_err(|error| format!("failed to read preference {key}: {error}"))
-        };
-
-        let default = Self::default();
-        Ok(Self {
-            command: get("acp.command").await?.unwrap_or(default.command),
-            // Stored as JSON rather than a space-separated string: an argument
-            // containing a space is ordinary on Windows, and splitting one back
-            // apart would break a path under `Program Files`.
-            args: match get("acp.args").await? {
-                Some(raw) => serde_json::from_str::<Vec<String>>(&raw)
-                    .map_err(|error| format!("preference acp.args has invalid JSON: {error}"))?,
-                None => default.args,
-            },
-        })
+impl AcpAgentProfile {
+    pub fn is_claude_code(&self) -> bool {
+        self.builtin_kind == Some(AcpBuiltinKind::ClaudeCode)
     }
 
-    /// Both keys in one transaction, so a failure part-way leaves the previous
-    /// command and arguments together rather than a new command with old ones.
-    pub async fn save(&self, db: &Db) -> Result<(), String> {
-        use crate::db::sea::ops::preference;
+    pub fn default_model_label(&self) -> String {
+        if self.is_claude_code() {
+            "claude-code".into()
+        } else {
+            self.id.clone()
+        }
+    }
 
-        let now = crate::util::now_ms();
-        let args = serde_json::to_string(&self.args).map_err(|e| e.to_string())?;
-        db.write(async |tx| {
-            preference::set(tx, "acp.command", &self.command, now).await?;
-            preference::set(tx, "acp.args", &args, now).await?;
-            Ok::<(), sea_orm::DbErr>(())
-        })
-        .await
-        .map_err(|e| e.to_string())
+    pub async fn load_all(db: &Db) -> Result<Vec<Self>, String> {
+        crate::db::sea::ops::acp_agent::list(db)
+            .await
+            .map(|rows| rows.into_iter().map(Self::from).collect())
+            .map_err(|e| format!("failed to list ACP agents: {e}"))
+    }
+
+    pub async fn load_by_id(db: &Db, id: &str) -> Result<Self, String> {
+        crate::db::sea::ops::acp_agent::get(db, id)
+            .await
+            .map_err(|e| format!("failed to read ACP agent `{id}`: {e}"))?
+            .map(Self::from)
+            .ok_or_else(|| format!("ACP agent `{id}` does not exist"))
+    }
+
+    pub async fn load_default(db: &Db) -> Result<Self, String> {
+        crate::db::sea::ops::acp_agent::get_default(db)
+            .await
+            .map_err(|e| format!("failed to read default ACP agent: {e}"))?
+            .map(Self::from)
+            .ok_or_else(|| "no ACP agent is configured".to_string())
+    }
+
+    pub async fn resolve(db: &Db, agent_id: Option<&str>) -> Result<Self, String> {
+        match agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => Self::load_by_id(db, id).await,
+            None => Self::load_default(db).await,
+        }
     }
 }
 
 /// Write down what a session opened as, so the next run can pick it up.
-///
-/// Called after every successful open, resumed or not. The id is the *agent's*
-/// answer rather than what was asked for: a resume goes through the SDK and it
-/// says which session it actually recovered.
-///
-/// A failure here is logged and not returned. The session is running and the
-/// user is waiting on their message; what a lost write costs is one
-/// conversation that starts fresh next time, which is what it did before this
-/// table existed.
 async fn remember_session(services: &crate::services::Services, session: &AcpSession) {
     let written = services
         .db
@@ -337,6 +357,7 @@ async fn remember_session(services: &crate::services::Services, session: &AcpSes
             crate::db::sea::ops::acp_session::upsert(
                 tx,
                 &session.conversation_id,
+                &session.agent_id,
                 Some(&session.acp_session_id),
                 &session.cwd,
                 crate::util::now_ms(),
@@ -354,11 +375,16 @@ async fn remember_session(services: &crate::services::Services, session: &AcpSes
 /// The adapter starts *first*. A conversation whose adapter never came up is a
 /// row in the sidebar that can never be opened, and the usual reason for
 /// failure — the command is not installed — is one every attempt would repeat.
-pub async fn open_session(services: &crate::services::Services, cwd: &str) -> Result<String, String> {
+pub async fn open_session(
+    services: &crate::services::Services,
+    cwd: &str,
+    agent_id: Option<&str>,
+) -> Result<String, String> {
     open_session_as(
         services,
         SessionOpening {
             cwd,
+            agent_id,
             project: ProjectChoice::ByPath,
             title: None,
         },
@@ -378,31 +404,30 @@ pub enum ProjectChoice<'a> {
 /// What a new hosted conversation is opened with.
 pub struct SessionOpening<'a> {
     pub cwd: &'a str,
+    /// Which configured ACP agent profile to start (`None` uses the default).
+    pub agent_id: Option<&'a str>,
     pub project: ProjectChoice<'a>,
-    /// The conversation's title; `None` names it after the directory.
+    /// The conversation's title; `None` names it after the agent and directory.
     pub title: Option<&'a str>,
 }
 
-/// `open_session` with the project and the title said rather than derived
-/// from the directory.
+/// `open_session` with the agent, project and title specified explicitly.
 pub async fn open_session_as(
     services: &crate::services::Services,
     opening: SessionOpening<'_>,
 ) -> Result<String, String> {
-    let SessionOpening { cwd, project, title } = opening;
-    let config = AcpConfig::load(&services.db).await?;
+    let SessionOpening {
+        cwd,
+        agent_id,
+        project,
+        title,
+    } = opening;
+    let profile = AcpAgentProfile::resolve(&services.db, agent_id).await?;
+    if !profile.enabled {
+        return Err(format!("ACP agent `{}` is disabled", profile.name));
+    }
     let conversation_id = uuid::Uuid::new_v4().to_string();
 
-    // Decided once, before the adapter: the bridge needs it in the first thing
-    // said to the adapter, and the row written afterwards must file the
-    // conversation under the same project the bridge was scoped to.
-    //
-    // Same reasoning as a review conversation: file it under the project that
-    // owns this directory when there is one, and leave it ungrouped rather than
-    // inventing a project the user did not ask for.
-    // pool-read-before-write: the directory's project is decided before the
-    // adapter starts, which takes seconds and holds no lock; the row written
-    // after it files the conversation under what was decided here.
     let project_id = match project {
         ProjectChoice::ByPath => crate::db::sea::ops::project::find_by_path(&services.db, cwd)
             .await
@@ -413,24 +438,19 @@ pub async fn open_session_as(
 
     let session = AcpSession::open(
         services.clone(),
-        &config,
+        &profile,
         conversation_id.clone(),
         cwd.to_string(),
         project_id.as_deref(),
     )
     .await?;
 
-    // The session is running but not yet in the registry, so a `?` here would
-    // strand it: nothing holds a handle, nothing can close it, and the adapter
-    // outlives the app's interest in it. Close it by hand — this is the one
-    // window where the registry cannot do it for us.
-    if let Err(e) = write_conversation_row(services, &conversation_id, cwd, project_id.as_deref(), title).await {
+    if let Err(e) =
+        write_conversation_row(services, &conversation_id, &profile, cwd, project_id.as_deref(), title).await
+    {
         session.close().await;
         return Err(e);
     }
-    // The id was minted a few lines up and belongs to nobody else, so there is
-    // no contest here — but going through the same door as `reopen_session`
-    // keeps `insert`-that-silently-overwrites from existing at all.
     let (session, loser) = services.acp.adopt(session);
     if let Some(loser) = loser {
         loser.close().await;
@@ -442,13 +462,6 @@ pub async fn open_session_as(
 }
 
 /// Bring a conversation from an earlier run back to life.
-///
-/// The agent's own session is resumed when there is one on record and it still
-/// exists — which is the whole point of `acp_sessions`. When it cannot be, the
-/// adapter starts a fresh one in the same directory and the agent is told, on
-/// its first prompt, that the transcript above is invisible to it. That is not
-/// a nicety: a hosted prompt carries only the newest message, so a blind agent
-/// stays blind and would otherwise answer as though it had been following along.
 pub async fn reopen_session(
     services: &crate::services::Services,
     conversation_id: &str,
@@ -459,11 +472,7 @@ pub async fn reopen_session(
         return Ok(existing);
     }
 
-    // Both facts in one snapshot. `head_message_id` answers the third
-    // question — whether there is anything above for the agent to be blind to —
-    // and a conversation opened and never used has nothing, so telling it
-    // would be noise.
-    let (cwd, resume, transcript_above) = services
+    let (agent_id, cwd, resume, transcript_above) = services
         .db
         .read(async |tx| {
             let Some(row) = crate::db::sea::ops::acp_session::get(tx, conversation_id)
@@ -480,15 +489,15 @@ pub async fn reopen_session(
                 .flatten()
                 .and_then(|c| c.head_message_id)
                 .is_some();
-            Ok::<_, crate::db::sea::DbErr>(Ok((row.cwd, row.acp_session_id, has_messages)))
+            Ok::<_, crate::db::sea::DbErr>(Ok((row.agent_id, row.cwd, row.acp_session_id, has_messages)))
         })
         .await
         .map_err(|e| e.to_string())??;
 
-    let config = AcpConfig::load(&services.db).await?;
+    let profile = AcpAgentProfile::load_by_id(&services.db, &agent_id).await?;
     let session = AcpSession::reopen(
         services.clone(),
-        &config,
+        &profile,
         conversation_id.to_string(),
         cwd,
         resume,
@@ -496,18 +505,10 @@ pub async fn reopen_session(
     )
     .await?;
 
-    // The check at the top of this function is not a claim on the conversation,
-    // and starting an adapter takes seconds — long enough for a second caller
-    // to have passed the same check and be doing the same thing. Whoever
-    // reaches the registry first wins; the other closes what it started and
-    // uses the winner, so exactly one adapter is left running and it is the one
-    // the registry names.
     let (session, loser) = services.acp.adopt(session);
     if let Some(loser) = loser {
         loser.close().await;
     }
-    // After `adopt`, so the id written down is the session that won. The loser's
-    // would name a process that is being shut down two lines up.
     remember_session(services, &session).await;
     Ok(session)
 }
@@ -516,17 +517,16 @@ pub async fn reopen_session(
 async fn write_conversation_row(
     services: &crate::services::Services,
     conversation_id: &str,
+    profile: &AcpAgentProfile,
     cwd: &str,
     project_id: Option<&str>,
     title: Option<&str>,
 ) -> Result<(), String> {
     let now = crate::util::now_ms();
-    let title = title.map_or_else(|| title_for(cwd), str::to_owned);
+    let title = title.map_or_else(|| title_for(&profile.name, cwd), str::to_owned);
     services
         .db
         .write(async |tx| {
-            // An assistant that cannot be read leaves the row with none, as
-            // before.
             let assistant_id = crate::db::sea::ops::assistant::get_default(tx)
                 .await
                 .ok()
@@ -543,102 +543,25 @@ async fn write_conversation_row(
                 },
             )
             .await?;
-            // The directory, in the same transaction as the row it belongs to.
-            // No session id yet — the adapter has one by now, but this write
-            // happens before `adopt` decides which session won, and a row
-            // naming the loser is a row naming a process being killed. It
-            // arrives a moment later through `remember_session`.
-            crate::db::sea::ops::acp_session::upsert(tx, conversation_id, None, cwd, now).await
+            crate::db::sea::ops::acp_session::upsert(tx, conversation_id, &profile.id, None, cwd, now).await
         })
         .await
         .map_err(|e| e.to_string())
 }
 
-/// What `conversations.agent_kind` says for a hosted session. The sidebar reads
-/// it to mark the row, and it is what tells a reopened conversation apart from
-/// an ordinary one.
-pub const AGENT_KIND: &str = "claude_code";
+/// What `conversations.agent_kind` says for any hosted ACP session. Which
+/// specific profile (`claude_code`, `antigravity`, custom) backs it lives in
+/// `acp_sessions.agent_id`.
+pub const AGENT_KIND: &str = "acp";
 
-/// How long a configuration check may take before it is called a failure.
-///
-/// Generous, because the default command is `npx -y`, and the very first run on
-/// a machine downloads the package before the adapter says anything at all.
-/// Bounded, because the failure this catches is a command that starts and then
-/// waits for something — a login prompt on a pipe with nobody at the other end —
-/// which without a deadline would hang the settings page rather than answer it.
-const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// What a working adapter said about itself.
-pub struct AdapterReport {
-    pub agent: Option<String>,
-    pub protocol_version: u32,
-    pub load_session: bool,
+/// Probe an ACP agent profile's handshake, capabilities, and auth methods.
+pub async fn check_adapter(profile: &AcpAgentProfile) -> Result<auth::AgentProbeReport, String> {
+    auth::probe_agent(profile).await
 }
 
-/// Start an adapter, greet it, shut it down, and report what it said.
-///
-/// No session is opened: `initialize` is the whole handshake and the part that
-/// fails when the command is wrong. Opening one would also need a directory,
-/// which is not something a settings page should have to invent.
-pub async fn check_adapter(config: &AcpConfig) -> Result<AdapterReport, String> {
-    /// A session that never happens has no updates to handle and no questions
-    /// to answer.
-    struct Deaf;
-
-    #[async_trait::async_trait]
-    impl peer::Handler for Deaf {
-        async fn notification(&self, _method: String, _params: serde_json::Value) {}
-
-        async fn request(&self, method: String, _params: serde_json::Value) -> Result<serde_json::Value, String> {
-            Err(format!("`{method}` arrived during a configuration check"))
-        }
-    }
-
-    let process = process::AdapterProcess::spawn(&config.command, &config.args).await?;
-    let peer = peer::Peer::start(process, Arc::new(Deaf) as Arc<dyn peer::Handler>);
-
-    let greeting = tokio::time::timeout(
-        CHECK_TIMEOUT,
-        peer.request(
-            "initialize",
-            serde_json::to_value(protocol::InitializeParams {
-                protocol_version: protocol::PROTOCOL_VERSION,
-                client_capabilities: protocol::ClientCapabilities::default(),
-                client_info: protocol::Implementation {
-                    name: "meridian".into(),
-                    title: Some("Meridian".into()),
-                    version: env!("CARGO_PKG_VERSION").into(),
-                },
-            })
-            .map_err(|e| e.to_string())?,
-        ),
-    )
-    .await;
-
-    // Shut down on every path, including the timeout: the point of a check is
-    // that it leaves nothing behind.
-    let outcome = match greeting {
-        Ok(Ok(value)) => serde_json::from_value::<protocol::InitializeResult>(value)
-            .map_err(|e| format!("the adapter's greeting could not be read: {e}"))
-            .map(|init| AdapterReport {
-                agent: init.agent_info.map(|a| format!("{} {}", a.name, a.version)),
-                protocol_version: init.protocol_version,
-                load_session: init.agent_capabilities.load_session,
-            }),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err(format!(
-            "`{}` did not answer within {}s",
-            config.command,
-            CHECK_TIMEOUT.as_secs()
-        )),
-    };
-    peer.stop().await;
-    outcome
-}
-
-fn title_for(cwd: &str) -> String {
+pub(crate) fn title_for(agent_name: &str, cwd: &str) -> String {
     let leaf = cwd.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or("(unknown)");
-    format!("Claude Code · {leaf}")
+    format!("{agent_name} · {leaf}")
 }
 
 #[cfg(test)]
@@ -690,16 +613,18 @@ mod tests {
         .await
         .unwrap();
 
+        let profile = AcpAgentProfile::default();
         write_conversation_row(
             &services,
             "said",
+            &profile,
             "/r.worktrees/a1b2c3d4",
             Some("p"),
             Some("fix the login loop"),
         )
         .await
         .unwrap();
-        write_conversation_row(&services, "derived", "/r", None, None)
+        write_conversation_row(&services, "derived", &profile, "/r", None, None)
             .await
             .unwrap();
 
@@ -726,49 +651,33 @@ mod tests {
     }
 
     #[test]
-    fn a_title_names_the_directory() {
-        assert_eq!(title_for(r"C:\Users\me\Code\meridian"), "Claude Code · meridian");
-        assert_eq!(title_for("/home/me/code/meridian/"), "Claude Code · meridian");
-        assert_eq!(title_for(""), "Claude Code · (unknown)");
-    }
-
-    /// An argument with a space in it has to survive a round trip. Stored
-    /// space-separated it would not, and the first Windows user with the
-    /// adapter under `Program Files` would find out.
-    #[test]
-    fn arguments_survive_a_space() {
-        let config = AcpConfig {
-            command: "node".into(),
-            args: vec![r"C:\Program Files\acp\index.js".into(), "--verbose".into()],
-        };
-        let encoded = serde_json::to_string(&config.args).unwrap();
-        let decoded: Vec<String> = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded, config.args);
+    fn a_title_names_the_agent_and_directory() {
+        assert_eq!(
+            title_for("Claude Code", r"C:\Users\me\Code\meridian"),
+            "Claude Code · meridian"
+        );
+        assert_eq!(
+            title_for("Antigravity", "/home/me/code/meridian/"),
+            "Antigravity · meridian"
+        );
+        assert_eq!(title_for("Claude Code", ""), "Claude Code · (unknown)");
     }
 
     #[test]
-    fn the_default_does_not_stop_on_an_install_prompt() {
-        let default = AcpConfig::default();
+    fn the_default_profile_does_not_stop_on_an_install_prompt() {
+        let default = AcpAgentProfile::default();
         assert_eq!(default.command, "npx");
         assert!(default.args.contains(&"-y".to_string()));
     }
 
     #[tokio::test]
-    async fn absent_acp_preferences_use_fresh_install_defaults() {
-        let loaded = AcpConfig::load(&crate::db::sea::sea_test_db().await).await.unwrap();
-        let expected = AcpConfig::default();
-        assert_eq!(loaded.command, expected.command);
-        assert_eq!(loaded.args, expected.args);
-    }
-
-    #[tokio::test]
-    async fn malformed_stored_acp_arguments_are_not_defaulted() {
+    async fn seeded_profiles_include_claude_code_and_antigravity() {
         let db = crate::db::sea::sea_test_db().await;
-        db.write(async |tx| crate::db::sea::ops::preference::set(tx, "acp.args", "npx -y adapter", 1).await)
-            .await
-            .unwrap();
-
-        let error = AcpConfig::load(&db).await.unwrap_err();
-        assert!(error.contains("acp.args has invalid JSON"), "{error}");
+        let all = AcpAgentProfile::load_all(&db).await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].id, "claude_code");
+        assert_eq!(all[1].id, "antigravity");
+        assert_eq!(all[1].command, "agy");
+        assert_eq!(all[1].args, vec!["acp", "--process-per-session"]);
     }
 }

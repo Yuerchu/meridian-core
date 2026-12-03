@@ -15,10 +15,11 @@ pub async fn get(db: &impl Read, conversation_id: &str) -> Result<Option<acp_ses
     acp_session::Entity::find_by_id(conversation_id).one(db.conn()?).await
 }
 
-/// Which conversation owns each agent session this app knows about, as
-/// (session id, conversation id). Rows with no session id own nothing.
-pub async fn owners(db: &impl Read) -> Result<Vec<(String, String)>, DbErr> {
+/// Which conversation owns each agent session for `agent_id`, as
+/// `(session id, conversation id)`. Rows with no session id own nothing.
+pub async fn owners(db: &impl Read, agent_id: &str) -> Result<Vec<(String, String)>, DbErr> {
     acp_session::Entity::find()
+        .filter(acp_session::Column::AgentId.eq(agent_id))
         .filter(acp_session::Column::AcpSessionId.is_not_null())
         .select_only()
         .column(acp_session::Column::AcpSessionId)
@@ -35,12 +36,14 @@ pub async fn owners(db: &impl Read) -> Result<Vec<(String, String)>, DbErr> {
 pub async fn upsert(
     tx: &WriteTx,
     conversation_id: &str,
+    agent_id: &str,
     acp_session_id: Option<&str>,
     cwd: &str,
     now: EpochMs,
 ) -> Result<(), DbErr> {
     acp_session::Entity::insert(acp_session::ActiveModel {
         conversation_id: Set(conversation_id.to_owned()),
+        agent_id: Set(agent_id.to_owned()),
         acp_session_id: Set(acp_session_id.map(str::to_owned)),
         cwd: Set(cwd.to_owned()),
         created_at: Set(now),
@@ -49,6 +52,7 @@ pub async fn upsert(
     .on_conflict(
         OnConflict::column(acp_session::Column::ConversationId)
             .update_columns([
+                acp_session::Column::AgentId,
                 acp_session::Column::AcpSessionId,
                 acp_session::Column::Cwd,
                 acp_session::Column::UpdatedAt,
@@ -78,23 +82,28 @@ mod tests {
         .await
         .unwrap();
         db.write(async |tx| {
-            upsert(tx, "c1", Some("s1"), "/a", 10).await?;
-            upsert(tx, "c2", None, "/b", 10).await?;
-            upsert(tx, "c1", Some("s2"), "/c", 20).await
+            upsert(tx, "c1", "claude_code", Some("s1"), "/a", 10).await?;
+            upsert(tx, "c2", "claude_code", None, "/b", 10).await?;
+            upsert(tx, "c1", "claude_code", Some("s2"), "/c", 20).await
         })
         .await
         .unwrap();
         let c1 = get(&db, "c1").await.unwrap().unwrap();
         assert_eq!(
             (
+                c1.agent_id.as_str(),
                 c1.acp_session_id.as_deref(),
                 c1.cwd.as_str(),
                 c1.created_at,
                 c1.updated_at
             ),
-            (Some("s2"), "/c", 10, 20)
+            ("claude_code", Some("s2"), "/c", 10, 20)
         );
-        assert_eq!(owners(&db).await.unwrap(), [("s2".to_string(), "c1".to_string())]);
+        assert_eq!(
+            owners(&db, "claude_code").await.unwrap(),
+            [("s2".to_string(), "c1".to_string())]
+        );
+        assert!(owners(&db, "antigravity").await.unwrap().is_empty());
         assert_eq!(get(&db, "nope").await.unwrap(), None);
     }
 
@@ -110,14 +119,14 @@ mod tests {
         )
         .await
         .unwrap();
-        db.write(async |tx| upsert(tx, "c1", Some("sess-1"), "/a", 1).await)
+        db.write(async |tx| upsert(tx, "c1", "claude_code", Some("sess-1"), "/a", 1).await)
             .await
             .unwrap();
         db.write(async |tx| crate::db::sea::ops::conversation::delete(tx, "c1").await)
             .await
             .unwrap();
         assert_eq!(get(&db, "c1").await.unwrap(), None);
-        assert!(owners(&db).await.unwrap().is_empty());
+        assert!(owners(&db, "claude_code").await.unwrap().is_empty());
     }
 
     async fn with(ids: &[&str]) -> crate::db::sea::cap::Db {
@@ -133,23 +142,25 @@ mod tests {
         db
     }
 
-    /// Two conversations must not name one agent session: they would be two
-    /// transcripts written from the same place. "Nothing to resume" is not a
-    /// value that collides with itself.
+    /// Two conversations must not name one agent session on the same agent:
+    /// they would be two transcripts written from the same place. Different
+    /// agents may share the same opaque session id, and "nothing to resume"
+    /// (`NULL`) does not collide with itself.
     #[tokio::test]
     async fn one_session_cannot_belong_to_two_conversations() {
-        let db = with(&["c1", "c2", "c3"]).await;
-        db.write(async |tx| upsert(tx, "c1", Some("sess-1"), "/a", 1).await)
+        let db = with(&["c1", "c2", "c3", "c4"]).await;
+        db.write(async |tx| upsert(tx, "c1", "claude_code", Some("sess-1"), "/a", 1).await)
             .await
             .unwrap();
         assert!(
-            db.write(async |tx| upsert(tx, "c2", Some("sess-1"), "/b", 2).await)
+            db.write(async |tx| upsert(tx, "c2", "claude_code", Some("sess-1"), "/b", 2).await)
                 .await
                 .is_err()
         );
         db.write(async |tx| {
-            upsert(tx, "c2", None, "/b", 2).await?;
-            upsert(tx, "c3", None, "/c", 3).await
+            upsert(tx, "c4", "antigravity", Some("sess-1"), "/d", 2).await?;
+            upsert(tx, "c2", "claude_code", None, "/b", 2).await?;
+            upsert(tx, "c3", "claude_code", None, "/c", 3).await
         })
         .await
         .unwrap();

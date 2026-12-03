@@ -9,6 +9,7 @@
 //! rather than a runtime surprise. Diesel gave that check for free at compile
 //! time through `schema.rs`; this is where it lives now.
 
+pub mod acp_agent;
 pub mod acp_context_delivery;
 pub mod acp_session;
 pub mod acp_session_notice;
@@ -117,6 +118,7 @@ pub struct ForeignKeyShape {
 /// the union of both lists against the schema.
 pub fn registered() -> Vec<EntityShape> {
     vec![
+        shape_of::<acp_agent::Entity>(),
         shape_of::<acp_context_delivery::Entity>(),
         shape_of::<acp_session::Entity>(),
         shape_of::<acp_session_notice::Entity>(),

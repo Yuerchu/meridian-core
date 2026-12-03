@@ -56,11 +56,11 @@ pub enum TurnOrigin {
     /// proposed. Its own variant because a report that cannot tell the two
     /// apart would name the wrong gate.
     ImplReview,
-    /// A turn running inside a hosted Claude Code session, over ACP. The user
+    /// A turn running inside a hosted ACP coding agent session. The user
     /// started it and is watching it, like `Desktop` — but the work is happening
     /// in another process, so an interruption report must not claim this app
     /// knows how far it got.
-    ClaudeCode,
+    Acp,
     /// A turn running inside a platform-neutral remote hosted agent session
     /// (registered via `crate::remote_agent`).
     RemoteAgent,
@@ -213,10 +213,10 @@ impl std::fmt::Display for Busy {
                     "A review of these changes is already running. Wait for it to finish."
                 )
             }
-            Busy::Turn(TurnOrigin::ClaudeCode) => {
+            Busy::Turn(TurnOrigin::Acp) => {
                 write!(
                     f,
-                    "Claude Code is still working on this. Wait for it to finish, or stop it first."
+                    "The hosted ACP agent is still working on this. Wait for it to finish, or stop it first."
                 )
             }
             Busy::Turn(TurnOrigin::RemoteAgent) => {

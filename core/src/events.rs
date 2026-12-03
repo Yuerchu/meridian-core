@@ -33,6 +33,8 @@ pub const VOICE_MODEL_DOWNLOAD_DONE_CHANNEL: &str = "voice-model-download-done";
 pub const PLAN_REVIEW_REQUESTED_CHANNEL: &str = "plan-review-requested";
 pub const PLAN_REVIEW_UPDATED_CHANNEL: &str = "plan-review-updated";
 pub const MEDIA_GENERATION_UPDATED_CHANNEL: &str = "media-generation-updated";
+pub const ACP_AUTH_REQUIRED_CHANNEL: &str = "acp-auth-required";
+pub const ACP_TERMINAL_AUTH_CHANNEL: &str = "acp-terminal-auth";
 
 /// A conversation row changed and every client must re-read it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +116,52 @@ pub struct MediaGenerationUpdatedEvent {
     pub progress_pct: Option<i32>,
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub error_message: Option<String>,
+}
+
+/// One advertised ACP authentication method forwarded to the frontend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpAuthMethodEvent {
+    pub id: String,
+    pub name: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub description: Option<String>,
+    /// `"agent"` or `"terminal"`.
+    pub method_type: String,
+    pub args: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+    pub sensitive_env_keys: Vec<String>,
+}
+
+/// Emitted when an ACP agent rejects a request with `-32000` (`Authentication required`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpAuthRequiredEvent {
+    pub agent_id: String,
+    pub agent_name: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub conversation_id: Option<String>,
+    pub methods: Vec<AcpAuthMethodEvent>,
+    pub supports_logout: bool,
+    pub supports_terminal_auth: bool,
+}
+
+/// Streaming output and completion for an ACP `type: "terminal"` interactive login PTY.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AcpTerminalAuthEvent {
+    Output {
+        auth_session_id: String,
+        data: String,
+    },
+    Exited {
+        auth_session_id: String,
+        #[serde(deserialize_with = "deserialize_required_nullable")]
+        exit_code: Option<i32>,
+        success: bool,
+        #[serde(deserialize_with = "deserialize_required_nullable")]
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -857,6 +905,14 @@ impl EventBus {
 
     pub fn emit_voice_model_download(&self, event: &VoiceModelDownloadEvent) -> Result<(), String> {
         self.emit_typed(VOICE_MODEL_DOWNLOAD_CHANNEL, event)
+    }
+
+    pub fn emit_acp_auth_required(&self, event: &AcpAuthRequiredEvent) -> Result<(), String> {
+        self.emit_typed(ACP_AUTH_REQUIRED_CHANNEL, event)
+    }
+
+    pub fn emit_acp_terminal_auth(&self, event: &AcpTerminalAuthEvent) -> Result<(), String> {
+        self.emit_typed(ACP_TERMINAL_AUTH_CHANNEL, event)
     }
 
     pub fn emit_voice_model_download_done(&self, event: &VoiceModelDownloadDoneEvent) -> Result<(), String> {

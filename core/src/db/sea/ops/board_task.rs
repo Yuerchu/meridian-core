@@ -28,6 +28,7 @@ pub struct BoardTaskInsert<'a> {
 pub struct BoardTaskStartChangeset<'a> {
     pub conversation_id: &'a str,
     pub agent_kind: BoardAgentKind,
+    pub acp_agent_id: Option<&'a str>,
     pub worktree_path: &'a str,
     pub now: EpochMs,
 }
@@ -70,6 +71,7 @@ pub async fn insert(tx: &WriteTx, row: &BoardTaskInsert<'_>) -> Result<board_tas
         stage: Set(row.stage),
         position: Set(position),
         agent_kind: Set(None),
+        acp_agent_id: Set(None),
         worktree_path: Set(None),
         created_at: Set(row.now),
         updated_at: Set(row.now),
@@ -120,6 +122,10 @@ pub async fn set_started(tx: &WriteTx, id: &str, start: &BoardTaskStartChangeset
             Expr::value(start.conversation_id.to_string()),
         )
         .col_expr(board_task::Column::AgentKind, Expr::value(start.agent_kind))
+        .col_expr(
+            board_task::Column::AcpAgentId,
+            Expr::value(start.acp_agent_id.map(str::to_string)),
+        )
         .col_expr(
             board_task::Column::WorktreePath,
             Expr::value(start.worktree_path.to_string()),
@@ -253,6 +259,7 @@ mod tests {
         BoardTaskStartChangeset {
             conversation_id,
             agent_kind: BoardAgentKind::Native,
+            acp_agent_id: None,
             worktree_path: "/r.worktrees/a/app",
             now: 20,
         }
@@ -350,6 +357,7 @@ mod tests {
                 &BoardTaskStartChangeset {
                     conversation_id: "c2",
                     agent_kind: BoardAgentKind::Native,
+                    acp_agent_id: None,
                     worktree_path: "/r.worktrees/b/app",
                     now: 21,
                 },

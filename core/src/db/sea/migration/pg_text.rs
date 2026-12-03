@@ -414,6 +414,38 @@ pub(super) fn statements(name: &str, set: TableSet) -> Result<Vec<String>, DbErr
         "m0020_drop_tool_presets" => raw(vec!["ALTER TABLE assistants DROP COLUMN tool_preset_id".into()], set),
         "m0021_drop_tool_categories" => raw(vec!["ALTER TABLE custom_tools DROP COLUMN category_id".into()], set),
         "m0022_remote_agent_sessions" => render(&m0022_remote_agent_sessions::objects(), set)?,
+        "m0023_acp_agents" => {
+            let mut out = render(&super::m0023_acp_agents::objects(), set)?;
+            out.extend(raw(
+                vec![
+                    "INSERT INTO acp_agents (id, name, builtin_kind, command, args_json, env_json, registry_id, enabled, is_default, sort_order, created_at, updated_at) \
+                     VALUES ('claude_code', 'Claude Code', 'claude_code', 'npx', '[\"-y\",\"@agentclientprotocol/claude-agent-acp@0.84.0\"]', '{}', NULL, 1, 1, 0, 0, 0) \
+                     ON CONFLICT (id) DO NOTHING"
+                        .into(),
+                    "INSERT INTO acp_agents (id, name, builtin_kind, command, args_json, env_json, registry_id, enabled, is_default, sort_order, created_at, updated_at) \
+                     VALUES ('antigravity', 'Antigravity', 'antigravity', 'agy', '[\"acp\",\"--process-per-session\"]', '{}', NULL, 1, 0, 1, 0, 0) \
+                     ON CONFLICT (id) DO NOTHING"
+                        .into(),
+                    "DELETE FROM preferences WHERE key IN ('acp.command', 'acp.args')".into(),
+                    "ALTER TABLE acp_sessions ADD COLUMN agent_id TEXT NOT NULL DEFAULT 'claude_code' REFERENCES acp_agents(id) ON DELETE RESTRICT".into(),
+                    "DROP INDEX IF EXISTS idx_acp_sessions_session".into(),
+                    "CREATE UNIQUE INDEX idx_acp_sessions_agent_session ON acp_sessions (agent_id, acp_session_id)".into(),
+                    "CREATE INDEX idx_acp_sessions_agent ON acp_sessions (agent_id)".into(),
+                    "ALTER TABLE board_tasks ADD COLUMN acp_agent_id TEXT REFERENCES acp_agents(id) ON DELETE SET NULL".into(),
+                    "ALTER TABLE board_tasks DROP CONSTRAINT IF EXISTS board_tasks_agent_kind_check".into(),
+                    "UPDATE board_tasks SET agent_kind = 'acp', acp_agent_id = 'claude_code' WHERE agent_kind = 'claude_code'".into(),
+                    "ALTER TABLE board_tasks ADD CONSTRAINT board_tasks_agent_kind_check CHECK (agent_kind IN ('native', 'acp'))".into(),
+                    "ALTER TABLE background_tasks DROP CONSTRAINT IF EXISTS background_tasks_runner_check".into(),
+                    "UPDATE background_tasks SET runner = 'acp' WHERE runner = 'claude_code'".into(),
+                    "ALTER TABLE background_tasks ADD CONSTRAINT background_tasks_runner_check CHECK (runner IN ('native', 'acp'))".into(),
+                    "UPDATE conversations SET agent_kind = 'acp' WHERE agent_kind = 'claude_code'".into(),
+                    "UPDATE turns SET origin = 'acp' WHERE origin = 'claude_code'".into(),
+                    "UPDATE audit_messages SET turn_origin = 'acp' WHERE turn_origin = 'claude_code'".into(),
+                ],
+                set,
+            ));
+            out
+        }
         other => return Err(DbErr::Migration(format!("unknown PostgreSQL migration {other}"))),
     };
     Ok(statements)

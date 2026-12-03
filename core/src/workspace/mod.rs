@@ -88,7 +88,7 @@ pub async fn configured_dir_in(db: &impl Snapshot, conversation_id: &str) -> Res
         };
     }
 
-    if conv.agent_kind.as_deref() == Some("claude_code") {
+    if conv.agent_kind.as_deref() == Some("acp") {
         let cwd = sea_ops::acp_session::get(db, conversation_id)
             .await
             .map_err(|e| e.to_string())?
@@ -194,7 +194,7 @@ mod tests {
                  INSERT INTO conversations (id, project_id, agent_kind, created_at, updated_at) VALUES
                      ('loose', NULL, NULL, 1, 1), ('none', 'p-none', NULL, 1, 1),
                      ('gone', 'p-gone', NULL, 1, 1), ('real', 'p-real', NULL, 1, 1),
-                     ('hosted', 'p-gone', 'claude_code', 1, 1);
+                     ('hosted', 'p-gone', 'acp', 1, 1);
                  INSERT INTO acp_sessions (conversation_id, cwd, created_at, updated_at)
                      VALUES ('hosted', '{real}', 1, 1)"
             ),
@@ -286,17 +286,17 @@ mod tests {
             &format!(
                 "INSERT INTO projects (id, name, path, created_at, updated_at) VALUES ('p', 'P', '{project_path}', 1, 1);
                  INSERT INTO conversations (id, project_id, agent_kind, created_at, updated_at) VALUES
-                     ('hosted-card', 'p', 'claude_code', 1, 1),
-                     ('hosted-gone', 'p', 'claude_code', 1, 1),
-                     ('hosted-plain', 'p', 'claude_code', 1, 1);
+                     ('hosted-card', 'p', 'acp', 1, 1),
+                     ('hosted-gone', 'p', 'acp', 1, 1),
+                     ('hosted-plain', 'p', 'acp', 1, 1);
                  INSERT INTO acp_sessions (conversation_id, cwd, created_at, updated_at) VALUES
                      ('hosted-card', '{project_path}', 1, 1),
                      ('hosted-gone', '{project_path}', 1, 1),
                      ('hosted-plain', '{project_path}', 1, 1);
                  INSERT INTO board_tasks (id, project_id, conversation_id, source, title, stage, position,
-                                          agent_kind, worktree_path, created_at, updated_at, worktree_removed_at)
-                 VALUES ('t-live', 'p', 'hosted-card', 'local', 'fix', 'running', 0, 'claude_code', '{worktree_path}', 1, 1, NULL),
-                        ('t-gone', 'p', 'hosted-gone', 'local', 'old', 'done', 0, 'claude_code', NULL, 1, 1, 5)"
+                                          agent_kind, acp_agent_id, worktree_path, created_at, updated_at, worktree_removed_at)
+                 VALUES ('t-live', 'p', 'hosted-card', 'local', 'fix', 'running', 0, 'acp', 'claude_code', '{worktree_path}', 1, 1, NULL),
+                        ('t-gone', 'p', 'hosted-gone', 'local', 'old', 'done', 0, 'acp', 'claude_code', NULL, 1, 1, 5)"
             ),
         )
         .await

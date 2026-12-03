@@ -92,6 +92,7 @@ pub(super) const MIGRATION_NAMES: &[&str] = &[
     "m0020_drop_tool_presets",
     "m0021_drop_tool_categories",
     "m0022_remote_agent_sessions",
+    "m0023_acp_agents",
 ];
 
 struct PgMigration {
