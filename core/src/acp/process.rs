@@ -180,7 +180,7 @@ fn resolve_on_path(command: &str) -> Option<std::path::PathBuf> {
 
 /// The program to hand `Command`, once the platform's own resolution has been
 /// helped along.
-fn program_for(command: &str) -> std::ffi::OsString {
+pub(crate) fn resolved_program_for(command: &str) -> std::ffi::OsString {
     #[cfg(target_os = "windows")]
     {
         if let Some(found) = resolve_on_path(command) {
@@ -188,6 +188,46 @@ fn program_for(command: &str) -> std::ffi::OsString {
         }
     }
     std::ffi::OsString::from(command)
+}
+
+/// Programs whose argv is re-parsed by a shell or forwarded into a remote
+/// environment. Per ACP v1 Terminal Authentication launch safety, clients must
+/// not advertise `clientCapabilities.auth.terminal` for such targets.
+const UNSAFE_TERMINAL_AUTH_PROGRAMS: &[&str] = &[
+    "cmd",
+    "powershell",
+    "pwsh",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "ssh",
+    "plink",
+    "mosh",
+    "wsl",
+];
+
+/// Whether `command` + `args` can safely run ACP v1 `type: "terminal"` login
+/// directly via argv without shell/batch re-parsing or remote forwarding.
+pub fn supports_safe_terminal_auth(command: &str, args: &[String]) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || launches_in_container(trimmed, args) {
+        return false;
+    }
+    let resolved = resolved_program_for(trimmed);
+    let path = std::path::Path::new(&resolved);
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && (ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+    {
+        return false;
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    !UNSAFE_TERMINAL_AUTH_PROGRAMS.contains(&stem.as_str())
 }
 
 /// A running adapter, taken apart into the pieces the peer needs.
@@ -198,13 +238,28 @@ pub struct AdapterProcess {
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
 
+#[cfg(test)]
 pub(crate) fn launch_command(command: &str, args: &[String]) -> tokio::process::Command {
+    launch_command_with_env(command, args, &std::collections::BTreeMap::new())
+        .expect("empty env cannot fail validation")
+}
+
+pub(crate) fn launch_command_with_env(
+    command: &str,
+    args: &[String],
+    extra_env: &std::collections::BTreeMap<String, String>,
+) -> Result<tokio::process::Command, String> {
     // Set on the child, and — when the child is a container launcher —
     // forwarded past it. `.env` alone stops at the launcher; see
     // [`HOSTED_MARKER`].
     let args = forward_marker_into_container(command, args);
-    let mut cmd = tokio::process::Command::new(program_for(command));
+    let mut cmd = tokio::process::Command::new(resolved_program_for(command));
     crate::child_env::clear_and_allow_platform(cmd.as_std_mut());
+    if !extra_env.is_empty() {
+        let map: std::collections::HashMap<String, String> =
+            extra_env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        crate::child_env::apply_configured(cmd.as_std_mut(), &map)?;
+    }
     cmd.args(&args)
         .env(HOSTED_MARKER, "1")
         .stdin(std::process::Stdio::piped())
@@ -217,7 +272,7 @@ pub(crate) fn launch_command(command: &str, args: &[String]) -> tokio::process::
     // trait is not needed.
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x08000000);
-    cmd
+    Ok(cmd)
 }
 
 impl AdapterProcess {
@@ -228,7 +283,15 @@ impl AdapterProcess {
     /// carry several sessions in different repositories. Launching it inside one
     /// of them would make the first session's directory silently special.
     pub async fn spawn(command: &str, args: &[String]) -> Result<Self, String> {
-        let mut cmd = launch_command(command, args);
+        Self::spawn_with_env(command, args, &std::collections::BTreeMap::new()).await
+    }
+
+    pub async fn spawn_with_env(
+        command: &str,
+        args: &[String],
+        extra_env: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        let mut cmd = launch_command_with_env(command, args, extra_env)?;
         let mut child = cmd.spawn().map_err(|e| {
             tracing::error!(
                 command = %command,

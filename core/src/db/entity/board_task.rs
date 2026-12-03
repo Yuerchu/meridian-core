@@ -30,8 +30,8 @@ checked_text_enum!(
     BoardAgentKind {
         /// This app's own turn loop.
         Native = "native",
-        /// A hosted Claude Code session.
-        ClaudeCode = "claude_code",
+        /// A hosted ACP coding agent session (`acp_agent_id` names which profile).
+        Acp = "acp",
     }
 );
 
@@ -53,6 +53,8 @@ pub struct Model {
     /// Order within the stage.
     pub position: i32,
     pub agent_kind: Option<BoardAgentKind>,
+    /// Which ACP agent profile runs this card when `agent_kind == Some(Acp)`.
+    pub acp_agent_id: Option<String>,
     /// The directory the agent works in: the project's place inside the
     /// worktree. `None` before the card starts and after the worktree is
     /// removed.
@@ -82,6 +84,14 @@ pub enum Relation {
         on_delete = "SetNull"
     )]
     Conversation,
+    /// `SET NULL`: the card survives if a custom ACP profile is later removed.
+    #[sea_orm(
+        belongs_to = "super::acp_agent::Entity",
+        from = "Column::AcpAgentId",
+        to = "super::acp_agent::Column::Id",
+        on_delete = "SetNull"
+    )]
+    AcpAgent,
 }
 
 impl ActiveModelBehavior for ActiveModel {}
@@ -135,8 +145,8 @@ mod tests {
             BoardStage::Review
         );
         assert_eq!(
-            serde_json::from_str::<BoardAgentKind>("\"claude_code\"").unwrap(),
-            BoardAgentKind::ClaudeCode
+            serde_json::from_str::<BoardAgentKind>("\"acp\"").unwrap(),
+            BoardAgentKind::Acp
         );
         assert!(serde_json::from_str::<BoardStage>("\"Review\"").is_err());
         assert!(serde_json::from_str::<BoardStage>("\"archived\"").is_err());

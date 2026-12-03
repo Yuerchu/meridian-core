@@ -1361,4 +1361,52 @@ mod tests {
         assert_eq!(reads.len(), 2, "{:?}", replayed.results);
         assert!(reads.iter().all(|(result, _)| result.is_empty()), "{reads:?}");
     }
+
+    /// Real frames captured from `agy acp --process-per-session` (1.5.22):
+    /// no `_meta.claudeCode`, tool names arrive in top-level `name`, arguments
+    /// in `rawInput`, outputs in `rawOutput`.
+    #[test]
+    fn antigravity_acp_tool_call_and_result_map_without_claude_meta() {
+        let start = effect_of(update(
+            r#"{
+              "sessionUpdate": "tool_call",
+              "toolCallId": "call_1",
+              "name": "read_file",
+              "status": "in_progress",
+              "kind": "read",
+              "title": "File hello.txt",
+              "rawInput": {"Path": "C:\\tmp\\hello.txt"}
+            }"#,
+        ));
+        assert_eq!(
+            start,
+            Effect::ToolCall {
+                call_id: "call_1".into(),
+                tool_name: "read_file".into(),
+                arguments: r#"{"Path":"C:\\tmp\\hello.txt"}"#.into(),
+            }
+        );
+
+        let done = effect_of(update(
+            r#"{
+              "sessionUpdate": "tool_call_update",
+              "toolCallId": "call_1",
+              "name": "read_file",
+              "status": "completed",
+              "kind": "read",
+              "title": "File /C:/tmp/hello.txt",
+              "rawInput": {"Path": "C:\\tmp\\hello.txt"},
+              "rawOutput": "Showing lines 1-1 of 1\n1: meridian-agy-probe-ok",
+              "content": [{"type": "content", "content": {"type": "text", "text": "Showing lines 1-1 of 1\n1: meridian-agy-probe-ok"}}]
+            }"#,
+        ));
+        assert_eq!(
+            done,
+            Effect::ToolResult {
+                call_id: "call_1".into(),
+                result: "Showing lines 1-1 of 1\n1: meridian-agy-probe-ok".into(),
+                outcome: ToolOutcome::Success,
+            }
+        );
+    }
 }

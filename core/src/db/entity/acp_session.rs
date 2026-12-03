@@ -10,6 +10,7 @@ use crate::db::types::EpochMs;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub conversation_id: String,
+    pub agent_id: String,
     pub acp_session_id: Option<String>,
     pub cwd: String,
     pub created_at: EpochMs,
@@ -25,6 +26,13 @@ pub enum Relation {
         on_delete = "Cascade"
     )]
     Conversation,
+    #[sea_orm(
+        belongs_to = "super::acp_agent::Entity",
+        from = "Column::AgentId",
+        to = "super::acp_agent::Column::Id",
+        on_delete = "Restrict"
+    )]
+    AcpAgent,
 }
 
 impl Related<super::conversation::Entity> for Entity {

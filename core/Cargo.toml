@@ -132,6 +132,8 @@ cpal = "0.15"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 http-body-util = "0.1"
+# Interactive PTY for ACP v1 `type: "terminal"` authentication on desktop.
+portable-pty = "0.9"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 dunce = "1"

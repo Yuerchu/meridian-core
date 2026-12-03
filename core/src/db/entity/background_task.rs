@@ -11,8 +11,8 @@ checked_text_enum!(
     BackgroundRunner {
         /// Run by this app's own `run_command`.
         Native = "native",
-        /// Reported by a hosted Claude Code session.
-        ClaudeCode = "claude_code",
+        /// Reported by a hosted ACP agent session.
+        Acp = "acp",
     }
 );
 

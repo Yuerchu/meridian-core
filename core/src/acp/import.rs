@@ -45,8 +45,96 @@ use crate::util::now_ms;
 use super::mapping::{Effect, PlanItem, SessionNoticeRecord};
 use super::peer::{Handler, Peer};
 use super::process::AdapterProcess;
-use super::session::{PROVIDER_LABEL, Recital};
-use super::{AcpConfig, AcpSession, protocol};
+use super::session::Recital;
+use super::{AcpAgentProfile, AcpSession, protocol};
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode `%XX` UTF-8 percent-encoded runs while leaving malformed `%` sequences
+/// intact. Antigravity App sessions on Windows report paths such as
+/// `/c%3A/Users/...` or `%20`-encoded folder names.
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+/// Normalize agent-reported session working directories.
+///
+/// Some ACP servers on Windows (measured on `agy acp` and `agy acp
+/// --app-data-dir antigravity`) report URI-style or percent-encoded paths
+/// (`/C:/Users/...`, `/c%3A/Users/...`, `file:///c%3A/...`), which
+/// `std::path::Path::is_dir` rejects on Windows.
+pub(crate) fn normalize_agent_cwd(raw: &str) -> String {
+    let stripped = raw.trim().strip_prefix("file://").unwrap_or(raw.trim());
+    let decoded = percent_decode_utf8(stripped);
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        let mut s = decoded[1..].to_string();
+        if let Some(first) = s.get_mut(0..1) {
+            first.make_ascii_uppercase();
+        }
+        s
+    } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let mut s = decoded;
+        if let Some(first) = s.get_mut(0..1) {
+            first.make_ascii_uppercase();
+        }
+        s
+    } else {
+        decoded
+    }
+}
+
+fn is_windows_drive_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn normalize_for_cwd_match(raw: &str) -> String {
+    let agent = normalize_agent_cwd(raw);
+    if is_windows_drive_path(&agent) {
+        agent.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
+    } else {
+        sea_ops::project::normalize_path(&agent)
+    }
+}
+
+/// Client-side directory filter for `discover`, because some ACP servers (e.g.
+/// `agy acp --app-data-dir antigravity`) ignore the optional `cwd` filter in
+/// `session/list`. Matches the directory itself, nested subdirectories, and
+/// Meridian's sibling `<repo>.worktrees/` directory.
+pub(crate) fn cwd_matches_filter(session_cwd: &str, filter_cwd: &str) -> bool {
+    let session = normalize_for_cwd_match(session_cwd);
+    let filter = normalize_for_cwd_match(filter_cwd);
+    if filter.is_empty() {
+        return true;
+    }
+    session == filter
+        || session
+            .strip_prefix(&filter)
+            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with(".worktrees/"))
+}
 
 /// How long the adapter has to come up and answer `session/list`.
 ///
@@ -89,11 +177,15 @@ pub struct DiscoveredSession {
 /// A short-lived process, exactly like [`super::check_adapter`]: no session is
 /// opened, because listing is a question about the disk rather than about a
 /// conversation.
-pub async fn discover(services: &Services, cwd: Option<&str>) -> Result<Vec<DiscoveredSession>, String> {
-    let config = AcpConfig::load(&services.db).await?;
-    let listed = list_sessions(&config, cwd).await?;
+pub async fn discover(
+    services: &Services,
+    agent_id: Option<&str>,
+    cwd: Option<&str>,
+) -> Result<Vec<DiscoveredSession>, String> {
+    let profile = AcpAgentProfile::resolve(&services.db, agent_id).await?;
+    let listed = list_sessions(services, &profile, cwd).await?;
 
-    let owners = sea_ops::acp_session::owners(&services.db)
+    let owners = sea_ops::acp_session::owners(&services.db, &profile.id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -102,10 +194,11 @@ pub async fn discover(services: &Services, cwd: Option<&str>) -> Result<Vec<Disc
         .map(|info| DiscoveredSession {
             owned_by: owned_by(&owners, &info.session_id),
             session_id: info.session_id,
-            cwd: info.cwd,
+            cwd: normalize_agent_cwd(&info.cwd),
             title: info.title,
             updated_at: info.updated_at,
         })
+        .filter(|session| cwd.is_none_or(|filter| cwd_matches_filter(&session.cwd, filter)))
         .collect())
 }
 
@@ -128,9 +221,11 @@ fn owned_by(owners: &[(String, String)], session_id: &str) -> Option<String> {
 }
 
 /// The raw list, straight off an adapter started for the purpose.
-async fn list_sessions(config: &AcpConfig, cwd: Option<&str>) -> Result<Vec<protocol::SessionInfo>, String> {
-    /// Nothing is asked of this client: no session exists, so no update and no
-    /// permission request can be about anything.
+async fn list_sessions(
+    services: &Services,
+    profile: &AcpAgentProfile,
+    cwd: Option<&str>,
+) -> Result<Vec<protocol::SessionInfo>, String> {
     struct Deaf;
 
     #[async_trait::async_trait]
@@ -142,29 +237,34 @@ async fn list_sessions(config: &AcpConfig, cwd: Option<&str>) -> Result<Vec<prot
         }
     }
 
-    let process = AdapterProcess::spawn(&config.command, &config.args).await?;
+    let process = AdapterProcess::spawn_with_env(&profile.command, &profile.args, &profile.env).await?;
     let peer = Peer::start(process, Arc::new(Deaf) as Arc<dyn Handler>);
 
-    let outcome = tokio::time::timeout(LIST_TIMEOUT, gather(&peer, cwd)).await;
-    // Shut down on every path, including the timeout.
+    let outcome = tokio::time::timeout(LIST_TIMEOUT, gather(services, profile, &peer, cwd)).await;
     peer.stop().await;
     match outcome {
         Ok(result) => result,
         Err(_) => Err(format!(
             "`{}` did not answer within {}s",
-            config.command,
+            profile.command,
             LIST_TIMEOUT.as_secs()
         )),
     }
 }
 
-async fn gather(peer: &Arc<Peer>, cwd: Option<&str>) -> Result<Vec<protocol::SessionInfo>, String> {
+async fn gather(
+    services: &Services,
+    profile: &AcpAgentProfile,
+    peer: &Arc<Peer>,
+    cwd: Option<&str>,
+) -> Result<Vec<protocol::SessionInfo>, String> {
+    let allow_terminal = super::process::supports_safe_terminal_auth(&profile.command, &profile.args);
     let init = peer
         .request(
             "initialize",
             serde_json::to_value(protocol::InitializeParams {
                 protocol_version: protocol::PROTOCOL_VERSION,
-                client_capabilities: protocol::ClientCapabilities::default(),
+                client_capabilities: protocol::ClientCapabilities::with_terminal_auth(allow_terminal),
                 client_info: protocol::Implementation {
                     name: "meridian".into(),
                     title: Some("Meridian".into()),
@@ -178,11 +278,6 @@ async fn gather(peer: &Arc<Peer>, cwd: Option<&str>) -> Result<Vec<protocol::Ses
     let init: protocol::InitializeResult =
         serde_json::from_value(init).map_err(|e| format!("the adapter's greeting could not be read: {e}"))?;
 
-    // Asked rather than assumed: `session/list` is a session capability and
-    // `loadSession` is a top-level one, so an adapter can perfectly well resume
-    // a session it will not enumerate. Calling it anyway answers `-32601`,
-    // which reaches the user as a protocol error rather than as "this adapter
-    // cannot do that".
     if !init.agent_capabilities.lists_sessions() {
         return Err("this adapter cannot list existing sessions".into());
     }
@@ -195,7 +290,16 @@ async fn gather(peer: &Arc<Peer>, cwd: Option<&str>) -> Result<Vec<protocol::Ses
             cursor: cursor.take(),
         })
         .map_err(|e| e.to_string())?;
-        let page = peer.request("session/list", params).await.map_err(|e| e.to_string())?;
+        let page = match peer.request("session/list", params).await {
+            Ok(page) => page,
+            Err(e) => {
+                if e.is_auth_required() {
+                    let event = super::auth::build_auth_required_event(profile, None, &init, allow_terminal);
+                    let _ = services.events.emit_acp_auth_required(&event);
+                }
+                return Err(e.to_string());
+            }
+        };
         let page: protocol::ListSessionsResult = serde_json::from_value(page).map_err(|e| e.to_string())?;
         all.extend(page.sessions);
         match page.next_cursor {
@@ -203,17 +307,18 @@ async fn gather(peer: &Arc<Peer>, cwd: Option<&str>) -> Result<Vec<protocol::Ses
             _ => break,
         }
     }
-    tracing::info!(count = all.len(), scoped = cwd.is_some(), "listed agent sessions");
+    tracing::info!(
+        agent_id = %profile.id,
+        count = all.len(),
+        scoped = cwd.is_some(),
+        "listed agent sessions"
+    );
     Ok(all)
 }
 
-/// Which session to take over, as the picker hands it back.
-///
-/// The chosen row minus `owned_by`, deliberately: whether a session is already
-/// spoken for is decided here against the table rather than taken from a caller
-/// that could simply not mention it.
 #[derive(Debug, Clone)]
 pub struct ImportRequest {
+    pub agent_id: Option<String>,
     pub session_id: String,
     pub cwd: String,
     pub title: Option<String>,
@@ -242,16 +347,17 @@ pub struct ImportedSession {
 /// recital is complete, so an import either produces a whole conversation or
 /// leaves the sidebar exactly as it was.
 pub async fn import(services: &Services, listed: &ImportRequest) -> Result<ImportedSession, String> {
-    if !std::path::Path::new(&listed.cwd).is_dir() {
-        return Err(format!("`{}` is not a folder any more", listed.cwd));
+    let cwd = normalize_agent_cwd(&listed.cwd);
+    if !std::path::Path::new(&cwd).is_dir() {
+        return Err(format!("`{cwd}` is not a folder any more"));
     }
 
-    // Read rather than trusted. The UNIQUE index refuses a second owner
-    // anyway, but only after the adapter has been started and a whole session
-    // read — and as a constraint violation naming a column.
-    // pool-read-before-write: an early refusal with a sentence; the import
-    // write that follows minutes later is guarded by the UNIQUE index itself.
-    let owner = sea_ops::acp_session::owners(&services.db)
+    let profile = AcpAgentProfile::resolve(&services.db, listed.agent_id.as_deref()).await?;
+
+    // pool-read-before-write: fail fast before spawning an adapter process (which takes seconds
+    // and must not hold a write lock); the UNIQUE (agent_id, acp_session_id) index enforces
+    // ownership atomically inside the final write transaction.
+    let owner = sea_ops::acp_session::owners(&services.db, &profile.id)
         .await
         .map_err(|e| e.to_string())?
         .into_iter()
@@ -261,13 +367,12 @@ pub async fn import(services: &Services, listed: &ImportRequest) -> Result<Impor
         return Err(format!("this session is already open as conversation {owner}"));
     }
 
-    let config = AcpConfig::load(&services.db).await?;
     let conversation_id = uuid::Uuid::new_v4().to_string();
     let session = AcpSession::open_for_import(
         services.clone(),
-        &config,
+        &profile,
         conversation_id.clone(),
-        &listed.cwd,
+        &cwd,
         &listed.session_id,
     )
     .await?;
@@ -323,19 +428,17 @@ pub async fn import(services: &Services, listed: &ImportRequest) -> Result<Impor
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| super::title_for(&listed.cwd));
-    // Where the sidebar should put it. The conversation list is ordered by
-    // `updated_at`, and a session last touched three weeks ago belongs three
-    // weeks back rather than at the top beside this morning's work.
+        .unwrap_or_else(|| super::title_for(&profile.name, &cwd));
     let last_active = listed
         .updated_at
         .as_deref()
         .and_then(parse_iso_ms)
         .unwrap_or_else(now_ms);
 
-    let cwd = listed.cwd.clone();
     let written = Written {
         conversation_id: conversation_id.clone(),
+        agent_id: profile.id.clone(),
+        provider_name: profile.name.clone(),
         acp_session_id,
         cwd,
         title,
@@ -392,7 +495,7 @@ pub async fn attach(services: &Services, conversation_id: &str, session_id: &str
     let lease = Arc::clone(&services.turns)
         .try_acquire_turn_with(
             conversation_id,
-            TurnOrigin::ClaudeCode,
+            TurnOrigin::Acp,
             uuid::Uuid::new_v4().to_string(),
             tokio_util::sync::CancellationToken::new(),
         )
@@ -434,21 +537,23 @@ async fn repoint(tx: &WriteTx, conversation_id: &str, session_id: &str, cwd: &st
     // making it hosted by writing a row would leave a transcript no agent has
     // any record of under a header saying it does.
     if row.agent_kind.as_deref() != Some(super::AGENT_KIND) {
-        return Err("only a Claude Code conversation can follow an agent session".to_string());
+        return Err("only a hosted ACP conversation can follow an agent session".to_string());
     }
-    // Checked for the message. The UNIQUE index refuses it anyway, but as a
-    // constraint violation naming a column rather than the conversation the
-    // user would have to go and find.
-    let owners = sea_ops::acp_session::owners(tx).await.map_err(|e| e.to_string())?;
+    let agent_id = sea_ops::acp_session::get(tx, conversation_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|s| s.agent_id)
+        .unwrap_or_else(|| sea_ops::acp_agent::BUILTIN_CLAUDE_CODE_ID.to_string());
+    let owners = sea_ops::acp_session::owners(tx, &agent_id)
+        .await
+        .map_err(|e| e.to_string())?;
     if let Some((_, owner)) = owners.iter().find(|(id, _)| id == session_id)
         && owner != conversation_id
     {
         return Err(format!("that session is already open as conversation {owner}"));
     }
-    // The session's own directory rather than whatever the conversation had:
-    // the two disagreeing means the stored one is wrong, and `session/load`
-    // validates `cwd` against the session it is resuming.
-    sea_ops::acp_session::upsert(tx, conversation_id, Some(session_id), cwd, now_ms())
+    let cwd = normalize_agent_cwd(cwd);
+    sea_ops::acp_session::upsert(tx, conversation_id, &agent_id, Some(session_id), &cwd, now_ms())
         .await
         .map_err(|e| e.to_string())
 }
@@ -771,6 +876,8 @@ fn fill_in(row: &mut ImportedRow, call_id: &str, tool_name: &str, arguments: &st
 /// Everything one import needs to become rows.
 struct Written {
     conversation_id: String,
+    agent_id: String,
+    provider_name: String,
     acp_session_id: String,
     cwd: String,
     title: String,
@@ -871,7 +978,15 @@ async fn write(tx: &WriteTx, w: &Written) -> Result<Counts, DbErr> {
         },
     )
     .await?;
-    sea_ops::acp_session::upsert(tx, &w.conversation_id, Some(&w.acp_session_id), &w.cwd, now).await?;
+    sea_ops::acp_session::upsert(
+        tx,
+        &w.conversation_id,
+        &w.agent_id,
+        Some(&w.acp_session_id),
+        &w.cwd,
+        now,
+    )
+    .await?;
 
     let mut clock = Clock(w.last_active);
     let mut parent: Option<String> = None;
@@ -883,15 +998,7 @@ async fn write(tx: &WriteTx, w: &Written) -> Result<Counts, DbErr> {
 
     for turn in &w.imported.turns {
         let turn_id = uuid::Uuid::new_v4().to_string();
-        sea_ops::turn::begin(
-            tx,
-            &turn_id,
-            &w.conversation_id,
-            TurnOrigin::ClaudeCode,
-            None,
-            clock.at(),
-        )
-        .await?;
+        sea_ops::turn::begin(tx, &turn_id, &w.conversation_id, TurnOrigin::Acp, None, clock.at()).await?;
         for record in &turn.notices {
             write_notice(tx, &w.conversation_id, Some(&turn_id), record, clock.at()).await?;
         }
@@ -927,7 +1034,7 @@ async fn write(tx: &WriteTx, w: &Written) -> Result<Counts, DbErr> {
                 reasoning_content: (!assistant.reasoning.is_empty()).then(|| assistant.reasoning.clone()),
                 tool_calls: calls,
                 model_id: Some(w.model.clone()),
-                provider_name: Some(PROVIDER_LABEL.to_string()),
+                provider_name: Some(w.provider_name.clone()),
                 ..sea_ops::message::new_row("", &w.conversation_id, "assistant", &assistant.text, 0)
             };
             let assistant_id = row(tx, &turn_id, parent.as_deref(), clock.tick(), reply).await?;
@@ -1360,6 +1467,8 @@ mod tests {
         ]);
         let written = Written {
             conversation_id: "imported-1".into(),
+            agent_id: "claude_code".into(),
+            provider_name: "Claude Code".into(),
             acp_session_id: "sess-99".into(),
             cwd: "/work/meridian".into(),
             title: "Fix the queue".into(),
@@ -1407,7 +1516,7 @@ mod tests {
 
         let assistant = path.path.iter().find(|m| m.role == "assistant").unwrap();
         assert_eq!(assistant.model_id.as_deref(), Some("claude-opus-5"));
-        assert_eq!(assistant.provider_name.as_deref(), Some(PROVIDER_LABEL));
+        assert_eq!(assistant.provider_name.as_deref(), Some("Claude Code"));
         assert!(
             assistant
                 .tool_calls
@@ -1465,6 +1574,8 @@ mod tests {
         ]);
         let written = Written {
             conversation_id: "imported-3".into(),
+            agent_id: "claude_code".into(),
+            provider_name: "Claude Code".into(),
             acp_session_id: "sess-97".into(),
             cwd: "/w".into(),
             title: "Fix".into(),
@@ -1525,6 +1636,8 @@ mod tests {
         ]);
         let written = Written {
             conversation_id: "imported-2".into(),
+            agent_id: "claude_code".into(),
+            provider_name: "Claude Code".into(),
             acp_session_id: "sess-98".into(),
             cwd: "/work/meridian".into(),
             title: "Fix the queue".into(),
@@ -1580,9 +1693,9 @@ mod tests {
                 )
                 .await?;
             }
-            sea_ops::acp_session::upsert(tx, "theirs", Some("sess-taken"), "/work/a", 1).await?;
+            sea_ops::acp_session::upsert(tx, "theirs", "claude_code", Some("sess-taken"), "/work/a", 1).await?;
             // The state this rescues: a directory, and no id to resume.
-            sea_ops::acp_session::upsert(tx, "pre-migration", None, "/work/b", 1).await
+            sea_ops::acp_session::upsert(tx, "pre-migration", "claude_code", None, "/work/b", 1).await
         })
         .await
         .unwrap();
@@ -1595,7 +1708,7 @@ mod tests {
             repoint_on(&db, "ordinary", "sess-free", "/work/b")
                 .await
                 .unwrap_err()
-                .contains("Claude Code"),
+                .contains("hosted ACP"),
             "an ordinary conversation has no agent to resume",
         );
         assert!(
@@ -1628,5 +1741,47 @@ mod tests {
         );
         assert_eq!(parse_iso_ms("yesterday"), None);
         assert_eq!(parse_iso_ms(""), None);
+    }
+
+    #[test]
+    fn normalizes_windows_uri_style_cwd_from_agy() {
+        assert_eq!(
+            normalize_agent_cwd("/C:/Users/Administrator/Documents/Code/meridian"),
+            "C:/Users/Administrator/Documents/Code/meridian"
+        );
+        assert_eq!(
+            normalize_agent_cwd("/c%3A/Users/Administrator/Documents/Code/meridian"),
+            "C:/Users/Administrator/Documents/Code/meridian"
+        );
+        assert_eq!(
+            normalize_agent_cwd("file:///c%3A/My%20Code/%E4%B8%AD%E6%96%87"),
+            "C:/My Code/中文"
+        );
+        assert_eq!(normalize_agent_cwd("/home/me/meridian"), "/home/me/meridian");
+        assert_eq!(normalize_agent_cwd(r"C:\work\repo"), r"C:\work\repo");
+    }
+
+    #[test]
+    fn cwd_filter_matches_exact_subpath_and_worktrees_only() {
+        assert!(cwd_matches_filter(
+            "/c%3A/Users/Administrator/Documents/Code/meridian",
+            r"C:\Users\Administrator\Documents\Code\meridian"
+        ));
+        assert!(cwd_matches_filter(
+            "C:/Users/Administrator/Documents/Code/meridian/src",
+            r"C:\Users\Administrator\Documents\Code\meridian"
+        ));
+        assert!(cwd_matches_filter(
+            "C:/Users/Administrator/Documents/Code/meridian.worktrees/abc123",
+            r"C:\Users\Administrator\Documents\Code\meridian"
+        ));
+        assert!(!cwd_matches_filter(
+            "C:/Users/Administrator/Documents/Code/meridian-other",
+            r"C:\Users\Administrator\Documents\Code\meridian"
+        ));
+        assert!(!cwd_matches_filter(
+            "/c%3A/Users/Administrator/Documents/Code/foxline-pro-backend-server",
+            r"C:\Users\Administrator\Documents\Code\meridian"
+        ));
     }
 }

@@ -44,8 +44,6 @@ CREATE TABLE "message_stickers" ( "message_id" text NOT NULL, "sticker_id" text 
 
 CREATE TABLE "queued_prompts" ( "id" text NOT NULL PRIMARY KEY, "conversation_id" text NOT NULL, "content" text NOT NULL, "delivery" text NOT NULL, "position" integer NOT NULL, "created_at" integer NOT NULL, "dispatched_at" integer, "dispatched_turn_id" text, "settled_at" integer, "settled_message_id" text, "held_at" integer, "reported_at" integer, FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE CASCADE );
 
-CREATE TABLE "acp_sessions" ( "conversation_id" text NOT NULL PRIMARY KEY, "acp_session_id" text, "cwd" text NOT NULL, "created_at" integer NOT NULL, "updated_at" integer NOT NULL, FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE CASCADE );
-
 CREATE TABLE "voice_blobs" ( "id" text NOT NULL PRIMARY KEY, "bot_self_id" integer NOT NULL, "source_type" text NOT NULL, "source_id" text NOT NULL, "sha256" text NOT NULL, "file_format" text NOT NULL, "file_name" text NOT NULL, "file_size" integer NOT NULL, "status" text NOT NULL DEFAULT 'pending', "owner_token" text, "fence_epoch" integer NOT NULL DEFAULT 0, "lease_expires_at" integer, "created_at" integer NOT NULL, "updated_at" integer NOT NULL, CHECK (status IN ('pending', 'ready', 'damaged', 'deleting')), CHECK ((status =  'pending' AND owner_token IS NOT NULL AND lease_expires_at IS NOT NULL) OR
     (status <> 'pending' AND owner_token IS     NULL AND lease_expires_at IS     NULL)) );
 
@@ -267,8 +265,6 @@ CREATE TABLE "composer_drafts" ( "slot" text NOT NULL PRIMARY KEY, "conversation
 
 CREATE INDEX "idx_acp_session_notices_conversation" ON "acp_session_notices" ("conversation_id" ASC, "created_at" ASC);
 
-CREATE UNIQUE INDEX "idx_acp_sessions_session" ON "acp_sessions" ("acp_session_id" ASC);
-
 CREATE INDEX "idx_audit_conversation_turn" ON "audit_messages" ("conversation_id" ASC, "turn_id" ASC);
 
 CREATE INDEX "idx_audit_created" ON "audit_messages" ("created_at" ASC);
@@ -385,16 +381,6 @@ CREATE INDEX "idx_skills_llm_name" ON "skills" ("llm_name" ASC);
 
 CREATE TABLE "skill_bindings_global" ( "dir_name" text NOT NULL PRIMARY KEY, FOREIGN KEY ("dir_name") REFERENCES "skills" ("dir_name") ON DELETE CASCADE );
 
-CREATE TABLE "background_tasks" ( "id" text NOT NULL PRIMARY KEY, "conversation_id" text NOT NULL, "runner" text NOT NULL, "external_id" text, "spawned_turn_id" text, "spawned_call_id" text, "kind" text NOT NULL, "command" text, "description" text, "cwd" text, "sandbox" text, "state" text NOT NULL, "exit_code" integer, "ended_reason" text, "output_path" text, "output_bytes" integer NOT NULL DEFAULT 0, "output_truncated" integer NOT NULL DEFAULT 0, "started_at" integer NOT NULL, "ended_at" integer, "notified_at" integer, "notified_turn_id" text, FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE CASCADE, CHECK (runner IN ('native', 'claude_code')), CHECK (kind IN ('command', 'agent')), CHECK (state IN ('running', 'completed', 'failed', 'stopped', 'lost')), CHECK (output_truncated IN (0, 1)) );
-
-CREATE INDEX "idx_background_tasks_conversation" ON "background_tasks" ("conversation_id" ASC, "started_at" ASC);
-
-CREATE TABLE "board_tasks" ( "id" text NOT NULL PRIMARY KEY, "project_id" text NOT NULL, "conversation_id" text, "source" text NOT NULL, "title" text NOT NULL, "request" text, "stage" text NOT NULL, "position" integer NOT NULL, "agent_kind" text, "worktree_path" text, "created_at" integer NOT NULL, "updated_at" integer NOT NULL, "worktree_removed_at" integer, FOREIGN KEY ("project_id") REFERENCES "projects" ("id") ON DELETE CASCADE, FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE SET NULL, CHECK (source IN ('local')), CHECK (stage IN ('backlog', 'running', 'review', 'done')), CHECK (agent_kind IN ('native', 'claude_code')) );
-
-CREATE INDEX "idx_board_tasks_stage" ON "board_tasks" ("stage" ASC, "position" ASC);
-
-CREATE UNIQUE INDEX "idx_board_tasks_conversation" ON "board_tasks" ("conversation_id" ASC);
-
 CREATE INDEX idx_model_profiles_canonical_id ON model_profiles (canonical_id);
 
 CREATE INDEX idx_model_configs_profile_priority ON model_configs (profile_id, priority);
@@ -434,4 +420,24 @@ CREATE UNIQUE INDEX "idx_remote_agent_sessions_adapter_remote" ON "remote_agent_
 CREATE TABLE "remote_message_links" ( "conversation_id" text NOT NULL, "remote_message_id" text NOT NULL, "remote_sequence" integer, "meridian_message_id" text NOT NULL, "updated_at" integer NOT NULL, PRIMARY KEY ("conversation_id", "remote_message_id"), FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE CASCADE, FOREIGN KEY ("meridian_message_id") REFERENCES "messages" ("id") ON DELETE CASCADE );
 
 CREATE INDEX "idx_remote_message_links_meridian_message" ON "remote_message_links" ("meridian_message_id" ASC);
+
+CREATE TABLE "acp_agents" ( "id" text NOT NULL PRIMARY KEY, "name" text NOT NULL, "builtin_kind" text, "command" text NOT NULL, "args_json" text NOT NULL DEFAULT '[]', "env_json" text NOT NULL DEFAULT '{}', "registry_id" text, "enabled" integer NOT NULL DEFAULT 1, "is_default" integer NOT NULL DEFAULT 0, "sort_order" integer NOT NULL DEFAULT 0, "created_at" integer NOT NULL, "updated_at" integer NOT NULL, CHECK (builtin_kind IN ('claude_code', 'antigravity')), CHECK (json_valid(args_json) AND json_type(args_json) = 'array'), CHECK (json_valid(env_json) AND json_type(env_json) = 'object'), CHECK (enabled IN (0, 1)), CHECK (is_default IN (0, 1)) );
+
+CREATE INDEX "idx_acp_agents_sort" ON "acp_agents" ("sort_order" ASC, "created_at" ASC);
+
+CREATE TABLE "acp_sessions" ( "conversation_id" text NOT NULL PRIMARY KEY, "acp_session_id" text, "cwd" text NOT NULL, "created_at" integer NOT NULL, "updated_at" integer NOT NULL, "agent_id" text NOT NULL DEFAULT 'claude_code', FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE CASCADE, FOREIGN KEY ("agent_id") REFERENCES "acp_agents" ("id") ON DELETE RESTRICT );
+
+CREATE UNIQUE INDEX "idx_acp_sessions_agent_session" ON "acp_sessions" ("agent_id" ASC, "acp_session_id" ASC);
+
+CREATE INDEX "idx_acp_sessions_agent" ON "acp_sessions" ("agent_id" ASC);
+
+CREATE TABLE "board_tasks" ( "id" text NOT NULL PRIMARY KEY, "project_id" text NOT NULL, "conversation_id" text, "source" text NOT NULL, "title" text NOT NULL, "request" text, "stage" text NOT NULL, "position" integer NOT NULL, "agent_kind" text, "worktree_path" text, "created_at" integer NOT NULL, "updated_at" integer NOT NULL, "worktree_removed_at" integer, "acp_agent_id" text, FOREIGN KEY ("project_id") REFERENCES "projects" ("id") ON DELETE CASCADE, FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE SET NULL, FOREIGN KEY ("acp_agent_id") REFERENCES "acp_agents" ("id") ON DELETE SET NULL, CHECK (source IN ('local')), CHECK (stage IN ('backlog', 'running', 'review', 'done')), CHECK (agent_kind IN ('native', 'acp')) );
+
+CREATE INDEX "idx_board_tasks_stage" ON "board_tasks" ("stage" ASC, "position" ASC);
+
+CREATE UNIQUE INDEX "idx_board_tasks_conversation" ON "board_tasks" ("conversation_id" ASC);
+
+CREATE TABLE "background_tasks" ( "id" text NOT NULL PRIMARY KEY, "conversation_id" text NOT NULL, "runner" text NOT NULL, "external_id" text, "spawned_turn_id" text, "spawned_call_id" text, "kind" text NOT NULL, "command" text, "description" text, "cwd" text, "sandbox" text, "state" text NOT NULL, "exit_code" integer, "ended_reason" text, "output_path" text, "output_bytes" integer NOT NULL DEFAULT 0, "output_truncated" integer NOT NULL DEFAULT 0, "started_at" integer NOT NULL, "ended_at" integer, "notified_at" integer, "notified_turn_id" text, FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE CASCADE, CHECK (runner IN ('native', 'acp')), CHECK (kind IN ('command', 'agent')), CHECK (state IN ('running', 'completed', 'failed', 'stopped', 'lost')), CHECK (output_truncated IN (0, 1)) );
+
+CREATE INDEX "idx_background_tasks_conversation" ON "background_tasks" ("conversation_id" ASC, "started_at" ASC);
 

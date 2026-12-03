@@ -275,7 +275,7 @@ mod tests {
     async fn a_restart_loses_only_what_it_was_watching() {
         let db = db_with_conversation().await;
         start(&db, "n1", BackgroundRunner::Native, 1).await;
-        start(&db, "h1", BackgroundRunner::ClaudeCode, 1).await;
+        start(&db, "h1", BackgroundRunner::Acp, 1).await;
         assert_eq!(db.write(async |tx| reconcile_lost(tx, 5).await).await.unwrap(), 1);
         assert_eq!(get(&db, "n1").await.unwrap().unwrap().state, BackgroundState::Lost);
         assert_eq!(get(&db, "h1").await.unwrap().unwrap().state, BackgroundState::Running);

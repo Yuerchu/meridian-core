@@ -4,6 +4,7 @@
 //! such pair with its remaining Diesel callers, and the checker keeps the two
 //! in step.
 
+pub mod acp_agent;
 pub mod acp_context_delivery;
 pub mod acp_session;
 pub mod acp_session_notice;

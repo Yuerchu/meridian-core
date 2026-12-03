@@ -18,6 +18,11 @@ use serde::{Deserialize, Serialize};
 /// The MAJOR version this client speaks. A single integer, per the spec.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// ACP v1 standard JSON-RPC error codes.
+pub const ERR_AUTH_REQUIRED: i32 = -32000;
+pub const ERR_RESOURCE_NOT_FOUND: i32 = -32002;
+pub const ERR_METHOD_NOT_FOUND: i32 = -32601;
+
 // ---------------------------------------------------------------- JSON-RPC
 
 #[derive(Debug, Serialize)]
@@ -57,10 +62,18 @@ impl Notification {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct RpcError {
     pub code: i32,
     pub message: String,
+    #[serde(default)]
+    pub data: Option<serde_json::Value>,
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ACP error {}: {}", self.code, self.message)
+    }
 }
 
 /// One line off the agent's stdout, before it is known which shape it is.
@@ -207,7 +220,7 @@ pub enum Frame {
     /// nothing about the health of the pipe.
     Response {
         id: u64,
-        result: Result<serde_json::Value, String>,
+        result: Result<serde_json::Value, RpcError>,
     },
     /// The agent asking *us*. Owes a reply carrying the same id back.
     Request {
@@ -239,10 +252,7 @@ impl Incoming {
                     return Frame::Junk;
                 };
                 match (self.result, self.error) {
-                    (_, Some(e)) => Frame::Response {
-                        id,
-                        result: Err(format!("ACP error {}: {}", e.code, e.message)),
-                    },
+                    (_, Some(e)) => Frame::Response { id, result: Err(e) },
                     // `result: null` is a success that carries nothing, and it
                     // reaches the caller as `Value::Null` rather than being
                     // dropped — see the field's own note.
@@ -293,9 +303,29 @@ pub struct InitializeParams {
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<ClientAuthCapabilities>,
     pub fs: FsCapabilities,
     pub terminal: bool,
     pub elicitation: ElicitationCapabilities,
+}
+
+impl ClientCapabilities {
+    /// Standard ACP v1 client capabilities, opting into `auth.terminal` only
+    /// when the caller verified that the configured agent binary can safely be
+    /// launched directly in an interactive terminal without shell re-parsing.
+    pub fn with_terminal_auth(terminal_auth: bool) -> Self {
+        Self {
+            auth: terminal_auth.then_some(ClientAuthCapabilities { terminal: true }),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientAuthCapabilities {
+    pub terminal: bool,
 }
 
 // **No AIR envelope, on purpose.** This client used to declare
@@ -483,6 +513,28 @@ pub struct AgentCapabilities {
     /// Which content blocks beyond text and `resource_link` a prompt may carry.
     #[serde(default)]
     pub prompt_capabilities: PromptCapabilities,
+    /// Which MCP server transports the agent accepts in `session/new` / `load` / `resume`.
+    #[serde(default)]
+    pub mcp_capabilities: McpCapabilities,
+    /// Optional authentication capabilities (e.g. `logout: {}`).
+    #[serde(default)]
+    pub auth: Option<AgentAuthCapabilities>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpCapabilities {
+    #[serde(default)]
+    pub http: bool,
+    #[serde(default)]
+    pub sse: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAuthCapabilities {
+    #[serde(default)]
+    pub logout: Option<serde_json::Value>,
 }
 
 /// What a `session/prompt` may carry besides the two kinds every agent takes.
@@ -510,6 +562,10 @@ pub struct PromptCapabilities {
 pub struct SessionCapabilities {
     #[serde(default)]
     pub list: Option<serde_json::Value>,
+    #[serde(default)]
+    pub resume: Option<serde_json::Value>,
+    #[serde(default)]
+    pub close: Option<serde_json::Value>,
 }
 
 impl AgentCapabilities {
@@ -520,15 +576,177 @@ impl AgentCapabilities {
     pub fn lists_sessions(&self) -> bool {
         self.session_capabilities.list.as_ref().is_some_and(|v| !v.is_null())
     }
+
+    /// Whether this agent answers `session/resume` (reopen without history replay).
+    pub fn resumes_sessions(&self) -> bool {
+        self.session_capabilities.resume.as_ref().is_some_and(|v| !v.is_null())
+    }
+
+    /// Whether this agent answers `session/close`.
+    pub fn closes_sessions(&self) -> bool {
+        self.session_capabilities.close.as_ref().is_some_and(|v| !v.is_null())
+    }
+
+    /// Whether this agent accepts HTTP MCP servers in `mcpServers`.
+    pub fn supports_http_mcp(&self) -> bool {
+        self.mcp_capabilities.http
+    }
+
+    /// Whether this agent advertises `agentCapabilities.auth.logout`.
+    pub fn supports_logout(&self) -> bool {
+        self.auth
+            .as_ref()
+            .and_then(|a| a.logout.as_ref())
+            .is_some_and(|v| !v.is_null())
+    }
 }
 
-#[derive(Debug, Deserialize)]
+/// One authentication method advertised in `initialize.authMethods`.
+///
+/// Strongly split by ACP v1 `type` so a `terminal` method can never be passed
+/// to `authenticate` (which the spec explicitly forbids).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthMethod {
+    /// Protocol-driven authentication (`type` omitted or `"agent"`).
+    Agent {
+        id: String,
+        name: String,
+        description: Option<String>,
+    },
+    /// Out-of-band interactive terminal login (`type == "terminal"`).
+    Terminal {
+        id: String,
+        name: String,
+        description: Option<String>,
+        args: Vec<String>,
+        /// Resolved environment overrides (unique keys; last entry wins when
+        /// supplied as an array).
+        env: std::collections::BTreeMap<String, String>,
+    },
+    /// Any future method type we do not implement yet; preserved on parse so
+    /// `initialize` never fails, and filtered out before user selection.
+    Unsupported {
+        id: String,
+        name: String,
+        description: Option<String>,
+        method_type: String,
+    },
+}
+
+impl AuthMethod {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Agent { id, .. } | Self::Terminal { id, .. } | Self::Unsupported { id, .. } => id,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Agent { name, .. } | Self::Terminal { name, .. } | Self::Unsupported { name, .. } => name,
+        }
+    }
+
+    pub fn description(&self) -> Option<&str> {
+        match self {
+            Self::Agent { description, .. }
+            | Self::Terminal { description, .. }
+            | Self::Unsupported { description, .. } => description.as_deref(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AuthMethod {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawAuthMethod {
+            id: String,
+            name: String,
+            #[serde(default)]
+            description: Option<String>,
+            #[serde(default, rename = "type")]
+            method_type: Option<String>,
+            #[serde(default)]
+            args: Vec<String>,
+            #[serde(default)]
+            env: Option<serde_json::Value>,
+        }
+
+        let raw = RawAuthMethod::deserialize(deserializer)?;
+        match raw.method_type.as_deref() {
+            None | Some("agent") => Ok(AuthMethod::Agent {
+                id: raw.id,
+                name: raw.name,
+                description: raw.description,
+            }),
+            Some("terminal") => {
+                let mut env = std::collections::BTreeMap::new();
+                if let Some(value) = raw.env {
+                    match value {
+                        serde_json::Value::Object(map) => {
+                            for (k, v) in map {
+                                if let Some(s) = v.as_str() {
+                                    env.insert(k, s.to_owned());
+                                }
+                            }
+                        }
+                        serde_json::Value::Array(items) => {
+                            for item in items {
+                                if let (Some(k), Some(v)) = (
+                                    item.get("name").and_then(|v| v.as_str()),
+                                    item.get("value").and_then(|v| v.as_str()),
+                                ) {
+                                    env.insert(k.to_owned(), v.to_owned());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(AuthMethod::Terminal {
+                    id: raw.id,
+                    name: raw.name,
+                    description: raw.description,
+                    args: raw.args,
+                    env,
+                })
+            }
+            Some(other) => Ok(AuthMethod::Unsupported {
+                id: raw.id,
+                name: raw.name,
+                description: raw.description,
+                method_type: other.to_owned(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AuthMethod {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
+pub struct AuthenticateParams {
+    pub method_id: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct LogoutParams {}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeSessionParams {
+    pub session_id: String,
+    pub cwd: String,
+    pub mcp_servers: Vec<serde_json::Value>,
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<SessionMeta>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseSessionParams {
+    pub session_id: String,
 }
 
 // ----------------------------------------------------------------- session
@@ -549,9 +767,10 @@ pub struct NewSessionParams {
     /// route to the same side effects. The distinction is ownership rather than
     /// the field: one of these is ours to answer for.
     pub mcp_servers: Vec<serde_json::Value>,
-    /// What is passed through to the SDK — see [`SessionMeta`].
-    #[serde(rename = "_meta")]
-    pub meta: SessionMeta,
+    /// What is passed through to the SDK — see [`SessionMeta`]. Only sent for
+    /// Claude Code profiles; standard ACP agents receive no `_meta` member.
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<SessionMeta>,
 }
 
 /// What a session-opening request asks the adapter to pass through to the SDK.
@@ -702,8 +921,8 @@ pub struct LoadSessionParams {
     /// session builds its query through the same call, so leaving it off here
     /// would mean thinking is shown until the app is restarted and never after.
     /// Without the thinking display on the second attempt, as above.
-    #[serde(rename = "_meta")]
-    pub meta: SessionMeta,
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<SessionMeta>,
 }
 
 /// Everything the agent has on disk, optionally narrowed to one directory.
@@ -1691,7 +1910,7 @@ mod tests {
         let new = serde_json::to_value(NewSessionParams {
             cwd: "/work".into(),
             mcp_servers: Vec::new(),
-            meta: SessionMeta::with_thinking(),
+            meta: Some(SessionMeta::with_thinking()),
         })
         .unwrap();
         assert_eq!(new["_meta"], expected);
@@ -1699,7 +1918,7 @@ mod tests {
         let load = serde_json::to_value(LoadSessionParams {
             session_id: "sess-7".into(),
             cwd: "/work".into(),
-            meta: SessionMeta::with_thinking(),
+            meta: Some(SessionMeta::with_thinking()),
             ..Default::default()
         })
         .unwrap();
@@ -1708,12 +1927,14 @@ mod tests {
         for retry in [
             serde_json::to_value(NewSessionParams {
                 cwd: "/work".into(),
+                meta: Some(SessionMeta::default()),
                 ..Default::default()
             })
             .unwrap(),
             serde_json::to_value(LoadSessionParams {
                 session_id: "sess-7".into(),
                 cwd: "/work".into(),
+                meta: Some(SessionMeta::default()),
                 ..Default::default()
             })
             .unwrap(),
@@ -1724,6 +1945,17 @@ mod tests {
                 "the retry drops the flag and nothing else — not even as null: {retry}"
             );
         }
+
+        // Standard ACP agents omit `_meta` completely.
+        let standard = serde_json::to_value(NewSessionParams {
+            cwd: "/work".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            standard.get("_meta").is_none(),
+            "standard ACP must omit _meta: {standard}"
+        );
     }
 
     /// The two forwarded SDK messages, as 0.84.0 sent them in
@@ -1784,10 +2016,62 @@ mod tests {
         match parsed.classify() {
             Frame::Response { id, result } => {
                 assert_eq!(id, 3);
-                assert!(result.unwrap_err().contains("no such method"));
+                let err = result.unwrap_err();
+                assert_eq!(err.code, ERR_METHOD_NOT_FOUND);
+                assert!(err.message.contains("no such method"));
             }
             _ => panic!("expected a response"),
         }
+    }
+
+    #[test]
+    fn auth_methods_distinguish_agent_terminal_and_unknown_types() {
+        let parsed: Vec<AuthMethod> = serde_json::from_value(serde_json::json!([
+            {
+                "id": "oauth-personal",
+                "name": "Log in with Google",
+                "description": "Log in with your Google account"
+            },
+            {
+                "id": "terminal-login",
+                "name": "Log in from the terminal",
+                "type": "terminal",
+                "args": ["--login"],
+                "env": { "ACP_INTERACTIVE_LOGIN": "1" }
+            },
+            {
+                "id": "terminal-array-env",
+                "name": "Array env",
+                "type": "terminal",
+                "args": ["--login"],
+                "env": [
+                    { "name": "FOO", "value": "first" },
+                    { "name": "FOO", "value": "second" }
+                ]
+            },
+            {
+                "id": "future-method",
+                "name": "Future",
+                "type": "device_code"
+            }
+        ]))
+        .unwrap();
+        assert!(matches!(&parsed[0], AuthMethod::Agent { id, .. } if id == "oauth-personal"));
+        assert!(matches!(
+            &parsed[1],
+            AuthMethod::Terminal { id, args, env, .. }
+                if id == "terminal-login"
+                    && args == &vec!["--login".to_string()]
+                    && env.get("ACP_INTERACTIVE_LOGIN").map(String::as_str) == Some("1")
+        ));
+        assert!(matches!(
+            &parsed[2],
+            AuthMethod::Terminal { env, .. } if env.get("FOO").map(String::as_str) == Some("second")
+        ));
+        assert!(matches!(
+            &parsed[3],
+            AuthMethod::Unsupported { method_type, .. } if method_type == "device_code"
+        ));
     }
 
     /// The adapter gains update kinds on its own schedule. An unknown one has

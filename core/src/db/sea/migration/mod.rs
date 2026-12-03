@@ -37,6 +37,7 @@ pub mod m0019_turn_sequence;
 pub mod m0020_drop_tool_presets;
 pub mod m0021_drop_tool_categories;
 pub mod m0022_remote_agent_sessions;
+pub mod m0023_acp_agents;
 #[cfg(feature = "postgres")]
 pub mod pg;
 #[cfg(feature = "postgres")]
@@ -77,6 +78,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0020DropToolPresets),
             Box::new(M0021DropToolCategories),
             Box::new(M0022RemoteAgentSessions),
+            Box::new(M0023AcpAgents),
         ]
     }
 }
@@ -145,6 +147,7 @@ pub fn sqlite_statements() -> Vec<String> {
     all.extend(m0020_drop_tool_presets::sqlite_statements());
     all.extend(m0021_drop_tool_categories::sqlite_statements());
     all.extend(m0022_remote_agent_sessions::sqlite_statements());
+    all.extend(m0023_acp_agents::sqlite_statements());
     all
 }
 
@@ -910,6 +913,32 @@ impl MigrationTrait for M0022RemoteAgentSessions {
             ));
         }
         for statement in m0022_remote_agent_sessions::sqlite_statements() {
+            conn.execute_unprepared(&statement).await?;
+        }
+        Ok(())
+    }
+}
+
+pub struct M0023AcpAgents;
+
+impl MigrationName for M0023AcpAgents {
+    fn name(&self) -> &str {
+        "m0023_acp_agents"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0023AcpAgents {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        if conn.get_database_backend() != DbBackend::Sqlite {
+            return Err(DbErr::Migration("m0023_acp_agents is rendered for SQLite only".into()));
+        }
+        for statement in m0023_acp_agents::sqlite_statements() {
             conn.execute_unprepared(&statement).await?;
         }
         Ok(())

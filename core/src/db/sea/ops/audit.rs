@@ -174,13 +174,12 @@ async fn billing_mode_for(
     turn_origin: Option<&str>,
     agent_kind: Option<&str>,
 ) -> Result<BillingMode, DbErr> {
-    const CLAUDE_CODE_AGENT_KIND: &str = "claude_code";
+    const ACP_AGENT_KIND: &str = "acp";
     let hosted = match turn_origin {
         Some(origin) => {
-            origin == crate::turn::TurnOrigin::ClaudeCode.as_str()
-                || origin == crate::turn::TurnOrigin::RemoteAgent.as_str()
+            origin == crate::turn::TurnOrigin::Acp.as_str() || origin == crate::turn::TurnOrigin::RemoteAgent.as_str()
         }
-        None => agent_kind == Some(CLAUDE_CODE_AGENT_KIND) || agent_kind == Some(crate::remote_agent::AGENT_KIND),
+        None => agent_kind == Some(ACP_AGENT_KIND) || agent_kind == Some(crate::remote_agent::AGENT_KIND),
     };
     if hosted {
         return Ok(BillingMode::External);
@@ -690,15 +689,13 @@ mod tests {
 
         execute_for_tests(
             &db,
-            "INSERT INTO conversations (id, agent_kind, created_at, updated_at) VALUES ('hosted', 'claude_code', 1, 1)",
+            "INSERT INTO conversations (id, agent_kind, created_at, updated_at) VALUES ('hosted', 'acp', 1, 1)",
         )
         .await
         .unwrap();
-        db.write(async |tx| {
-            crate::db::sea::ops::turn::begin(tx, "t1", "hosted", TurnOrigin::ClaudeCode, None, 2).await
-        })
-        .await
-        .unwrap();
+        db.write(async |tx| crate::db::sea::ops::turn::begin(tx, "t1", "hosted", TurnOrigin::Acp, None, 2).await)
+            .await
+            .unwrap();
         record_reply(
             &db,
             message::Model {
@@ -711,7 +708,7 @@ mod tests {
         let acp = logged(&db, "acp").await;
         assert_eq!(
             (acp.billing_mode, acp.turn_origin.as_deref()),
-            (BillingMode::External, Some("claude_code"))
+            (BillingMode::External, Some("acp"))
         );
 
         let mode = |provider: Option<&'static str>, origin: Option<&'static str>, kind: Option<&'static str>| {
@@ -722,9 +719,9 @@ mod tests {
                     .unwrap()
             }
         };
-        assert_eq!(mode(None, None, Some("claude_code")).await, BillingMode::External);
+        assert_eq!(mode(None, None, Some("acp")).await, BillingMode::External);
         assert_eq!(
-            mode(None, Some("desktop"), Some("claude_code")).await,
+            mode(None, Some("desktop"), Some("acp")).await,
             BillingMode::Metered,
             "a conversation label must not override the request's own origin"
         );
