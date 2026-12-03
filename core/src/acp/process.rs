@@ -217,10 +217,10 @@ pub fn supports_safe_terminal_auth(command: &str, args: &[String]) -> bool {
     }
     let resolved = resolved_program_for(trimmed);
     let path = std::path::Path::new(&resolved);
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat") {
-            return false;
-        }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && (ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+    {
+        return false;
     }
     let stem = path
         .file_stem()

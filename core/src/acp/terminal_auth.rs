@@ -220,10 +220,10 @@ impl AcpTerminalAuthRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(auth_session_id);
-        if let Some(entry) = entry {
-            if let Some(mut killer) = entry.killer.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                let _ = killer.kill();
-            }
+        if let Some(entry) = entry
+            && let Some(mut killer) = entry.killer.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            let _ = killer.kill();
         }
     }
 

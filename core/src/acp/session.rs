@@ -3542,12 +3542,13 @@ impl AcpSession {
     /// End the session and the process behind it.
     pub async fn close(&self) {
         self.cancel().await;
-        if self.closes_sessions && self.peer.is_alive() {
-            if let Ok(params) = serde_json::to_value(protocol::CloseSessionParams {
+        if self.closes_sessions
+            && self.peer.is_alive()
+            && let Ok(params) = serde_json::to_value(protocol::CloseSessionParams {
                 session_id: self.acp_session_id.clone(),
-            }) {
-                let _ = tokio::time::timeout(Duration::from_secs(3), self.peer.request("session/close", params)).await;
-            }
+            })
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(3), self.peer.request("session/close", params)).await;
         }
         self.peer.stop().await;
         if let Some(bridge) = &self.bridge {
