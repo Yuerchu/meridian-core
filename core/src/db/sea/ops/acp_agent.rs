@@ -74,6 +74,7 @@ async fn next_sort_order(tx: &WriteTx) -> Result<i32, DbErr> {
         .one(tx.conn()?)
         .await?
         .flatten();
+    // domain-default: sort_order starts at 0 when acp_agents has no rows yet.
     Ok(max.map_or(0, |m| m + 1))
 }
 
