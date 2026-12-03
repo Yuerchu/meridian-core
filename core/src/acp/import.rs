@@ -106,13 +106,27 @@ pub(crate) fn normalize_agent_cwd(raw: &str) -> String {
     }
 }
 
+fn is_windows_drive_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn normalize_for_cwd_match(raw: &str) -> String {
+    let agent = normalize_agent_cwd(raw);
+    if is_windows_drive_path(&agent) {
+        agent.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
+    } else {
+        sea_ops::project::normalize_path(&agent)
+    }
+}
+
 /// Client-side directory filter for `discover`, because some ACP servers (e.g.
 /// `agy acp --app-data-dir antigravity`) ignore the optional `cwd` filter in
 /// `session/list`. Matches the directory itself, nested subdirectories, and
 /// Meridian's sibling `<repo>.worktrees/` directory.
 pub(crate) fn cwd_matches_filter(session_cwd: &str, filter_cwd: &str) -> bool {
-    let session = sea_ops::project::normalize_path(&normalize_agent_cwd(session_cwd));
-    let filter = sea_ops::project::normalize_path(&normalize_agent_cwd(filter_cwd));
+    let session = normalize_for_cwd_match(session_cwd);
+    let filter = normalize_for_cwd_match(filter_cwd);
     if filter.is_empty() {
         return true;
     }

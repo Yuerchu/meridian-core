@@ -73,15 +73,16 @@ pub fn sqlite_statements() -> Vec<String> {
     out.push("DELETE FROM \"preferences\" WHERE \"key\" IN ('acp.command', 'acp.args')".into());
 
     // Rebuild `acp_sessions` to add `agent_id` with a foreign key to `acp_agents`
-    // and scope uniqueness to `(agent_id, acp_session_id)`.
+    // and scope uniqueness to `(agent_id, acp_session_id)`. Keep `agent_id` last
+    // so column order matches PostgreSQL's `ALTER TABLE ... ADD COLUMN`.
     out.push(
         "CREATE TABLE \"acp_sessions_m0023\" ( \
            \"conversation_id\" text NOT NULL PRIMARY KEY, \
-           \"agent_id\" text NOT NULL DEFAULT 'claude_code', \
            \"acp_session_id\" text, \
            \"cwd\" text NOT NULL, \
            \"created_at\" integer NOT NULL, \
            \"updated_at\" integer NOT NULL, \
+           \"agent_id\" text NOT NULL DEFAULT 'claude_code', \
            FOREIGN KEY (\"conversation_id\") REFERENCES \"conversations\" (\"id\") ON DELETE CASCADE, \
            FOREIGN KEY (\"agent_id\") REFERENCES \"acp_agents\" (\"id\") ON DELETE RESTRICT \
          )"
@@ -89,8 +90,8 @@ pub fn sqlite_statements() -> Vec<String> {
     );
     out.push(
         "INSERT INTO \"acp_sessions_m0023\" \
-         (\"conversation_id\", \"agent_id\", \"acp_session_id\", \"cwd\", \"created_at\", \"updated_at\") \
-         SELECT \"conversation_id\", 'claude_code', \"acp_session_id\", \"cwd\", \"created_at\", \"updated_at\" \
+         (\"conversation_id\", \"acp_session_id\", \"cwd\", \"created_at\", \"updated_at\", \"agent_id\") \
+         SELECT \"conversation_id\", \"acp_session_id\", \"cwd\", \"created_at\", \"updated_at\", 'claude_code' \
          FROM \"acp_sessions\""
             .into(),
     );
@@ -104,7 +105,8 @@ pub fn sqlite_statements() -> Vec<String> {
     out.push("CREATE INDEX \"idx_acp_sessions_agent\" ON \"acp_sessions\" (\"agent_id\" ASC)".into());
 
     // Rebuild `board_tasks` to widen `agent_kind` from `'claude_code'` to `'acp'`
-    // and carry `acp_agent_id`.
+    // and carry `acp_agent_id`. Keep `acp_agent_id` last so column order matches
+    // PostgreSQL's `ALTER TABLE ... ADD COLUMN`.
     out.push(
         "CREATE TABLE \"board_tasks_m0023\" ( \
            \"id\" text NOT NULL PRIMARY KEY, \
@@ -116,11 +118,11 @@ pub fn sqlite_statements() -> Vec<String> {
            \"stage\" text NOT NULL, \
            \"position\" integer NOT NULL, \
            \"agent_kind\" text, \
-           \"acp_agent_id\" text, \
            \"worktree_path\" text, \
            \"created_at\" integer NOT NULL, \
            \"updated_at\" integer NOT NULL, \
            \"worktree_removed_at\" integer, \
+           \"acp_agent_id\" text, \
            FOREIGN KEY (\"project_id\") REFERENCES \"projects\" (\"id\") ON DELETE CASCADE, \
            FOREIGN KEY (\"conversation_id\") REFERENCES \"conversations\" (\"id\") ON DELETE SET NULL, \
            FOREIGN KEY (\"acp_agent_id\") REFERENCES \"acp_agents\" (\"id\") ON DELETE SET NULL, \
@@ -133,11 +135,11 @@ pub fn sqlite_statements() -> Vec<String> {
     out.push(
         "INSERT INTO \"board_tasks_m0023\" \
          (\"id\", \"project_id\", \"conversation_id\", \"source\", \"title\", \"request\", \"stage\", \"position\", \
-          \"agent_kind\", \"acp_agent_id\", \"worktree_path\", \"created_at\", \"updated_at\", \"worktree_removed_at\") \
+          \"agent_kind\", \"worktree_path\", \"created_at\", \"updated_at\", \"worktree_removed_at\", \"acp_agent_id\") \
          SELECT \"id\", \"project_id\", \"conversation_id\", \"source\", \"title\", \"request\", \"stage\", \"position\", \
                 CASE WHEN \"agent_kind\" = 'claude_code' THEN 'acp' ELSE \"agent_kind\" END, \
-                CASE WHEN \"agent_kind\" = 'claude_code' THEN 'claude_code' ELSE NULL END, \
-                \"worktree_path\", \"created_at\", \"updated_at\", \"worktree_removed_at\" \
+                \"worktree_path\", \"created_at\", \"updated_at\", \"worktree_removed_at\", \
+                CASE WHEN \"agent_kind\" = 'claude_code' THEN 'claude_code' ELSE NULL END \
          FROM \"board_tasks\""
             .into(),
     );

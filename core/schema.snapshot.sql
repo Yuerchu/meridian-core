@@ -425,13 +425,13 @@ CREATE TABLE "acp_agents" ( "id" text NOT NULL PRIMARY KEY, "name" text NOT NULL
 
 CREATE INDEX "idx_acp_agents_sort" ON "acp_agents" ("sort_order" ASC, "created_at" ASC);
 
-CREATE TABLE "acp_sessions" ( "conversation_id" text NOT NULL PRIMARY KEY, "agent_id" text NOT NULL DEFAULT 'claude_code', "acp_session_id" text, "cwd" text NOT NULL, "created_at" integer NOT NULL, "updated_at" integer NOT NULL, FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE CASCADE, FOREIGN KEY ("agent_id") REFERENCES "acp_agents" ("id") ON DELETE RESTRICT );
+CREATE TABLE "acp_sessions" ( "conversation_id" text NOT NULL PRIMARY KEY, "acp_session_id" text, "cwd" text NOT NULL, "created_at" integer NOT NULL, "updated_at" integer NOT NULL, "agent_id" text NOT NULL DEFAULT 'claude_code', FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE CASCADE, FOREIGN KEY ("agent_id") REFERENCES "acp_agents" ("id") ON DELETE RESTRICT );
 
 CREATE UNIQUE INDEX "idx_acp_sessions_agent_session" ON "acp_sessions" ("agent_id" ASC, "acp_session_id" ASC);
 
 CREATE INDEX "idx_acp_sessions_agent" ON "acp_sessions" ("agent_id" ASC);
 
-CREATE TABLE "board_tasks" ( "id" text NOT NULL PRIMARY KEY, "project_id" text NOT NULL, "conversation_id" text, "source" text NOT NULL, "title" text NOT NULL, "request" text, "stage" text NOT NULL, "position" integer NOT NULL, "agent_kind" text, "acp_agent_id" text, "worktree_path" text, "created_at" integer NOT NULL, "updated_at" integer NOT NULL, "worktree_removed_at" integer, FOREIGN KEY ("project_id") REFERENCES "projects" ("id") ON DELETE CASCADE, FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE SET NULL, FOREIGN KEY ("acp_agent_id") REFERENCES "acp_agents" ("id") ON DELETE SET NULL, CHECK (source IN ('local')), CHECK (stage IN ('backlog', 'running', 'review', 'done')), CHECK (agent_kind IN ('native', 'acp')) );
+CREATE TABLE "board_tasks" ( "id" text NOT NULL PRIMARY KEY, "project_id" text NOT NULL, "conversation_id" text, "source" text NOT NULL, "title" text NOT NULL, "request" text, "stage" text NOT NULL, "position" integer NOT NULL, "agent_kind" text, "worktree_path" text, "created_at" integer NOT NULL, "updated_at" integer NOT NULL, "worktree_removed_at" integer, "acp_agent_id" text, FOREIGN KEY ("project_id") REFERENCES "projects" ("id") ON DELETE CASCADE, FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE SET NULL, FOREIGN KEY ("acp_agent_id") REFERENCES "acp_agents" ("id") ON DELETE SET NULL, CHECK (source IN ('local')), CHECK (stage IN ('backlog', 'running', 'review', 'done')), CHECK (agent_kind IN ('native', 'acp')) );
 
 CREATE INDEX "idx_board_tasks_stage" ON "board_tasks" ("stage" ASC, "position" ASC);
 
