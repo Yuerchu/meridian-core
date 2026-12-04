@@ -38,6 +38,7 @@ pub mod m0020_drop_tool_presets;
 pub mod m0021_drop_tool_categories;
 pub mod m0022_remote_agent_sessions;
 pub mod m0023_acp_agents;
+pub mod m0024_board_task_reviews;
 #[cfg(feature = "postgres")]
 pub mod pg;
 #[cfg(feature = "postgres")]
@@ -79,6 +80,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0021DropToolCategories),
             Box::new(M0022RemoteAgentSessions),
             Box::new(M0023AcpAgents),
+            Box::new(M0024BoardTaskReviews),
         ]
     }
 }
@@ -148,6 +150,7 @@ pub fn sqlite_statements() -> Vec<String> {
     all.extend(m0021_drop_tool_categories::sqlite_statements());
     all.extend(m0022_remote_agent_sessions::sqlite_statements());
     all.extend(m0023_acp_agents::sqlite_statements());
+    all.extend(m0024_board_task_reviews::sqlite_statements());
     all
 }
 
@@ -939,6 +942,34 @@ impl MigrationTrait for M0023AcpAgents {
             return Err(DbErr::Migration("m0023_acp_agents is rendered for SQLite only".into()));
         }
         for statement in m0023_acp_agents::sqlite_statements() {
+            conn.execute_unprepared(&statement).await?;
+        }
+        Ok(())
+    }
+}
+
+pub struct M0024BoardTaskReviews;
+
+impl MigrationName for M0024BoardTaskReviews {
+    fn name(&self) -> &str {
+        "m0024_board_task_reviews"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0024BoardTaskReviews {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        if conn.get_database_backend() != DbBackend::Sqlite {
+            return Err(DbErr::Migration(
+                "m0024_board_task_reviews is rendered for SQLite only".into(),
+            ));
+        }
+        for statement in m0024_board_task_reviews::sqlite_statements() {
             conn.execute_unprepared(&statement).await?;
         }
         Ok(())

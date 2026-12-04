@@ -14,7 +14,7 @@ use super::{
     m0007_compact_keep_recent_tokens, m0008_mcp_disabled_tools, m0009_readable_mime_overrides,
     m0011_custom_tool_execution, m0012_many_to_many_models, m0013_media_generations, m0014_emoji_embeddings,
     m0015_cache_ttl_and_lifecycle, m0016_generalize_channel_sources, m0017_mcp_tool_policies,
-    m0022_remote_agent_sessions,
+    m0022_remote_agent_sessions, m0024_board_task_reviews,
 };
 
 /// The SQLite money checks allow zero or an unsigned canonical decimal with
@@ -449,6 +449,7 @@ pub(super) fn statements(name: &str, set: TableSet) -> Result<Vec<String>, DbErr
             out.extend(raw(stmts, set));
             out
         }
+        "m0024_board_task_reviews" => render(&m0024_board_task_reviews::objects(), set)?,
         other => return Err(DbErr::Migration(format!("unknown PostgreSQL migration {other}"))),
     };
     Ok(statements)

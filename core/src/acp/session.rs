@@ -2220,13 +2220,30 @@ impl AcpSession {
             }
         };
 
-        bridge::Bridge::start(
-            services.clone(),
+        let mut tools = bridge::tools_for(
             conversation_id,
             project_id.as_deref(),
             services.paths.data_dir.join("logs"),
-        )
-        .await
+        );
+        if project_id.is_some() {
+            for name in [
+                "board_request_review",
+                "board_submit_review",
+                "board_list_peers",
+                "board_lock",
+            ] {
+                if let Some(tool) = services.tools.get(name) {
+                    tools.push(tool);
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        for name in crate::tools::computer_use::BRIDGED_COMPUTER_USE_TOOLS {
+            if let Some(tool) = services.tools.get(name) {
+                tools.push(tool);
+            }
+        }
+        bridge::Bridge::start_with_tools(services.clone(), conversation_id, project_id.as_deref(), tools).await
     }
 
     /// A session for a conversation being created. Nothing to resume, and

@@ -81,6 +81,7 @@
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use base64::Engine as _;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming as IncomingBody;
@@ -91,10 +92,11 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::engine::ApprovalDecision;
 use crate::listen_guard::{constant_time_eq, generate_token};
 use crate::mcp::protocol::{INVALID_REQUEST, Inbound, Incoming, METHOD_NOT_FOUND, Outgoing};
 use crate::services::Services;
-use crate::tools::{FileAccess, ShellType, Tool, ToolContext};
+use crate::tools::{FileAccess, MediaOut, Permission, ShellType, Tool, ToolContext, ToolOutput};
 
 /// Tool arguments, which are JSON a model wrote. Anything approaching this is
 /// not a call.
@@ -106,6 +108,9 @@ const HEADER_TIMEOUT_SECS: u64 = 15;
 /// this is the backstop, and it is generous because the tightest of them
 /// (`read_app_logs`) sits at 12 KiB.
 const MAX_RESULT_BYTES: usize = 64 * 1024;
+/// Maximum raw bytes for a single image returned via `execute_rich` over the
+/// loopback MCP bridge, separate from `MAX_RESULT_BYTES` for text.
+const MAX_BRIDGE_MEDIA_BYTES: usize = 4 * 1024 * 1024;
 
 /// The name the agent sees. Tools arrive at the model as
 /// `mcp__meridian__<tool>` and appear that way in its permission prompts, so it
@@ -344,6 +349,16 @@ impl Bridge {
         project_id: Option<&str>,
         logs_dir: std::path::PathBuf,
     ) -> Result<Arc<Self>, String> {
+        let tools = tools_for(conversation_id, project_id, logs_dir);
+        Self::start_with_tools(services, conversation_id, project_id, tools).await
+    }
+
+    pub async fn start_with_tools(
+        services: Services,
+        conversation_id: &str,
+        project_id: Option<&str>,
+        tools: Vec<Arc<dyn Tool>>,
+    ) -> Result<Arc<Self>, String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| format!("could not bind the tool bridge: {e}"))?;
@@ -359,7 +374,7 @@ impl Bridge {
         let bridge = Arc::new(Self {
             services,
             conversation_id: conversation_id.to_string(),
-            tools: tools_for(conversation_id, project_id, logs_dir),
+            tools,
             turn: RwLock::new(None),
             url: format!("http://127.0.0.1:{port}{path}"),
             token,
@@ -498,7 +513,18 @@ impl Bridge {
             return closed;
         }
 
-        match tool.execute(args, &context).await {
+        // Enforce Meridian's own permission boundary before executing mutating
+        // tools: the hosted ACP adapter may run in `bypassPermissions`, so
+        // waiting on `session/request_permission` from the adapter is not a
+        // security boundary.
+        if let Some(refused) = self.authorize_tool_call(tool.as_ref(), params, &args, &turn).await {
+            return refused;
+        }
+        if let Some(closed) = self.window_closed(&turn) {
+            return closed;
+        }
+
+        match tool.execute_rich(args, &context).await {
             Ok(output) => {
                 // And once more. The execution is the long await, and a result
                 // belonging to a turn that has since ended is one the agent
@@ -506,10 +532,68 @@ impl Bridge {
                 if let Some(closed) = self.window_closed(&turn) {
                     return closed;
                 }
-                let output = crate::util::take_bytes_at_char_boundary(&output, MAX_RESULT_BYTES).to_string();
-                json!({ "content": [{ "type": "text", "text": output }], "isError": false })
+                encode_rich_output(
+                    &output,
+                    &self.services.paths.data_dir.join("files"),
+                    &self.conversation_id,
+                )
             }
             Err(e) => tool_error(e),
+        }
+    }
+
+    async fn authorize_tool_call(
+        &self,
+        tool: &dyn Tool,
+        params: &Value,
+        args: &Value,
+        turn: &TurnSnapshot,
+    ) -> Option<Value> {
+        match tool.default_permission() {
+            Permission::Always => None,
+            Permission::Never => Some(tool_error(format!(
+                "Tool `{}` is disabled on the Meridian bridge.",
+                tool.name()
+            ))),
+            Permission::Ask => {
+                let call_id = params
+                    .get("_meta")
+                    .and_then(|meta| meta.get("claudecode/toolUseId"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                let assistant_id = turn.assistant_id.as_deref().unwrap_or(&turn.turn_id);
+                let tool_name = format!("mcp__{SERVER_NAME}__{}", tool.name());
+                let raw_args = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_owned());
+
+                let decision = crate::remote_agent::workspace_tools::ask_approval_card(
+                    &self.services,
+                    &self.conversation_id,
+                    &turn.turn_id,
+                    assistant_id,
+                    &call_id,
+                    &tool_name,
+                    &raw_args,
+                    &turn.cancel,
+                )
+                .await;
+
+                match decision {
+                    Ok(ApprovalDecision::Approved) => None,
+                    Ok(ApprovalDecision::Denied(Some(reason))) if !reason.trim().is_empty() => {
+                        Some(tool_error(format!("User denied `{}`: {}", tool.name(), reason.trim())))
+                    }
+                    Ok(ApprovalDecision::Denied(_)) => Some(tool_error(format!("User denied `{}`.", tool.name()))),
+                    Ok(ApprovalDecision::Response(_)) => {
+                        Some(tool_error(format!("Approval for `{}` was not granted.", tool.name())))
+                    }
+                    Err(err) => Some(tool_error(format!(
+                        "Approval for `{}` was not granted: {err}",
+                        tool.name()
+                    ))),
+                }
+            }
         }
     }
 
@@ -578,6 +662,56 @@ impl Bridge {
 /// means it was dispatched and said no, and the model is meant to read it.
 fn tool_error(message: impl Into<String>) -> Value {
     json!({ "content": [{ "type": "text", "text": message.into() }], "isError": true })
+}
+
+/// Encode a `ToolOutput` (text + optional image media) into an MCP `tools/call`
+/// result. Fails closed on unsupported MIME types, oversized payloads, or files
+/// outside this conversation's attachment directory so the model never guesses
+/// about a picture that was silently dropped.
+fn encode_rich_output(output: &ToolOutput, files_root: &std::path::Path, conversation_id: &str) -> Value {
+    let text = crate::util::take_bytes_at_char_boundary(&output.text, MAX_RESULT_BYTES).to_string();
+    let mut content: Vec<Value> = Vec::with_capacity(1 + output.media.len());
+    if !text.is_empty() || output.media.is_empty() {
+        content.push(json!({ "type": "text", "text": text }));
+    }
+
+    for item in &output.media {
+        let (mime, bytes) = match item {
+            MediaOut::Bytes { mime, bytes, .. } => (mime.as_str(), bytes.clone()),
+            MediaOut::ManagedFile { uri, mime, .. } => {
+                let Some(path) = crate::files::resolve_conversation_file(uri, files_root, conversation_id) else {
+                    return tool_error(
+                        "the tool returned a media file outside this conversation's attachment directory",
+                    );
+                };
+                match std::fs::read(&path) {
+                    Ok(bytes) => (mime.as_str(), bytes),
+                    Err(e) => return tool_error(format!("could not read tool media file: {e}")),
+                }
+            }
+        };
+
+        if !mime.starts_with("image/") {
+            return tool_error(format!(
+                "the bridge only forwards image media blocks, got unsupported MIME type `{mime}`"
+            ));
+        }
+        if bytes.len() > MAX_BRIDGE_MEDIA_BYTES {
+            return tool_error(format!(
+                "tool image ({} bytes) exceeds bridge limit ({MAX_BRIDGE_MEDIA_BYTES} bytes)",
+                bytes.len()
+            ));
+        }
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        content.push(json!({
+            "type": "image",
+            "data": encoded,
+            "mimeType": mime,
+        }));
+    }
+
+    json!({ "content": content, "isError": false })
 }
 
 // =================================================================== the wire
@@ -1350,5 +1484,220 @@ mod tests {
             "the token leaked into the URL: {}",
             descriptor["url"]
         );
+    }
+
+    // ----------------------------------------- bridge approval gate & media
+
+    struct GatedWriteTool {
+        permission: Permission,
+        ran: Arc<Mutex<usize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for GatedWriteTool {
+        fn spec(&self) -> crate::tools::spec::ToolSpec {
+            crate::tools::spec::ToolSpec {
+                effect: crate::tools::spec::Effect::AppState,
+                loop_handled: false,
+                plan_mode: false,
+                explore: false,
+                reviewer: false,
+                parallel: false,
+            }
+        }
+        fn name(&self) -> &str {
+            "gated_write"
+        }
+        fn description(&self) -> &str {
+            "write tool requiring Meridian approval"
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({ "type": "object", "properties": {} })
+        }
+        fn default_permission(&self) -> Permission {
+            self.permission
+        }
+        async fn execute(&self, _args: Value, _context: &ToolContext) -> Result<String, String> {
+            *self.ran.lock().unwrap() += 1;
+            Ok("executed".into())
+        }
+    }
+
+    struct RichImageTool {
+        media: Vec<MediaOut>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for RichImageTool {
+        fn spec(&self) -> crate::tools::spec::ToolSpec {
+            crate::tools::spec::ToolSpec {
+                effect: crate::tools::spec::Effect::Read,
+                loop_handled: false,
+                plan_mode: false,
+                explore: false,
+                reviewer: false,
+                parallel: false,
+            }
+        }
+        fn name(&self) -> &str {
+            "rich_image"
+        }
+        fn description(&self) -> &str {
+            "returns text and image bytes"
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({ "type": "object", "properties": {} })
+        }
+        fn default_permission(&self) -> Permission {
+            Permission::Always
+        }
+        async fn execute(&self, _args: Value, _context: &ToolContext) -> Result<String, String> {
+            Ok("plain".into())
+        }
+        async fn execute_rich(&self, _args: Value, _context: &ToolContext) -> Result<ToolOutput, String> {
+            Ok(ToolOutput {
+                text: "captured".into(),
+                media: self.media.clone(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn ask_permission_tool_runs_only_after_meridian_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = Arc::new(Mutex::new(0));
+        let tool: Arc<dyn Tool> = Arc::new(GatedWriteTool {
+            permission: Permission::Ask,
+            ran: ran.clone(),
+        });
+        let bridge = bridge_with(tool, dir.path()).await;
+        bridge.begin_turn("t-1", Some("m-1"), CancellationToken::new());
+
+        let approver_bridge = bridge.clone();
+        let approver = tokio::spawn(async move {
+            for _ in 0..100 {
+                let pending_id = approver_bridge.services.approvals.lock().keys().next().cloned();
+                if let Some(id) = pending_id {
+                    let pending = approver_bridge.services.approvals.claim(&id).unwrap();
+                    assert_eq!(pending.tool_name, "mcp__meridian__gated_write");
+                    let _ = pending.sender.send(ApprovalDecision::Approved);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("bridge never registered a PendingApproval");
+        });
+
+        let reply = bridge
+            .call(&json!({ "name": "gated_write", "arguments": { "target": "demo" } }))
+            .await;
+        approver.await.unwrap();
+        assert!(!is_error(&reply), "{reply:?}");
+        assert_eq!(*ran.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn ask_permission_tool_is_blocked_when_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = Arc::new(Mutex::new(0));
+        let tool: Arc<dyn Tool> = Arc::new(GatedWriteTool {
+            permission: Permission::Ask,
+            ran: ran.clone(),
+        });
+        let bridge = bridge_with(tool, dir.path()).await;
+        bridge.begin_turn("t-1", Some("m-1"), CancellationToken::new());
+
+        let denier_bridge = bridge.clone();
+        let denier = tokio::spawn(async move {
+            for _ in 0..100 {
+                let pending_id = denier_bridge.services.approvals.lock().keys().next().cloned();
+                if let Some(id) = pending_id {
+                    let pending = denier_bridge.services.approvals.claim(&id).unwrap();
+                    let _ = pending
+                        .sender
+                        .send(ApprovalDecision::Denied(Some("not allowed".into())));
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("bridge never registered a PendingApproval");
+        });
+
+        let reply = bridge.call(&json!({ "name": "gated_write", "arguments": {} })).await;
+        denier.await.unwrap();
+        assert!(is_error(&reply), "{reply:?}");
+        assert_eq!(*ran.lock().unwrap(), 0);
+        assert!(reply["content"][0]["text"].as_str().unwrap().contains("not allowed"));
+    }
+
+    #[tokio::test]
+    async fn never_permission_tool_is_rejected_without_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = Arc::new(Mutex::new(0));
+        let tool: Arc<dyn Tool> = Arc::new(GatedWriteTool {
+            permission: Permission::Never,
+            ran: ran.clone(),
+        });
+        let bridge = bridge_with(tool, dir.path()).await;
+        bridge.begin_turn("t-1", Some("m-1"), CancellationToken::new());
+
+        let reply = bridge.call(&json!({ "name": "gated_write", "arguments": {} })).await;
+        assert!(is_error(&reply), "{reply:?}");
+        assert_eq!(*ran.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn rich_image_tool_serializes_mcp_image_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let tool: Arc<dyn Tool> = Arc::new(RichImageTool {
+            media: vec![MediaOut::Bytes {
+                mime: "image/png".into(),
+                bytes: png_bytes.clone(),
+                name: Some("screen.png".into()),
+            }],
+        });
+        let bridge = bridge_with(tool, dir.path()).await;
+        bridge.begin_turn("t-1", Some("m-1"), CancellationToken::new());
+
+        let reply = bridge.call(&json!({ "name": "rich_image", "arguments": {} })).await;
+        assert!(!is_error(&reply), "{reply:?}");
+        let content = reply["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0], json!({ "type": "text", "text": "captured" }));
+        assert_eq!(content[1]["type"], json!("image"));
+        assert_eq!(content[1]["mimeType"], json!("image/png"));
+        assert_eq!(
+            content[1]["data"],
+            json!(base64::engine::general_purpose::STANDARD.encode(&png_bytes))
+        );
+    }
+
+    #[tokio::test]
+    async fn rich_image_tool_fails_closed_on_oversized_or_non_image_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_mime: Arc<dyn Tool> = Arc::new(RichImageTool {
+            media: vec![MediaOut::Bytes {
+                mime: "application/pdf".into(),
+                bytes: vec![1, 2, 3],
+                name: None,
+            }],
+        });
+        let bridge = bridge_with(bad_mime, dir.path()).await;
+        bridge.begin_turn("t-1", Some("m-1"), CancellationToken::new());
+        let reply = bridge.call(&json!({ "name": "rich_image", "arguments": {} })).await;
+        assert!(is_error(&reply), "{reply:?}");
+
+        let too_big: Arc<dyn Tool> = Arc::new(RichImageTool {
+            media: vec![MediaOut::Bytes {
+                mime: "image/png".into(),
+                bytes: vec![0u8; MAX_BRIDGE_MEDIA_BYTES + 1],
+                name: None,
+            }],
+        });
+        let bridge2 = bridge_with(too_big, dir.path()).await;
+        bridge2.begin_turn("t-1", Some("m-1"), CancellationToken::new());
+        let reply2 = bridge2.call(&json!({ "name": "rich_image", "arguments": {} })).await;
+        assert!(is_error(&reply2), "{reply2:?}");
     }
 }

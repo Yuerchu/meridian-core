@@ -37,6 +37,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum WorktreeError {
     #[error("git is not installed")]
     NoGit,
+    #[error("{0} does not exist")]
+    Missing(PathBuf),
     #[error("{0} is not inside a git repository")]
     NotRepo(PathBuf),
     #[error("the repository is at the root of a drive, so there is no directory beside it for worktrees")]
@@ -241,9 +243,26 @@ pub async fn git_common_dir(dir: &Path) -> Result<Option<PathBuf>, WorktreeError
     Ok(Some(PathBuf::from(common)))
 }
 
+/// Remove stale worktree administrative entries from `repo_dir`'s git metadata
+/// (for worktrees whose directories were deleted outside git).
+pub async fn prune(repo_dir: &Path) -> Result<(), WorktreeError> {
+    ensure_repo(repo_dir).await?;
+    run_ok(repo_dir, &["worktree", "prune"], READ_TIMEOUT).await?;
+    Ok(())
+}
+
 /// Remove the worktree `dir` is in. Unless `force`, refuses one with
 /// uncommitted changes or with commits no branch holds; never deletes a branch.
+///
+/// Returns [`WorktreeError::Missing`] when `dir` no longer exists on disk, so
+/// callers can distinguish an already-deleted worktree from an existing
+/// directory that is not a git repository ([`WorktreeError::NotRepo`]).
 pub async fn remove(dir: &Path, force: bool) -> Result<(), WorktreeError> {
+    match dir.try_exists() {
+        Ok(false) => return Err(WorktreeError::Missing(dir.to_path_buf())),
+        Ok(true) => {}
+        Err(e) => return Err(WorktreeError::Git(format!("checking {}: {e}", dir.display()))),
+    }
     ensure_repo(dir).await?;
     if !force {
         let files = dirty_files(dir).await?;
@@ -432,5 +451,31 @@ mod tests {
         remove(&wt.dir, false).await.unwrap();
         assert!(!wt.root.exists());
         assert_eq!(list(&work).await.unwrap().len(), 1);
+    }
+
+    /// A worktree deleted outside git (e.g. via file explorer) must report
+    /// `Missing`, not `NotRepo`, so the board can prune stale git metadata and
+    /// clear the card; an existing non-repo directory must still report
+    /// `NotRepo`.
+    #[tokio::test]
+    async fn missing_worktree_is_distinguished_from_existing_non_repo() {
+        if !git::git_available().await {
+            eprintln!("skipping: git not installed");
+            return;
+        }
+        let (parent, repo) = repo();
+        let wt = add_detached(&repo, "card-ext", None).await.unwrap();
+        std::fs::remove_dir_all(&wt.root).unwrap();
+
+        assert_eq!(
+            remove(&wt.dir, false).await,
+            Err(WorktreeError::Missing(wt.dir.clone()))
+        );
+        prune(&repo).await.unwrap();
+        assert_eq!(list(&repo).await.unwrap().len(), 1);
+
+        let stray = parent.path().join("not-a-repo");
+        std::fs::create_dir_all(&stray).unwrap();
+        assert_eq!(remove(&stray, false).await, Err(WorktreeError::NotRepo(stray)));
     }
 }

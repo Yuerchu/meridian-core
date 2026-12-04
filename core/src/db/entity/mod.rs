@@ -17,7 +17,9 @@ pub mod assistant;
 pub mod assistant_emoji_pack;
 pub mod audit_message;
 pub mod background_task;
+pub mod board_review_config;
 pub mod board_task;
+pub mod board_task_review;
 pub mod cached_model;
 pub mod composer_draft;
 pub mod conversation;
@@ -126,7 +128,9 @@ pub fn registered() -> Vec<EntityShape> {
         shape_of::<assistant_emoji_pack::Entity>(),
         shape_of::<audit_message::Entity>(),
         shape_of::<background_task::Entity>(),
+        shape_of::<board_review_config::Entity>(),
         shape_of::<board_task::Entity>(),
+        shape_of::<board_task_review::Entity>(),
         shape_of::<cached_model::Entity>(),
         shape_of::<composer_draft::Entity>(),
         shape_of::<conversation::Entity>(),

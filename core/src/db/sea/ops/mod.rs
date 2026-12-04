@@ -12,6 +12,7 @@ pub mod assistant;
 pub mod audit;
 pub mod background_task;
 pub mod board_task;
+pub mod board_task_review;
 pub mod cached_model;
 pub mod composer_draft;
 pub mod conversation;

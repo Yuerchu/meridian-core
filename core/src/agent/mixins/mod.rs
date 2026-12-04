@@ -56,6 +56,13 @@ pub enum BuiltinMixin {
     /// Cross-turn memory tools (`recall_memory`, `list_memories`, and optionally
     /// `save_memory` / `delete_memory`).
     Memory { writable: bool },
+    /// Kanban board multi-agent collaboration (`board_request_review`,
+    /// `board_submit_review`, `board_list_peers`, `board_lock`).
+    BoardCollab,
+    /// Native desktop Computer Use (`computer_list_windows`, `computer_capture`,
+    /// `computer_inspect_ui`, `computer_focus_window`, `computer_click`,
+    /// `computer_type_text`, `computer_press_key`, `computer_scroll`).
+    ComputerUse,
     /// User-defined custom tools registered on [`ToolRegistry`].
     CustomTools,
 }
@@ -104,6 +111,34 @@ const SUB_AGENT_TOOLS: &[&str] = &["run_agent"];
 const READ_ONLY_MEMORY_TOOLS: &[&str] = &["recall_memory", "list_memories"];
 
 const WRITABLE_MEMORY_TOOLS: &[&str] = &["save_memory", "recall_memory", "list_memories", "delete_memory"];
+
+const BOARD_COLLAB_TOOLS: &[&str] = &[
+    "board_request_review",
+    "board_submit_review",
+    "board_list_peers",
+    "board_lock",
+];
+
+const COMPUTER_USE_TOOLS: &[&str] = &[
+    "computer_list_windows",
+    "computer_capture",
+    "computer_inspect_ui",
+    "computer_focus_window",
+    "computer_click",
+    "computer_type_text",
+    "computer_press_key",
+    "computer_scroll",
+];
+
+const COMPUTER_USE_PROMPT: &str = "\
+# Desktop Computer Use\n\n\
+You have native Windows desktop tools (`computer_list_windows`, `computer_capture`, `computer_inspect_ui`, \
+`computer_focus_window`, `computer_click`, `computer_type_text`, `computer_press_key`, `computer_scroll`).\n\n\
+- Always call `computer_list_windows` first to get the exact `hwnd` and `process_name`, then inspect with \
+`computer_inspect_ui` and/or `computer_capture` before sending any input.\n\
+- Mutating actions (`computer_focus_window`, `computer_click`, `computer_type_text`, `computer_press_key`, \
+`computer_scroll`) require user approval and strictly verify the foreground window and process.\n\
+- When sending Lark/Feishu messages and `lark-cli` is available, prefer `lark-cli` for reliability when the screen may be locked; use Computer Use for GUI-only desktop operations.";
 
 /// Default prompt-engineered guidance for [`BuiltinMixin::Diagnostics`].
 ///
@@ -184,6 +219,8 @@ impl BuiltinMixin {
             Self::SubAgent { .. } => "sub_agent",
             Self::Mcp { .. } => "mcp",
             Self::Memory { .. } => "memory",
+            Self::BoardCollab => "board_collab",
+            Self::ComputerUse => "computer_use",
             Self::CustomTools => "custom_tools",
         }
     }
@@ -207,6 +244,8 @@ impl BuiltinMixin {
             Self::SubAgent { .. } => SUB_AGENT_TOOLS,
             Self::Memory { writable: true } => WRITABLE_MEMORY_TOOLS,
             Self::Memory { writable: false } => READ_ONLY_MEMORY_TOOLS,
+            Self::BoardCollab => BOARD_COLLAB_TOOLS,
+            Self::ComputerUse => COMPUTER_USE_TOOLS,
             Self::Mcp { .. } | Self::CustomTools => &[],
         }
     }
@@ -259,6 +298,13 @@ impl BuiltinMixin {
                     None => Some(DEFAULT_DIAGNOSTICS_PROMPT.to_string()),
                 }
             }
+            Self::ComputerUse => {
+                if has("computer_list_windows") || has("computer_capture") {
+                    Some(COMPUTER_USE_PROMPT.to_string())
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -300,6 +346,8 @@ impl BuiltinMixin {
             | Self::MediaGen
             | Self::RedactionTools
             | Self::SubAgent { .. }
+            | Self::BoardCollab
+            | Self::ComputerUse
             | Self::CustomTools => None,
         }
     }

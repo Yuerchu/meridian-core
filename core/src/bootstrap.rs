@@ -379,6 +379,10 @@ pub async fn bootstrap_with_secrets(
         #[cfg(not(target_os = "android"))]
         background_tasks: crate::background::BackgroundTasks::new(),
         #[cfg(not(target_os = "android"))]
+        board_locks: crate::board_locks::BoardLocks::new(),
+        #[cfg(not(target_os = "android"))]
+        board_collab: std::sync::OnceLock::new(),
+        #[cfg(not(target_os = "android"))]
         containers: crate::container::DockerConnector::new(Default::default()),
         // Filled by the shell, which is the only half that knows how to run a
         // turn. Left empty a follow-up is never delivered, which is the right
@@ -394,6 +398,12 @@ pub async fn bootstrap_with_secrets(
         dream: dream.clone(),
     });
     services.register_turn_hook(Arc::new(crate::agent::dream::DreamTurnHook::new(dream)));
+    #[cfg(not(target_os = "android"))]
+    {
+        let coord = crate::board_collab::BoardCoordinator::new(services.clone());
+        let _ = services.board_collab.set(coord.clone());
+        services.tools.attach_board_coordinator(coord);
+    }
     // Prices arrive from models.dev in the background; nothing above waits for
     // it and a failed fetch leaves every stored price alone.
     crate::provider::models_dev::spawn_sync_loop(services.db.clone(), services.models_dev.clone());

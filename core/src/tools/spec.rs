@@ -116,7 +116,15 @@ mod tests {
             "web_search",
         ]);
         #[cfg(not(target_os = "android"))]
-        plan.extend(["run_command", "read_background_output", "list_background_tasks"]);
+        plan.extend([
+            "run_command",
+            "read_background_output",
+            "list_background_tasks",
+            "board_list_peers",
+            "computer_list_windows",
+            "computer_capture",
+            "computer_inspect_ui",
+        ]);
         assert_eq!(set(r.builtin_names_where(|s| s.plan_mode)), plan, "plan mode");
         assert_eq!(
             set(r.builtin_names_where(|s| s.explore)),
@@ -149,7 +157,14 @@ mod tests {
             "generate_video",
         ]);
         #[cfg(not(target_os = "android"))]
-        parallel.extend(["read_background_output", "list_background_tasks"]);
+        parallel.extend([
+            "read_background_output",
+            "list_background_tasks",
+            "board_list_peers",
+            "computer_list_windows",
+            "computer_capture",
+            "computer_inspect_ui",
+        ]);
         assert_eq!(set(r.builtin_names_where(|s| s.parallel)), parallel, "parallel-safe");
         assert_eq!(
             set(r.builtin_names_where(|s| s.loop_handled)),

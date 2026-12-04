@@ -217,7 +217,9 @@ impl CharacterAssembly {
                 BuiltinMixin::SubAgent { .. }
                 | BuiltinMixin::PlanMode
                 | BuiltinMixin::BackgroundJobs
-                | BuiltinMixin::InteractiveUi => None,
+                | BuiltinMixin::InteractiveUi
+                | BuiltinMixin::BoardCollab
+                | BuiltinMixin::ComputerUse => None,
                 BuiltinMixin::ShellExec { .. } => Some(BuiltinMixin::ShellExec { shell: command_shell }),
                 other => Some(other.clone()),
             })
