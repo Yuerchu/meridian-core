@@ -405,7 +405,7 @@ pub struct AutoReviewVerdict {
 /// always emits the key and spells absence as `null`.
 #[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct AcpConfigOptionValueEvent {
     pub value: String,
     pub name: String,
@@ -429,7 +429,7 @@ impl From<crate::acp::protocol::ConfigOptionValue> for AcpConfigOptionValueEvent
 /// change instead of a compatibility fallback.
 #[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct AcpConfigOptionEvent {
     pub id: String,
     pub name: String,
@@ -1138,7 +1138,7 @@ mod tests {
                     "name": "Model",
                     "category": "model",
                     "type": "select",
-                    "currentValue": "sonnet",
+                    "current_value": "sonnet",
                     "options": []
                 }]
             }),
@@ -1152,6 +1152,19 @@ mod tests {
                     "category": "model",
                     "type": "select",
                     "currentValue": "sonnet",
+                    "options": []
+                }]
+            }),
+            serde_json::json!({
+                "type": "acp_config",
+                "conversation_id": "conversation-1",
+                "config_options": [{
+                    "id": "model",
+                    "name": "Model",
+                    "description": null,
+                    "category": "model",
+                    "type": "select",
+                    "current_value": "sonnet",
                     "options": [],
                     "future_field": true
                 }]
@@ -1186,7 +1199,8 @@ mod tests {
         assert_eq!(option["description"], serde_json::Value::Null);
         assert_eq!(option["category"], serde_json::Value::Null);
         assert_eq!(option["type"], serde_json::Value::Null);
-        assert_eq!(option["currentValue"], serde_json::Value::Null);
+        assert_eq!(option["current_value"], serde_json::Value::Null);
+        assert!(option.get("currentValue").is_none());
         assert_eq!(option["options"][0]["description"], serde_json::Value::Null);
     }
 
