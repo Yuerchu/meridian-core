@@ -180,7 +180,8 @@ fn deepseek_default() -> ProviderCapabilities {
         max_output_tokens: Some(16_000),
         max_temperature: Some(2.0),
         thinking_style: ThinkingStyle::ToggleOff,
-        supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
+        supported_efforts: vec!["low".into(), "high".into(), "max".into()],
+        default_effort: Some("high".into()),
         default_cache_ttl_secs: Some(300),
         ..Default::default()
     }
@@ -396,20 +397,7 @@ fn resolve_inner(provider_type: &str, api_format: Option<&str>, model: &str) -> 
     // to a namespace with no entries so it only ever gets its default.
     let (mut caps, catalog_provider) = match provider_type {
         "anthropic" => (anthropic_default(), "anthropic"),
-        "deepseek" => {
-            let mut caps = deepseek_default();
-            if api_format == Some("responses") {
-                // `ToggleOff` exists only in the chat adapter, which sends
-                // `thinking: {"type": "disabled"}`. The Responses adapter has
-                // never heard of it, so turning thinking off there sent nothing
-                // at all and the model reasoned anyway — a switch that reported
-                // itself off while having no effect. Effort is what this dialect
-                // does support, per DeepSeek's own compatibility table.
-                caps.supports_thinking_off = false;
-                caps.thinking_style = ThinkingStyle::EffortOnly;
-            }
-            (caps, "deepseek")
-        }
+        "deepseek" => (deepseek_default(), "deepseek"),
         "xai" => (xai_default(), "xai"),
         "google" => (google_default(), "google"),
         "litert_lm" => (litert_lm_default(), "litert_lm"),
@@ -424,6 +412,16 @@ fn resolve_inner(provider_type: &str, api_format: Option<&str>, model: &str) -> 
     caps.supports_remote_compaction = remote_compaction_for(provider_type, api_format);
     if let Some(entry) = find_longest_prefix_match(catalog_provider, model) {
         apply(&mut caps, entry);
+    }
+    if provider_type == "deepseek" && api_format == Some("responses") && caps.supports_thinking {
+        // `ToggleOff` exists only in the chat adapter, which sends
+        // `thinking: {"type": "disabled"}`. The Responses adapter has
+        // never heard of it, so turning thinking off there sent nothing
+        // at all and the model reasoned anyway — a switch that reported
+        // itself off while having no effect. Applied after catalog merge so
+        // per-model `thinking_style: "toggle_off"` cannot re-enable it.
+        caps.supports_thinking_off = false;
+        caps.thinking_style = ThinkingStyle::EffortOnly;
     }
     if catalog_provider == "google" {
         narrow_to_google_wire(api_format, model, &mut caps);
@@ -608,6 +606,14 @@ impl ProviderCapabilityOverrides {
             if unique.len() != efforts.len() {
                 return Err("capability_overrides.supported_efforts cannot contain duplicates".into());
             }
+            if let OverrideField::Set(Some(default)) = self.default_effort
+                && !efforts.contains(&default)
+            {
+                return Err(format!(
+                    "capability_overrides.default_effort '{}' is not present in supported_efforts",
+                    default.as_str()
+                ));
+            }
         }
         if let OverrideField::Set(tools) = &self.server_tools {
             let unique: std::collections::BTreeSet<ServerToolKind> = tools.iter().copied().collect();
@@ -639,6 +645,13 @@ impl ProviderCapabilityOverrides {
             let unique: std::collections::BTreeSet<PromptCacheTtl> = ttls.iter().copied().collect();
             if unique.len() != ttls.len() {
                 return Err("capability_overrides.supported_cache_ttls cannot contain duplicates".into());
+            }
+            if let OverrideField::Set(Some(default)) = self.default_cache_ttl
+                && !ttls.contains(&default)
+            {
+                return Err(format!(
+                    "capability_overrides.default_cache_ttl '{default}' is not present in supported_cache_ttls"
+                ));
             }
         }
         if matches!(self.default_cache_ttl_secs, OverrideField::Set(Some(0))) {
@@ -810,6 +823,9 @@ pub fn filter_params(params: &mut ChatParams, caps: &ProviderCapabilities) -> Re
         params.thinking_enabled = true;
         params.thinking_budget = None;
         params.thinking_effort = None;
+    }
+    if caps.supports_thinking && params.thinking_enabled && params.thinking_effort.is_none() {
+        params.thinking_effort = caps.default_effort.clone();
     }
     // budget_tokens is rejected outright by adaptive/always-on models, and is
     // meaningless where effort is the only knob.
@@ -1226,7 +1242,7 @@ mod tests {
         };
         filter_params(&mut params, &caps).unwrap();
         assert!(params.thinking_enabled);
-        assert_eq!(params.thinking_effort, None);
+        assert_eq!(params.thinking_effort.as_deref(), Some("medium"));
         assert_eq!(params.temperature, None);
         assert_eq!(params.top_p, None);
     }
@@ -1243,25 +1259,54 @@ mod tests {
     fn deepseek_v4_pro_capabilities() {
         let caps = resolve("deepseek", None, "deepseek-v4-pro");
         assert!(caps.supports_thinking);
-        assert!(!caps.supported_efforts.is_empty());
+        assert!(caps.supports_thinking_off);
+        assert_eq!(caps.thinking_style, ThinkingStyle::ToggleOff);
+        assert_eq!(caps.supported_efforts, vec!["low", "high", "max"]);
+        assert_eq!(caps.default_effort.as_deref(), Some("high"));
         assert!(!caps.supports_temperature);
         assert!(!caps.supports_top_p);
         assert_eq!(caps.max_context_tokens, Some(128_000));
     }
 
     #[test]
-    fn deepseek_v4_flash_capabilities() {
-        let caps = resolve("deepseek", None, "deepseek-v4-flash");
-        assert!(caps.supports_thinking);
-        assert!(!caps.supported_efforts.is_empty());
-        assert!(!caps.supports_temperature);
+    fn deepseek_v4_flash_and_flash_capabilities_reject_medium() {
+        for model in ["deepseek-v4-flash", "deepseek-flash"] {
+            let caps = resolve("deepseek", None, model);
+            assert!(caps.supports_thinking);
+            assert!(caps.supports_thinking_off);
+            assert_eq!(caps.supported_efforts, vec!["low", "high", "max"], "{model}");
+            assert_eq!(caps.default_effort.as_deref(), Some("high"), "{model}");
+            assert!(!caps.supports_temperature);
+
+            let mut medium = ChatParams {
+                model: model.into(),
+                thinking_enabled: true,
+                thinking_effort: Some("medium".into()),
+                ..Default::default()
+            };
+            assert!(filter_params(&mut medium, &caps).is_err(), "{model} must reject medium");
+
+            let mut default_turn = ChatParams {
+                model: model.into(),
+                thinking_enabled: true,
+                thinking_effort: None,
+                ..Default::default()
+            };
+            filter_params(&mut default_turn, &caps).unwrap();
+            assert_eq!(default_turn.thinking_effort.as_deref(), Some("high"), "{model}");
+
+            let responses_caps = resolve("deepseek", Some("responses"), model);
+            assert!(!responses_caps.supports_thinking_off, "{model}");
+            assert_eq!(responses_caps.thinking_style, ThinkingStyle::EffortOnly, "{model}");
+        }
     }
 
     #[test]
     fn deepseek_unknown_model_gets_default() {
         let caps = resolve("deepseek", None, "deepseek-future-model");
         assert!(caps.supports_thinking);
-        assert!(!caps.supported_efforts.is_empty());
+        assert_eq!(caps.supported_efforts, vec!["low", "high", "max"]);
+        assert_eq!(caps.default_effort.as_deref(), Some("high"));
         assert!(!caps.supports_temperature);
     }
 
@@ -1280,8 +1325,8 @@ mod tests {
     }
 
     /// Turning thinking off has no wire value here, so the request must not
-    /// simply omit the effort — `filter_params` turns it back on and lets the
-    /// model default apply, the same as Gemini.
+    /// simply omit the effort — `filter_params` turns it back on and applies
+    /// the model's `default_effort`, the same as Gemini.
     #[test]
     fn asking_grok_not_to_think_yields_the_model_default() {
         let caps = resolve("xai", None, "grok-4.6");
@@ -1293,7 +1338,7 @@ mod tests {
         };
         filter_params(&mut params, &caps).unwrap();
         assert!(params.thinking_enabled);
-        assert_eq!(params.thinking_effort, None);
+        assert_eq!(params.thinking_effort.as_deref(), Some("high"));
         assert_eq!(params.temperature, Some(0.7), "sampling is fine on Grok");
     }
 
@@ -1693,12 +1738,21 @@ mod tests {
             r#"{"supported_efforts":["low","low"]}"#,
             r#"{"server_tools":["web_search",7]}"#,
             r#"{"server_tools":["future_search"]}"#,
+            r#"{"supported_efforts":["low","high"],"default_effort":"medium"}"#,
+            r#"{"supported_cache_ttls":["5m"],"default_cache_ttl":"1h"}"#,
         ] {
             assert!(apply_overrides(&mut caps, Some(raw)).is_err(), "accepted {raw}");
             assert_eq!(caps.supports_tools, before.supports_tools);
             assert_eq!(caps.supported_efforts, before.supported_efforts);
             assert_eq!(caps.server_tools, before.server_tools);
         }
+        assert!(
+            validate_overrides(Some(
+                r#"{"supported_efforts":["low","high"],"default_effort":"medium"}"#
+            ))
+            .is_err()
+        );
+        assert!(validate_overrides(Some(r#"{"supported_cache_ttls":["5m"],"default_cache_ttl":"1h"}"#)).is_err());
         apply_overrides(&mut caps, None).unwrap();
     }
 
