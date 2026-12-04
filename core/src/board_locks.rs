@@ -122,7 +122,7 @@ impl BoardLocks {
     ) -> Result<AcquireOutcome, String> {
         let name = Self::validate_name(name)?;
         let ttl_secs = ttl_secs.clamp(5, MAX_LOCK_TTL_SECS);
-        let ttl_ms = i64::try_from(ttl_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let ttl_ms = (ttl_secs * 1000) as i64;
         let key = (project_id.to_owned(), name.to_owned());
 
         loop {

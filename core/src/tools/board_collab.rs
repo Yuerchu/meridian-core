@@ -425,6 +425,7 @@ impl Tool for BoardLockTool {
                 let card = board_task::for_conversation(&coord.services().db, conv_id)
                     .await
                     .map_err(|e| e.to_string())?;
+                // domain-default: board_lock tool schema documents a 900s default lease TTL when omitted.
                 let ttl_secs = args
                     .get("ttl_secs")
                     .and_then(Value::as_u64)

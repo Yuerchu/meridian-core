@@ -124,6 +124,7 @@ impl Tool for ComputerCaptureTool {
 
     async fn execute_rich(&self, args: Value, _context: &ToolContext) -> Result<ToolOutput, String> {
         let hwnd = args.get("hwnd").and_then(Value::as_i64);
+        // domain-default: computer_capture tool schema documents max_width=1280px when omitted.
         let max_width = args
             .get("max_width")
             .and_then(Value::as_u64)
@@ -216,7 +217,9 @@ impl Tool for ComputerInspectUiTool {
 
     async fn execute(&self, args: Value, _context: &ToolContext) -> Result<String, String> {
         let hwnd = args.get("hwnd").and_then(Value::as_i64).ok_or("`hwnd` is required")?;
+        // domain-default: computer_inspect_ui tool schema documents max_depth=6 when omitted.
         let max_depth = args.get("max_depth").and_then(Value::as_u64).unwrap_or(6) as usize;
+        // domain-default: computer_inspect_ui tool schema documents max_nodes=120 when omitted.
         let max_nodes = args.get("max_nodes").and_then(Value::as_u64).unwrap_or(120) as usize;
         let nodes = tokio::task::spawn_blocking(move || computer_use::inspect_ui_tree(hwnd, max_depth, max_nodes))
             .await
