@@ -17,10 +17,10 @@
       "thinking_style": "toggle_off",
       "supported_efforts": [
         "low",
-        "medium",
-        "high"
+        "high",
+        "max"
       ],
-      "default_effort": "medium"
+      "default_effort": "high"
     },
     {
       "prefix": "deepseek-v4-flash",
@@ -32,10 +32,10 @@
       "thinking_style": "toggle_off",
       "supported_efforts": [
         "low",
-        "medium",
-        "high"
+        "high",
+        "max"
       ],
-      "default_effort": "medium",
+      "default_effort": "high",
       "deferred_tool_mode": "responses_client_search"
     },
     {
@@ -48,10 +48,10 @@
       "thinking_style": "toggle_off",
       "supported_efforts": [
         "low",
-        "medium",
-        "high"
+        "high",
+        "max"
       ],
-      "default_effort": "medium",
+      "default_effort": "high",
       "deferred_tool_mode": "responses_client_search"
     },
     {
