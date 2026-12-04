@@ -441,3 +441,13 @@ CREATE TABLE "background_tasks" ( "id" text NOT NULL PRIMARY KEY, "conversation_
 
 CREATE INDEX "idx_background_tasks_conversation" ON "background_tasks" ("conversation_id" ASC, "started_at" ASC);
 
+CREATE TABLE "board_task_reviews" ( "id" text NOT NULL PRIMARY KEY, "task_id" text NOT NULL, "conversation_id" text NOT NULL, "kind" text NOT NULL, "generation" integer NOT NULL DEFAULT 1, "status" text NOT NULL, "agent_kind" text NOT NULL, "acp_agent_id" text, "model_id" text, "worktree_path" text NOT NULL, "mutation_worktree_path" text, "summary" text, "created_at" integer NOT NULL, "updated_at" integer NOT NULL, FOREIGN KEY ("task_id") REFERENCES "board_tasks" ("id") ON DELETE CASCADE, FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE CASCADE, FOREIGN KEY ("acp_agent_id") REFERENCES "acp_agents" ("id") ON DELETE SET NULL, CHECK (kind IN ('pair', 'final_gate')), CHECK (generation >= 1), CHECK (status IN ('running', 'blocked', 'resolved', 'closed')), CHECK (agent_kind IN ('native', 'acp')) );
+
+CREATE INDEX "idx_board_task_reviews_task" ON "board_task_reviews" ("task_id" ASC, "created_at" ASC);
+
+CREATE UNIQUE INDEX "idx_board_task_reviews_conversation" ON "board_task_reviews" ("conversation_id" ASC);
+
+CREATE TABLE "board_review_configs" ( "id" text NOT NULL PRIMARY KEY, "project_id" text, "pair_agent_kind" text, "pair_acp_agent_id" text, "pair_model" text, "final_agent_kind" text, "final_acp_agent_id" text, "final_model" text, "lark_notify_enabled" integer NOT NULL DEFAULT 0, "lark_notify_receive_id" text, "lark_notify_after_secs" integer NOT NULL DEFAULT 180, "updated_at" integer NOT NULL, FOREIGN KEY ("project_id") REFERENCES "projects" ("id") ON DELETE CASCADE, FOREIGN KEY ("pair_acp_agent_id") REFERENCES "acp_agents" ("id") ON DELETE SET NULL, FOREIGN KEY ("final_acp_agent_id") REFERENCES "acp_agents" ("id") ON DELETE SET NULL, CHECK ((id = 'global' AND project_id IS NULL) OR (project_id IS NOT NULL AND id = project_id)), CHECK (pair_agent_kind IN ('native', 'acp')), CHECK (final_agent_kind IN ('native', 'acp')), CHECK (lark_notify_enabled IN (0, 1)), CHECK (lark_notify_after_secs >= 0) );
+
+CREATE UNIQUE INDEX "idx_board_review_configs_project" ON "board_review_configs" ("project_id" ASC);
+

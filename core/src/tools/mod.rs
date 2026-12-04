@@ -5,8 +5,12 @@ pub mod backend;
 #[cfg(not(target_os = "android"))]
 pub mod background;
 #[cfg(not(target_os = "android"))]
+pub mod board_collab;
+#[cfg(not(target_os = "android"))]
 pub mod catalog;
 pub mod command_shell;
+#[cfg(not(target_os = "android"))]
+pub mod computer_use;
 pub mod custom;
 pub mod delete_file;
 pub mod edit_file;
@@ -638,6 +642,8 @@ pub struct ToolRegistry {
     builtin: Vec<Arc<dyn Tool>>,
     custom: std::sync::RwLock<Vec<Arc<dyn Tool>>>,
     media_runner: media_gen::SharedMediaRunner,
+    #[cfg(not(target_os = "android"))]
+    board_coordinator: crate::board_collab::SharedBoardCoordinator,
 }
 
 impl ToolRegistry {
@@ -652,6 +658,8 @@ impl ToolRegistry {
         redaction_engine: Arc<crate::redaction::RedactionEngine>,
     ) -> Self {
         let media_runner: media_gen::SharedMediaRunner = Arc::new(std::sync::OnceLock::new());
+        #[cfg(not(target_os = "android"))]
+        let board_coordinator: crate::board_collab::SharedBoardCoordinator = Arc::new(std::sync::OnceLock::new());
         #[allow(unused_mut)]
         let mut tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(ask_user::AskUserTool),
@@ -703,12 +711,33 @@ impl ToolRegistry {
             Arc::new(background::ReadBackgroundOutputTool) as Arc<dyn Tool>,
             Arc::new(background::StopBackgroundTaskTool),
             Arc::new(background::ListBackgroundTasksTool),
+            Arc::new(board_collab::BoardRequestReviewTool::new(board_coordinator.clone())),
+            Arc::new(board_collab::BoardSubmitReviewTool::new(board_coordinator.clone())),
+            Arc::new(board_collab::BoardListPeersTool::new(board_coordinator.clone())),
+            Arc::new(board_collab::BoardLockTool::new(board_coordinator.clone())),
+            Arc::new(computer_use::ComputerListWindowsTool),
+            Arc::new(computer_use::ComputerCaptureTool),
+            Arc::new(computer_use::ComputerInspectUiTool),
+            Arc::new(computer_use::ComputerFocusWindowTool),
+            Arc::new(computer_use::ComputerClickTool),
+            Arc::new(computer_use::ComputerTypeTextTool),
+            Arc::new(computer_use::ComputerPressKeyTool),
+            Arc::new(computer_use::ComputerScrollTool),
         ]);
         Self {
             builtin: tools,
             custom: std::sync::RwLock::new(Vec::new()),
             media_runner,
+            #[cfg(not(target_os = "android"))]
+            board_coordinator,
         }
+    }
+
+    /// Bind the shared [`crate::board_collab::BoardCoordinator`] so built-in
+    /// Kanban collaboration tools can launch/resolve reviews and manage locks.
+    #[cfg(not(target_os = "android"))]
+    pub fn attach_board_coordinator(&self, coord: Arc<crate::board_collab::BoardCoordinator>) {
+        let _ = self.board_coordinator.set(coord);
     }
 
     /// Bind the shared [`crate::media::MediaRunner`] so built-in

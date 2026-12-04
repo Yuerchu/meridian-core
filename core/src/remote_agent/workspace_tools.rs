@@ -263,6 +263,14 @@ pub(crate) async fn ask_approval_card(
         services.approvals.claim(&approval_id);
         return Err(format!("could not announce approval card: {error}"));
     }
+    #[cfg(not(target_os = "android"))]
+    if let Some(coord) = services.board_collab.get() {
+        coord.watch_unattended_approval(
+            conversation_id.to_owned(),
+            approval_id.clone(),
+            format!("等待审批工具 `{tool_name}`"),
+        );
+    }
 
     let decision = engine::in_phase(
         &services.db,

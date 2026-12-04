@@ -13,10 +13,17 @@ pub mod approval;
 /// sandbox they run through.
 #[cfg(not(target_os = "android"))]
 pub mod background;
+#[cfg(not(target_os = "android"))]
+pub mod board_collab;
+#[cfg(not(target_os = "android"))]
+pub mod board_locks;
 pub mod bootstrap;
 pub(crate) mod child_env;
 pub mod client;
 pub mod codex_auth;
+/// Native Windows desktop automation driver for Computer Use. Desktop only.
+#[cfg(not(target_os = "android"))]
+pub mod computer_use;
 /// Running a command in a container rather than on this machine. Desktop only:
 /// Android has no `run_command` to place, and no Docker to place it in.
 #[cfg(not(target_os = "android"))]

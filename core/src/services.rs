@@ -96,6 +96,12 @@ pub struct ServicesInner {
     /// Background commands this process is running. See [`crate::background`].
     #[cfg(not(target_os = "android"))]
     pub background_tasks: Arc<crate::background::BackgroundTasks>,
+    /// Project-scoped lease mutex locks shared by concurrent Kanban cards.
+    #[cfg(not(target_os = "android"))]
+    pub board_locks: Arc<crate::board_locks::BoardLocks>,
+    /// Native Kanban multi-agent review & wakeup coordinator.
+    #[cfg(not(target_os = "android"))]
+    pub board_collab: std::sync::OnceLock<Arc<crate::board_collab::BoardCoordinator>>,
     /// Where a conversation's commands run, when that is not this machine.
     ///
     /// Held here because a container outlives every command that enters it and
@@ -235,7 +241,7 @@ pub async fn bare_services(dir: &std::path::Path) -> Services {
     ));
     tools.attach_media_runner(media_runner.clone());
     let dream = Arc::new(crate::agent::dream::DreamScheduler::new(sea.clone(), secrets.clone()));
-    Services::new(ServicesInner {
+    let services = Services::new(ServicesInner {
         db: sea,
         secrets,
         tools,
@@ -262,6 +268,10 @@ pub async fn bare_services(dir: &std::path::Path) -> Services {
         #[cfg(not(target_os = "android"))]
         background_tasks: crate::background::BackgroundTasks::new(),
         #[cfg(not(target_os = "android"))]
+        board_locks: crate::board_locks::BoardLocks::new(),
+        #[cfg(not(target_os = "android"))]
+        board_collab: std::sync::OnceLock::new(),
+        #[cfg(not(target_os = "android"))]
         containers: crate::container::DockerConnector::new(Default::default()),
         turn_starter: std::sync::OnceLock::new(),
         journal_shared: crate::journal::capture::JournalShared::new(),
@@ -272,5 +282,12 @@ pub async fn bare_services(dir: &std::path::Path) -> Services {
         plugin_mixins: std::sync::RwLock::new(Vec::new()),
         turn_hooks: std::sync::RwLock::new(Vec::new()),
         dream,
-    })
+    });
+    #[cfg(not(target_os = "android"))]
+    {
+        let coord = crate::board_collab::BoardCoordinator::new(services.clone());
+        let _ = services.board_collab.set(coord.clone());
+        services.tools.attach_board_coordinator(coord);
+    }
+    services
 }

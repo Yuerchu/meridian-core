@@ -185,6 +185,13 @@ pub async fn ask(
         tracing::warn!(error = %e, "could not draw an ACP approval card");
         return Ok(protocol::permission_cancelled());
     }
+    if let Some(coord) = services.board_collab.get() {
+        coord.watch_unattended_approval(
+            conversation_id.to_string(),
+            approval_id.clone(),
+            format!("等待审批工具 `{tool_name}`"),
+        );
+    }
 
     // At info, so it reaches the file. A card that cannot be answered is
     // otherwise a fault with no trace at all: which id was asked, which call

@@ -177,6 +177,496 @@
       }
     },
     {
+      "bridged": false,
+      "description": "List active Kanban board cards, their review status, worktree paths, and active project locks in this project so concurrent agents avoid colliding on shared branches or resources.",
+      "name": "board_list_peers",
+      "parameters": {
+        "properties": {},
+        "type": "object"
+      },
+      "permission": "always",
+      "spec": {
+        "effect": "read",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": true,
+        "plan_mode": true,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "Acquire, release, or inspect a project-scoped lease mutex lock (e.g. `git-push`) shared by concurrent Kanban cards in the same repository. Locks automatically expire after TTL and release immediately when the holding conversation stops.",
+      "name": "board_lock",
+      "parameters": {
+        "properties": {
+          "action": {
+            "description": "Operation to perform on the named lock.",
+            "enum": [
+              "acquire",
+              "release",
+              "status"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "description": "Lock name (e.g. `git-push`, `db-migrate`).",
+            "type": "string"
+          },
+          "purpose": {
+            "description": "Short human-readable reason shown on the Kanban board while held.",
+            "type": "string"
+          },
+          "ttl_secs": {
+            "description": "Lease duration in seconds (default 900).",
+            "maximum": 7200,
+            "minimum": 5,
+            "type": "integer"
+          },
+          "wait": {
+            "description": "For `acquire`: when true (default), wait until the lock becomes free instead of returning busy immediately.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "action",
+          "name"
+        ],
+        "type": "object"
+      },
+      "permission": "always",
+      "spec": {
+        "effect": "app_state",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": false,
+        "plan_mode": false,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "Request an adversarial peer review (`pair`) or a fresh-context cold final review (`final_gate`) for THIS Kanban card using the human-configured reviewer profile (global default or project override). `pair` reuses the active pair-review conversation; `final_gate` always closes previous reviewers and spawns a brand-new conversation with zero negotiation history.",
+      "name": "board_request_review",
+      "parameters": {
+        "properties": {
+          "focus_points": {
+            "description": "Optional specific risk points, edge cases, or verification gaps for the reviewer to probe.",
+            "type": "string"
+          },
+          "mode": {
+            "description": "`pair` for iterative back-and-forth review; `final_gate` for a fresh cold final gate.",
+            "enum": [
+              "pair",
+              "final_gate"
+            ],
+            "type": "string"
+          },
+          "need_mutation_worktree": {
+            "description": "When true, provision an isolated sibling mutation worktree so the reviewer can run mutation probes without touching this card's worktree.",
+            "type": "boolean"
+          },
+          "summary": {
+            "description": "Self-contained summary of changes, motivation, verification evidence, and rollout/performance/conventions self-audit.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "permission": "always",
+      "spec": {
+        "effect": "delegate",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": false,
+        "plan_mode": false,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "Submit the structured review verdict (`blocked` or `resolved`) from a Kanban reviewer conversation back to the parent card's author and automatically wake the author.",
+      "name": "board_submit_review",
+      "parameters": {
+        "properties": {
+          "report": {
+            "description": "Structured review findings (Blockers / Non-blocking / OK, tests written & run, mutation results, rollout/perf/conventions verdict).",
+            "type": "string"
+          },
+          "verdict": {
+            "description": "`blocked` if any blocking defect or missing verification remains; `resolved` only when zero blockers remain.",
+            "enum": [
+              "blocked",
+              "resolved"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "verdict",
+          "report"
+        ],
+        "type": "object"
+      },
+      "permission": "always",
+      "spec": {
+        "effect": "app_state",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": false,
+        "plan_mode": false,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "Capture a screenshot of a specific window in the background (via PrintWindow, without stealing focus) or the primary screen when `hwnd` is omitted. Returns the PNG image plus exact original vs. scaled dimensions so coordinates map accurately.",
+      "name": "computer_capture",
+      "parameters": {
+        "properties": {
+          "hwnd": {
+            "description": "Target window handle from `computer_list_windows`. Omit to capture the full primary screen.",
+            "type": "integer"
+          },
+          "max_width": {
+            "description": "Maximum output image width in pixels (default 1280). Scale ratios are returned in metadata.",
+            "maximum": 2560,
+            "minimum": 320,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "permission": "always",
+      "spec": {
+        "effect": "read",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": true,
+        "plan_mode": true,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "Click at `(x, y)` inside a verified foreground window. Immediately aborts if another window stole focus, the desktop is locked, or the kill switch is active.",
+      "name": "computer_click",
+      "parameters": {
+        "properties": {
+          "button": {
+            "description": "Mouse button (default `left`).",
+            "enum": [
+              "left",
+              "right",
+              "middle"
+            ],
+            "type": "string"
+          },
+          "coord_space": {
+            "description": "`window` (relative to window top-left, default) or `screen` (absolute screen pixels, e.g. from UIA bounds).",
+            "enum": [
+              "window",
+              "screen"
+            ],
+            "type": "string"
+          },
+          "description": {
+            "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
+            "type": "string"
+          },
+          "double": {
+            "description": "Double-click when true (default false).",
+            "type": "boolean"
+          },
+          "expected_process": {
+            "description": "Expected executable basename (e.g. `Feishu.exe`).",
+            "type": "string"
+          },
+          "hwnd": {
+            "description": "Target foreground window handle.",
+            "type": "integer"
+          },
+          "x": {
+            "description": "X coordinate in `coord_space`.",
+            "type": "integer"
+          },
+          "y": {
+            "description": "Y coordinate in `coord_space`.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "hwnd",
+          "expected_process",
+          "x",
+          "y"
+        ],
+        "type": "object"
+      },
+      "permission": "ask",
+      "spec": {
+        "effect": "exec",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": false,
+        "plan_mode": false,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "Bring a target desktop window to the foreground (restoring it if minimized) and verify both its `hwnd` and `process_name` match before returning.",
+      "name": "computer_focus_window",
+      "parameters": {
+        "properties": {
+          "description": {
+            "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
+            "type": "string"
+          },
+          "expected_process": {
+            "description": "Expected executable basename (e.g. `Feishu.exe`) verified before focusing.",
+            "type": "string"
+          },
+          "hwnd": {
+            "description": "Target window handle.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "hwnd",
+          "expected_process"
+        ],
+        "type": "object"
+      },
+      "permission": "ask",
+      "spec": {
+        "effect": "exec",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": false,
+        "plan_mode": false,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "Inspect a window's semantic Windows UI Automation accessibility tree (buttons, inputs, lists, labels, bounding screen rectangles) without stealing focus. Prefer this alongside `computer_capture` before clicking.",
+      "name": "computer_inspect_ui",
+      "parameters": {
+        "properties": {
+          "hwnd": {
+            "description": "Target window handle from `computer_list_windows`.",
+            "type": "integer"
+          },
+          "max_depth": {
+            "description": "Maximum tree depth to traverse (default 6).",
+            "maximum": 12,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_nodes": {
+            "description": "Maximum semantic nodes to return (default 120).",
+            "maximum": 300,
+            "minimum": 10,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "hwnd"
+        ],
+        "type": "object"
+      },
+      "permission": "always",
+      "spec": {
+        "effect": "read",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": true,
+        "plan_mode": true,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "List visible desktop windows (hwnd, pid, process_name, title, bounds, DPI, foreground state). Call this first to obtain the exact `hwnd` and `process_name` before capturing, inspecting, or interacting with a window.",
+      "name": "computer_list_windows",
+      "parameters": {
+        "properties": {
+          "filter": {
+            "description": "Optional case-insensitive substring filter matched against process_name or window title (e.g. `Feishu`, `Lark`, `Chrome`).",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "permission": "always",
+      "spec": {
+        "effect": "read",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": true,
+        "plan_mode": true,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "Press a key or hotkey chord (e.g. `[\"ctrl\", \"k\"]`, `[\"enter\"]`, `[\"esc\"]`) in a verified foreground window.",
+      "name": "computer_press_key",
+      "parameters": {
+        "properties": {
+          "description": {
+            "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
+            "type": "string"
+          },
+          "expected_process": {
+            "description": "Expected executable basename.",
+            "type": "string"
+          },
+          "hwnd": {
+            "description": "Target foreground window handle.",
+            "type": "integer"
+          },
+          "keys": {
+            "description": "Ordered key names held together as a chord (e.g. `[\"ctrl\", \"k\"]`).",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 5,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "hwnd",
+          "expected_process",
+          "keys"
+        ],
+        "type": "object"
+      },
+      "permission": "ask",
+      "spec": {
+        "effect": "exec",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": false,
+        "plan_mode": false,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "Scroll vertically at `(x, y)` in a verified foreground window (`delta_y > 0` scrolls up, `< 0` scrolls down).",
+      "name": "computer_scroll",
+      "parameters": {
+        "properties": {
+          "coord_space": {
+            "description": "`window` (default) or `screen`.",
+            "enum": [
+              "window",
+              "screen"
+            ],
+            "type": "string"
+          },
+          "delta_y": {
+            "description": "Wheel notches (+ scrolls up, - scrolls down).",
+            "maximum": 20,
+            "minimum": -20,
+            "type": "integer"
+          },
+          "description": {
+            "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
+            "type": "string"
+          },
+          "expected_process": {
+            "description": "Expected executable basename.",
+            "type": "string"
+          },
+          "hwnd": {
+            "description": "Target foreground window handle.",
+            "type": "integer"
+          },
+          "x": {
+            "description": "X coordinate in `coord_space`.",
+            "type": "integer"
+          },
+          "y": {
+            "description": "Y coordinate in `coord_space`.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "hwnd",
+          "expected_process",
+          "x",
+          "y",
+          "delta_y"
+        ],
+        "type": "object"
+      },
+      "permission": "ask",
+      "spec": {
+        "effect": "exec",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": false,
+        "plan_mode": false,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "Enter UTF-8 text (including Chinese, multiline text, and emoji) into the focused control of a verified foreground window using clipboard paste (`Ctrl+V`), optionally pressing Enter to submit. Re-checks the foreground window and process immediately before pasting and before pressing Enter.",
+      "name": "computer_type_text",
+      "parameters": {
+        "properties": {
+          "description": {
+            "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
+            "type": "string"
+          },
+          "expected_process": {
+            "description": "Expected executable basename (e.g. `Feishu.exe`).",
+            "type": "string"
+          },
+          "hwnd": {
+            "description": "Target foreground window handle.",
+            "type": "integer"
+          },
+          "restore_clipboard": {
+            "description": "Restore previous clipboard text afterwards (default true).",
+            "type": "boolean"
+          },
+          "submit_enter": {
+            "description": "Press Enter after pasting (default false).",
+            "type": "boolean"
+          },
+          "text": {
+            "description": "Text to paste into the focused input.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "hwnd",
+          "expected_process",
+          "text"
+        ],
+        "type": "object"
+      },
+      "permission": "ask",
+      "spec": {
+        "effect": "exec",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": false,
+        "plan_mode": false,
+        "reviewer": false
+      }
+    },
+    {
       "bridged": true,
       "description": "Report the tokens and cost recorded for THIS conversation. Covers only the current conversation — there is no way to ask about another one, or about the application as a whole. Figures come from the billing ledger, which keeps a request's price as it was when the request was made.",
       "name": "conversation_usage",

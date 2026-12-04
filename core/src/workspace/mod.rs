@@ -88,6 +88,22 @@ pub async fn configured_dir_in(db: &impl Snapshot, conversation_id: &str) -> Res
         };
     }
 
+    if let Some(review) = sea_ops::board_task_review::for_conversation(db, conversation_id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        let card = sea_ops::board_task::get(db, &review.task_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        return match card.and_then(|c| c.worktree_path) {
+            Some(_) => Ok((Some(PathBuf::from(review.worktree_path)), true)),
+            None => Err(
+                "this review conversation belongs to a board card whose worktree was removed; it has nowhere to work"
+                    .into(),
+            ),
+        };
+    }
+
     if conv.agent_kind.as_deref() == Some("acp") {
         let cwd = sea_ops::acp_session::get(db, conversation_id)
             .await
