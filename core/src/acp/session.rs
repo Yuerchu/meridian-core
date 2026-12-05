@@ -25,7 +25,9 @@ use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::engine::transcript::{append_tool_result, begin_assistant, complete_assistant, write_steering};
+use crate::agent::engine::transcript::{
+    append_tool_result, begin_assistant, complete_assistant, splice_tool_result, write_steering,
+};
 use crate::agent::tool_calls::serialize_tool_calls_openai;
 use crate::db::entity::queued_prompt;
 use crate::db::models::message::MessageUsage;
@@ -63,6 +65,10 @@ const TEST_PROVIDER_LABEL: &str = "Claude Code";
 /// `interrupted` with its whole answer folded away as process.
 struct OpenRow {
     message_id: String,
+    /// The ACP wire `messageId` this row belongs to, when the adapter stamps
+    /// one (`claude-agent-acp` does; `agy acp` 1.5.24 does not). A change in
+    /// `messageId` indicates a new assistant message has started.
+    acp_message_id: Option<String>,
     text: String,
     reasoning: String,
     tool_calls: Vec<provider::ToolCall>,
@@ -74,7 +80,7 @@ struct OpenRow {
     settled: bool,
     /// This row is already in the database and must not be written again.
     /// Only set when opening the next round failed part way — see
-    /// [`Shared::open_round_if_settled`].
+    /// [`Shared::rotate_round_if`].
     written: bool,
     /// The diff the agent reported for each Edit/Write on this row, by call
     /// id. Arrives after the tool ran, as a whole hunk list per call, and is
@@ -86,6 +92,7 @@ impl OpenRow {
     fn new(message_id: String) -> Self {
         Self {
             message_id,
+            acp_message_id: None,
             text: String::new(),
             reasoning: String::new(),
             tool_calls: Vec::new(),
@@ -96,11 +103,36 @@ impl OpenRow {
         }
     }
 
+    /// Whether an incoming wire `messageId` explicitly differs from the one
+    /// this row has already claimed.
+    fn acp_message_id_changed(&self, incoming: Option<&str>) -> bool {
+        matches!((self.acp_message_id.as_deref(), incoming), (Some(cur), Some(next)) if cur != next)
+    }
+
+    /// Record the wire `messageId` the first time a chunk on this row names one.
+    fn claim_acp_message_id(&mut self, incoming: Option<String>) {
+        if self.acp_message_id.is_none() {
+            self.acp_message_id = incoming;
+        }
+    }
+
     /// Nothing worth a row of its own. Checked before opening a new round so a
     /// turn cannot end on an empty bubble.
     fn is_empty(&self) -> bool {
         self.text.trim().is_empty() && self.reasoning.is_empty() && self.tool_calls.is_empty()
     }
+}
+
+/// Session-scoped record for a `toolCallId` announced during a live turn.
+#[derive(Debug, Clone)]
+struct AnnouncedCall {
+    tool_name: String,
+    /// The assistant row that owns this tool call, once placed onto a row.
+    message_id: Option<String>,
+    /// The turn that announced this call.
+    turn_id: Option<String>,
+    /// Whether a terminal `ToolResult` has already been accepted for this call.
+    answered: bool,
 }
 
 /// What a `session/load`'s recital is for.
@@ -286,7 +318,7 @@ struct Shared {
     /// and input — "the client already has the rest of the tool call". So the
     /// name is kept here, from the announcement, for the two places that need
     /// it later.
-    announced: Mutex<HashMap<String, String>>,
+    announced: Mutex<HashMap<String, AnnouncedCall>>,
     /// Assistant rows this turn produced and could not store.
     ///
     /// A refused write leaves the answer on screen and absent from the
@@ -294,7 +326,7 @@ struct Shared {
     /// reloads. That is the same shape as an update the reader had to drop, and
     /// it gets the same treatment — [`AcpSession::finish`] refuses to call such
     /// a turn `Done`. Counted rather than returned because the two writers are
-    /// `open_round_if_settled`, which cannot fail a turn from where it stands,
+    /// `rotate_round_if`, which cannot fail a turn from where it stands,
     /// and `finish` itself.
     unwritten_rows: std::sync::atomic::AtomicUsize,
     /// The agent is answering into a conversation it cannot see, and has not
@@ -377,8 +409,58 @@ impl Shared {
         if seen.contains_key(call_id) {
             return Some(false);
         }
-        seen.insert(call_id.to_string(), tool_name.to_string());
+        seen.insert(
+            call_id.to_string(),
+            AnnouncedCall {
+                tool_name: tool_name.to_string(),
+                message_id: None,
+                turn_id: None,
+                answered: false,
+            },
+        );
         Some(true)
+    }
+
+    /// Bind an announced call to the assistant row and turn that now hold it.
+    fn bind_announced_owner(&self, call_id: &str, turn_id: &str, message_id: &str) {
+        let Ok(mut seen) = self.announced.lock() else { return };
+        if let Some(entry) = seen.get_mut(call_id) {
+            entry.turn_id = Some(turn_id.to_string());
+            entry.message_id = Some(message_id.to_string());
+        }
+    }
+
+    /// Mark a call's terminal result as consumed on the open row so a duplicate
+    /// completion arriving after the row is rotated cannot splice a second row.
+    fn mark_announced_answered(&self, call_id: &str) {
+        let Ok(mut seen) = self.announced.lock() else { return };
+        if let Some(entry) = seen.get_mut(call_id) {
+            entry.answered = true;
+        }
+    }
+
+    /// Claim the owning `(message_id, turn_id)` for a late result whose call
+    /// was already rotated out to SQLite. Returns `None` if unknown or already
+    /// answered.
+    fn claim_stored_result_owner(&self, call_id: &str) -> Option<(String, String)> {
+        let mut seen = self.announced.lock().ok()?;
+        let entry = seen.get_mut(call_id)?;
+        if entry.answered {
+            return None;
+        }
+        let message_id = entry.message_id.clone()?;
+        let turn_id = entry.turn_id.clone()?;
+        entry.answered = true;
+        Some((message_id, turn_id))
+    }
+
+    /// The assistant row that owns `call_id`, if already announced and placed.
+    fn announced_message_id(&self, call_id: &str) -> Option<String> {
+        self.announced
+            .lock()
+            .ok()?
+            .get(call_id)
+            .and_then(|entry| entry.message_id.clone())
     }
 
     /// The name a call was announced under, for a message about it that does
@@ -388,6 +470,7 @@ impl Shared {
             .lock()
             .ok()?
             .get(call_id)
+            .map(|entry| &entry.tool_name)
             .filter(|name| !name.is_empty())
             .cloned()
     }
@@ -529,11 +612,22 @@ impl Shared {
             // same update, arriving during an import, is the only record of the
             // question there is.
             Effect::UserText { .. } => {}
-            Effect::Text { text: chunk, .. } => {
-                // Prose arriving after a result is the next round talking, so it
-                // gets a row of its own — see [`OpenRow`] for what depends on it.
-                self.open_round_if_settled().await;
-                let Some(message_id) = self.with_turn(|t| {
+            Effect::Text {
+                message_id,
+                text: chunk,
+            } => {
+                // Any prose arriving after a tool call — even if a background
+                // sibling on that row is still `in_progress` — must open a new
+                // row: a single stored row always hydrates `content` *before*
+                // `tool_calls`, so leaving post-tool prose on the same row
+                // moves the turn's conclusion ahead of its tools and causes
+                // `lib/turns.ts` to draw the finished turn as `interrupted`.
+                self.rotate_round_if(|row| {
+                    row.settled || !row.tool_calls.is_empty() || row.acp_message_id_changed(message_id.as_deref())
+                })
+                .await;
+                let Some(row_message_id) = self.with_turn(|t| {
+                    t.row.claim_acp_message_id(message_id);
                     t.row.text.push_str(&chunk);
                     t.row.message_id.clone()
                 }) else {
@@ -541,13 +635,22 @@ impl Shared {
                 };
                 self.emit(ChatStreamEvent::Text {
                     content: chunk,
-                    message_id,
+                    message_id: row_message_id,
                     conversation_id: self.conversation_id.clone(),
                 });
             }
-            Effect::Reasoning { text: chunk, .. } => {
-                self.open_round_if_settled().await;
-                let Some(message_id) = self.with_turn(|t| {
+            Effect::Reasoning {
+                message_id,
+                text: chunk,
+            } => {
+                // Rotate when settled or when the wire `messageId` advances
+                // (ACP's explicit boundary). Do not rotate on `message_id: None`
+                // while calls are still outstanding, so a thought between
+                // parallel tool results stays on the same round.
+                self.rotate_round_if(|row| row.settled || row.acp_message_id_changed(message_id.as_deref()))
+                    .await;
+                let Some(row_message_id) = self.with_turn(|t| {
+                    t.row.claim_acp_message_id(message_id);
                     t.row.reasoning.push_str(&chunk);
                     t.row.message_id.clone()
                 }) else {
@@ -555,7 +658,7 @@ impl Shared {
                 };
                 self.emit(ChatStreamEvent::Reasoning {
                     content: chunk,
-                    message_id,
+                    message_id: row_message_id,
                     conversation_id: self.conversation_id.clone(),
                 });
             }
@@ -617,19 +720,24 @@ impl Shared {
                     None => return,
                 }
 
-                // Only now, with the id known to be new.
-                self.open_round_if_settled().await;
+                // Only now, with the id known to be new. Rotate when the row is
+                // settled OR has already received at least one tool result: a
+                // brand-new call arriving after results landed means the model
+                // has started the next round while a background sibling stays
+                // `in_progress`.
+                self.rotate_round_if(|row| row.settled || !row.results.is_empty()).await;
 
-                let Some(message_id) = self.with_turn(|t| {
+                let Some((turn_id, message_id)) = self.with_turn(|t| {
                     t.row.tool_calls.push(provider::ToolCall {
                         id: call_id.clone(),
                         name: tool_name.clone(),
                         arguments: arguments.clone(),
                     });
-                    t.row.message_id.clone()
+                    (t.turn_id.clone(), t.row.message_id.clone())
                 }) else {
                     return;
                 };
+                self.bind_announced_owner(&call_id, &turn_id, &message_id);
                 self.emit(ChatStreamEvent::ToolCall {
                     call_id,
                     tool_name: tool_name.clone(),
@@ -649,23 +757,25 @@ impl Shared {
                 result,
                 outcome,
             } => {
-                let Some(landed) = self.with_turn(|t| {
-                    // **Matched by id, never counted.** A result belongs to the
-                    // open row only if that row made the call and has not heard
-                    // back from it yet. Counting results against calls let a
-                    // result that belonged to nothing here — a repeat
-                    // `completed`, a call announced between turns and dropped —
-                    // stand in for a sibling still running, closing the round
-                    // under it; the sibling's real result then landed on the
-                    // next row, answering a call that row never made.
-                    //
-                    // A result for a call on an earlier row is always a repeat:
-                    // a row is written out only once every call on it has
-                    // answered.
+                enum ToolResultPlacement {
+                    OnOpenRow { message_id: String, quiet: bool },
+                    OnStoredRow { message_id: String, turn_id: String },
+                    Ignored,
+                }
+
+                // **Matched by id, never counted.** Fast path checks the open
+                // row; if the call was already rotated out to SQLite because a
+                // background sibling stayed `in_progress`, fall back to the
+                // session-scoped `announced` map and splice the late result
+                // directly beneath its owning assistant row.
+                let placement = match self.with_turn(|t| {
                     let made_here = t.row.tool_calls.iter().any(|c| c.id == call_id);
-                    let answered = t.row.results.iter().any(|(id, ..)| *id == call_id);
-                    if !made_here || answered {
+                    if !made_here {
                         return None;
+                    }
+                    let answered = t.row.results.iter().any(|(id, ..)| *id == call_id);
+                    if answered {
+                        return Some(ToolResultPlacement::Ignored);
                     }
                     t.row.results.push((call_id.clone(), result.clone(), outcome));
                     // Round is over only when every call on it has a result.
@@ -678,29 +788,69 @@ impl Shared {
                         .iter()
                         .all(|c| t.row.results.iter().any(|(id, ..)| *id == c.id));
                     t.row.settled = quiet;
-                    Some((t.row.message_id.clone(), quiet))
-                }) else {
-                    return;
+                    Some(ToolResultPlacement::OnOpenRow {
+                        message_id: t.row.message_id.clone(),
+                        quiet,
+                    })
+                }) {
+                    Some(Some(placement)) => placement,
+                    _ => match self.claim_stored_result_owner(&call_id) {
+                        Some((message_id, turn_id)) => ToolResultPlacement::OnStoredRow { message_id, turn_id },
+                        None => ToolResultPlacement::Ignored,
+                    },
                 };
-                let Some((message_id, quiet)) = landed else {
-                    tracing::debug!(
-                        call_id = %call_id,
-                        conversation_id = %self.conversation_id,
-                        "an ACP tool result matched no outstanding call on the open round"
-                    );
-                    return;
-                };
-                if quiet {
-                    self.record_phase(TurnPhase::Streaming, None).await;
+
+                match placement {
+                    ToolResultPlacement::OnOpenRow { message_id, quiet } => {
+                        self.mark_announced_answered(&call_id);
+                        if quiet {
+                            self.record_phase(TurnPhase::Streaming, None).await;
+                        }
+                        self.emit(ChatStreamEvent::ToolResult {
+                            call_id,
+                            result,
+                            media: Vec::new(),
+                            outcome,
+                            message_id,
+                            conversation_id: self.conversation_id.clone(),
+                        });
+                    }
+                    ToolResultPlacement::OnStoredRow { message_id, turn_id } => {
+                        if let Some(spliced) = splice_tool_result(
+                            &self.services.db,
+                            &self.conversation_id,
+                            &turn_id,
+                            &message_id,
+                            &call_id,
+                            &result,
+                            2,
+                            outcome.as_str(),
+                        )
+                        .await
+                        {
+                            self.with_turn(|t| {
+                                if t.parent == spliced.replaced_parent {
+                                    t.parent = spliced.tool_row_id.clone();
+                                }
+                            });
+                        }
+                        self.emit(ChatStreamEvent::ToolResult {
+                            call_id,
+                            result,
+                            media: Vec::new(),
+                            outcome,
+                            message_id,
+                            conversation_id: self.conversation_id.clone(),
+                        });
+                    }
+                    ToolResultPlacement::Ignored => {
+                        tracing::debug!(
+                            call_id = %call_id,
+                            conversation_id = %self.conversation_id,
+                            "an ACP tool result matched no outstanding call"
+                        );
+                    }
                 }
-                self.emit(ChatStreamEvent::ToolResult {
-                    call_id,
-                    result,
-                    media: Vec::new(),
-                    outcome,
-                    message_id,
-                    conversation_id: self.conversation_id.clone(),
-                });
             }
             Effect::Plan(items) => self.write_plan(items).await,
             // Reported but not stored. `used`/`size` is how full the context is,
@@ -1031,18 +1181,17 @@ impl Shared {
         last
     }
 
-    /// Close the current round and open the next one, if the current one is
-    /// finished.
+    /// Close the current round and open the next one when `should_rotate` holds.
     ///
-    /// Called before prose is recorded, and does nothing until a result has
-    /// landed — so a turn that never calls a tool stays one row, and one that
-    /// does gets the row-per-round shape a native turn writes.
-    async fn open_round_if_settled(&self) {
+    /// Called before prose, thinking or a new tool call is recorded so a turn
+    /// with tools keeps the row-per-round shape a native turn writes — even
+    /// when a background tool call stays `in_progress` across later rounds.
+    async fn rotate_round_if(&self, should_rotate: impl FnOnce(&OpenRow) -> bool) {
         // Decided and taken in one critical section: nothing may land on a row
         // that is already being written out.
         let taken = self
             .with_turn(|t| {
-                if !t.row.settled || t.row.is_empty() {
+                if t.row.written || t.row.is_empty() || !should_rotate(&t.row) {
                     return None;
                 }
                 let carried = OpenRow::new(t.row.message_id.clone());
@@ -1605,15 +1754,24 @@ impl Shared {
     /// Both things the agent can stop to ask about — a permission and an
     /// elicitation — need the same three facts and neither may hold the lock
     /// across the wait that follows, which is minutes long.
-    fn turn_context(&self) -> Option<approvals::TurnContext> {
+    ///
+    /// When `call_id` is supplied and was already placed onto an assistant row
+    /// (including an earlier row rotated out behind a background call), target
+    /// that exact row so the card on screen always receives the prompt.
+    fn turn_context_for_call(&self, call_id: Option<&str>) -> Option<approvals::TurnContext> {
+        let owner_message_id = call_id.and_then(|id| self.announced_message_id(id));
         self.turn.lock().ok().and_then(|t| {
             t.as_ref().map(|t| approvals::TurnContext {
                 turn_id: t.turn_id.clone(),
-                assistant_message_id: t.row.message_id.clone(),
+                assistant_message_id: owner_message_id.unwrap_or_else(|| t.row.message_id.clone()),
                 cancel: t.cancel.clone(),
                 plan_reviews: Arc::clone(&self.plan_reviews),
             })
         })
+    }
+
+    fn turn_context(&self) -> Option<approvals::TurnContext> {
+        self.turn_context_for_call(None)
     }
 }
 
@@ -1651,10 +1809,11 @@ impl Handler for Shared {
                 // other question, on a turn of its own. This used to refuse,
                 // and a refusal here is `cancelled`, which aborts the call.
                 self.heard();
+                let call_id = params.tool_call.tool_call_id.clone();
                 if self.turn_context().is_none() {
                     self.open_unprompted().await;
                 }
-                match self.turn_context() {
+                match self.turn_context_for_call(Some(&call_id)) {
                     Some(context) => approvals::ask(&self.services, &self.conversation_id, &context, params).await,
                     // No turn could be opened for it — something else holds the
                     // conversation. Refusing beats hanging the adapter on a
@@ -1670,12 +1829,14 @@ impl Handler for Shared {
             // explains why declaring the capability behind this is what makes
             // `AskUserQuestion` exist at all.
             "elicitation/create" => {
-                let params = serde_json::from_value(params).map_err(|e| e.to_string())?;
+                let params: protocol::CreateElicitationParams =
+                    serde_json::from_value(params).map_err(|e| e.to_string())?;
+                let call_id = params.tool_call_id.clone();
                 self.heard();
                 if self.turn_context().is_none() {
                     self.open_unprompted().await;
                 }
-                match self.turn_context() {
+                match self.turn_context_for_call(call_id.as_deref()) {
                     Some(context) => elicitation::ask(&self.services, &self.conversation_id, &context, params).await,
                     // A question nobody can be shown is one the agent should
                     // carry on without, rather than one it should abandon the
@@ -4831,6 +4992,287 @@ mod tests {
         let held = shared.config_options();
         assert_eq!(held.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), vec!["model"]);
         assert_eq!(held[0].current_str(), Some("haiku"));
+    }
+
+    /// Reproduces an `agy acp` turn whose first tool call is a background
+    /// daemon (`IsDaemon: true`, never returns a terminal update) while later
+    /// rounds run tools and emit a final answer — all with no `messageId`.
+    /// Each later round and the conclusion must open their own rows rather than
+    /// flattening onto the daemon's row and reloading as `interrupted`.
+    #[tokio::test]
+    async fn a_background_daemon_call_without_message_id_does_not_flatten_later_rounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = live_turn(dir.path()).await;
+
+        // Round 1: daemon stays in_progress; sibling A finishes.
+        shared
+            .absorb(update(call(
+                "bg",
+                "run_command",
+                serde_json::json!({ "IsDaemon": true }),
+            )))
+            .await;
+        shared
+            .absorb(update(call(
+                "A",
+                "run_command",
+                serde_json::json!({ "CommandLine": "docker ps" }),
+            )))
+            .await;
+        shared.absorb(update(finished("A", "containers"))).await;
+
+        // Round 2: new tool call B arrives after A returned (no messageId).
+        shared
+            .absorb(update(call("B", "read_file", serde_json::json!({ "Path": "a.py" }))))
+            .await;
+        shared.absorb(update(finished("B", "contents"))).await;
+
+        // Round 3: final prose conclusion.
+        shared
+            .absorb(update(serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "all verified" },
+            })))
+            .await;
+
+        // Flush the final open row as `finish()` does.
+        let (turn_id, parent, last_row) = shared
+            .with_turn(|t| {
+                (
+                    t.turn_id.clone(),
+                    t.parent.clone(),
+                    std::mem::replace(&mut t.row, OpenRow::new("done".into())),
+                )
+            })
+            .unwrap();
+        shared.write_row(&turn_id, &parent, &last_row).await;
+
+        let history = crate::db::sea::ops::message::list(&shared.services.db, "c1")
+            .await
+            .unwrap();
+        let conv = crate::db::sea::ops::conversation::get(&shared.services.db, "c1")
+            .await
+            .unwrap()
+            .unwrap();
+        let path = crate::db::sea::ops::message::active_context(&history, conv.head_message_id.as_deref()).path;
+        let assistants: Vec<_> = path.iter().filter(|m| m.role == "assistant").collect();
+        assert_eq!(assistants.len(), 3, "daemon round, second tool round, and final answer");
+        let calls_of = |m: &crate::db::entity::message::Model| -> Vec<String> {
+            crate::agent::tool_calls::parse_openai_tool_calls(m.tool_calls.as_deref())
+                .unwrap()
+                .into_iter()
+                .map(|c| c.id)
+                .collect()
+        };
+        assert_eq!(calls_of(assistants[0]), vec!["bg".to_string(), "A".to_string()]);
+        assert_eq!(calls_of(assistants[1]), vec!["B".to_string()]);
+        assert!(calls_of(assistants[2]).is_empty());
+        assert_eq!(assistants[2].content, "all verified");
+        assert_eq!(path.last().unwrap().id, assistants[2].id, "conclusion is the final row");
+    }
+
+    /// Even with zero tool results (single background daemon call), prose that
+    /// follows the call opens a new row so the conclusion sits after the tool.
+    #[tokio::test]
+    async fn prose_after_a_single_unfinished_background_call_opens_a_new_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = live_turn(dir.path()).await;
+
+        shared
+            .absorb(update(call(
+                "bg",
+                "run_command",
+                serde_json::json!({ "IsDaemon": true }),
+            )))
+            .await;
+        shared
+            .absorb(update(serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "daemon started" },
+            })))
+            .await;
+
+        let (calls, text) = shared
+            .with_turn(|t| (t.row.tool_calls.len(), t.row.text.clone()))
+            .unwrap();
+        assert_eq!((calls, text.as_str()), (0, "daemon started"));
+    }
+
+    /// Reproduces a backgrounded tool call whose terminal result arrives rounds
+    /// later: it splices directly under its owning assistant row in SQLite and
+    /// emits `ToolResult` naming that owning row.
+    #[tokio::test]
+    async fn a_late_background_result_splices_back_under_its_owning_row() {
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<serde_json::Value>>);
+        impl crate::events::EventSink for Sink {
+            fn emit(&self, _channel: &str, payload: &serde_json::Value) -> Result<(), String> {
+                self.0.lock().unwrap().push(payload.clone());
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let shared = live_turn(dir.path()).await;
+        let sink = Arc::new(Sink::default());
+        shared.services.events.register(sink.clone(), false);
+        let row1 = shared.with_turn(|t| t.row.message_id.clone()).unwrap();
+
+        shared
+            .absorb(update(call("bg", "run_command", serde_json::json!({}))))
+            .await;
+        shared
+            .absorb(update(call("A", "run_command", serde_json::json!({}))))
+            .await;
+        shared.absorb(update(finished("A", "a-out"))).await;
+
+        // Round 2 opens while `bg` is still running.
+        shared
+            .absorb(update(call("B", "read_file", serde_json::json!({}))))
+            .await;
+        shared.absorb(update(finished("B", "b-out"))).await;
+
+        // Now `bg` finally finishes (and a duplicate arrives right after).
+        shared.absorb(update(finished("bg", "bg-out"))).await;
+        shared.absorb(update(finished("bg", "bg-dup"))).await;
+
+        // Round 3 conclusion.
+        shared
+            .absorb(update(serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "finished" },
+            })))
+            .await;
+
+        let (turn_id, parent, last_row) = shared
+            .with_turn(|t| {
+                (
+                    t.turn_id.clone(),
+                    t.parent.clone(),
+                    std::mem::replace(&mut t.row, OpenRow::new("done".into())),
+                )
+            })
+            .unwrap();
+        shared.write_row(&turn_id, &parent, &last_row).await;
+
+        let history = crate::db::sea::ops::message::list(&shared.services.db, "c1")
+            .await
+            .unwrap();
+        let conv = crate::db::sea::ops::conversation::get(&shared.services.db, "c1")
+            .await
+            .unwrap()
+            .unwrap();
+        let path = crate::db::sea::ops::message::active_context(&history, conv.head_message_id.as_deref()).path;
+        let summary: Vec<(&str, Option<&str>)> = path
+            .iter()
+            .skip_while(|m| m.id != row1)
+            .map(|m| (m.role.as_str(), m.tool_call_id.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("assistant", None),
+                ("tool", Some("A")),
+                ("tool", Some("bg")),
+                ("assistant", None),
+                ("tool", Some("B")),
+                ("assistant", None),
+            ],
+            "late result for `bg` sits immediately after row 1's tools and before row 2"
+        );
+
+        let bg_events: Vec<_> = sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] == "tool_result" && e["call_id"] == "bg")
+            .cloned()
+            .collect();
+        assert_eq!(bg_events.len(), 1, "duplicate completion must not emit twice");
+        assert_eq!(bg_events[0]["message_id"], row1.as_str());
+    }
+
+    /// When an adapter stamps ACP `messageId` (e.g. `claude-agent-acp`), a
+    /// change in `messageId` rotates immediately even if a background `Agent`
+    /// call has not returned yet and only thinking arrived next.
+    #[tokio::test]
+    async fn a_message_id_change_rotates_even_with_an_unfinished_background_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = live_turn(dir.path()).await;
+
+        shared
+            .absorb(update(serde_json::json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "messageId": "m1",
+                "content": { "type": "text", "text": "spawn subagent" },
+            })))
+            .await;
+        shared
+            .absorb(update(call("agent_bg", "Agent", serde_json::json!({}))))
+            .await;
+        shared
+            .absorb(update(serde_json::json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "messageId": "m2",
+                "content": { "type": "text", "text": "meanwhile inspect file" },
+            })))
+            .await;
+        shared
+            .absorb(update(call("read_1", "Read", serde_json::json!({}))))
+            .await;
+        shared.absorb(update(finished("read_1", "ok"))).await;
+        shared
+            .absorb(update(serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m3",
+                "content": { "type": "text", "text": "summary" },
+            })))
+            .await;
+
+        let (turn_id, parent, last_row) = shared
+            .with_turn(|t| {
+                (
+                    t.turn_id.clone(),
+                    t.parent.clone(),
+                    std::mem::replace(&mut t.row, OpenRow::new("done".into())),
+                )
+            })
+            .unwrap();
+        shared.write_row(&turn_id, &parent, &last_row).await;
+
+        let history = crate::db::sea::ops::message::list(&shared.services.db, "c1")
+            .await
+            .unwrap();
+        let assistants: Vec<_> = history.iter().filter(|m| m.role == "assistant").collect();
+        assert_eq!(assistants.len(), 3);
+        assert_eq!(assistants[2].content, "summary");
+    }
+
+    /// Even after a round rotates away from a background call, a permission
+    /// request for that call still resolves the owning assistant row.
+    #[tokio::test]
+    async fn a_permission_request_for_a_rotated_call_names_its_owning_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = live_turn(dir.path()).await;
+
+        let row1 = shared.with_turn(|t| t.row.message_id.clone()).unwrap();
+        shared
+            .absorb(update(call("bg", "run_command", serde_json::json!({}))))
+            .await;
+        shared
+            .absorb(update(serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "continuing" },
+            })))
+            .await;
+        let row2 = shared.with_turn(|t| t.row.message_id.clone()).unwrap();
+        assert_ne!(row1, row2);
+
+        let ctx = shared
+            .turn_context_for_call(Some("bg"))
+            .expect("turn context for rotated call");
+        assert_eq!(ctx.assistant_message_id, row1);
     }
 }
 

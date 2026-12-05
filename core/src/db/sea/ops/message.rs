@@ -203,6 +203,114 @@ pub async fn insert(tx: &WriteTx, new: message::Model) -> Result<message::Model,
         .ok_or_else(|| DbErr::RecordNotFound(format!("message `{id}`")))
 }
 
+/// Outcome of splicing a late `role = "tool"` row beneath the assistant row
+/// that issued its call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpliceToolResultOutcome {
+    /// The inserted `role = "tool"` row id.
+    pub tool_row_id: String,
+    /// The parent id immediately before the spliced row (the owning assistant
+    /// row or its previous last tool row). Callers holding an open cursor equal
+    /// to this id advance it to `tool_row_id` so subsequent rows stay linear.
+    pub replaced_parent: String,
+}
+
+/// Splice a late `role = "tool"` row directly after the assistant row that
+/// made the call (and any tool rows already chained under it), reparenting any
+/// existing children of that anchor onto the new tool row.
+///
+/// Built for hosted ACP agents whose background tool calls finish rounds after
+/// the model moved on: keeping the tool row immediately after its owning
+/// assistant row preserves `toolRowsByAssistant`'s per-round locality (which
+/// prevents OpenAI-compatible gateways that reuse call id `"0"` from matching
+/// across rounds). Returns `Ok(None)` when the assistant row is absent or the
+/// same `tool_call_id` is already recorded under it.
+pub async fn splice_tool_result_after_assistant(
+    tx: &WriteTx,
+    conversation_id: &str,
+    assistant_message_id: &str,
+    new: message::Model,
+) -> Result<Option<SpliceToolResultOutcome>, DbErr> {
+    if new.role != "tool" {
+        return Err(DbErr::Custom(format!(
+            "splice_tool_result_after_assistant expects role `tool`, got `{}`",
+            new.role
+        )));
+    }
+    if new.conversation_id != conversation_id {
+        return Err(DbErr::Custom(format!(
+            "tool row conversation `{}` does not match `{conversation_id}`",
+            new.conversation_id
+        )));
+    }
+    let Some(call_id) = new.tool_call_id.as_deref().filter(|id| !id.is_empty()) else {
+        return Err(DbErr::Custom(
+            "splice_tool_result_after_assistant requires a non-empty tool_call_id".to_owned(),
+        ));
+    };
+
+    let Some(owner) = get(tx, assistant_message_id).await? else {
+        return Ok(None);
+    };
+    if owner.conversation_id != conversation_id || owner.role != "assistant" {
+        return Ok(None);
+    }
+
+    let mut anchor_id = assistant_message_id.to_owned();
+    let mut visited = HashSet::from([anchor_id.clone()]);
+    loop {
+        let children = message::Entity::find()
+            .filter(message::Column::ConversationId.eq(conversation_id))
+            .filter(message::Column::ParentId.eq(&anchor_id))
+            .order_by_asc(message::Column::SortOrder)
+            .all(tx.conn()?)
+            .await?;
+        let mut next_tool = None;
+        for child in &children {
+            if child.role == "tool" {
+                if child.tool_call_id.as_deref() == Some(call_id) {
+                    return Ok(None);
+                }
+                if next_tool.is_none() && visited.insert(child.id.clone()) {
+                    next_tool = Some(child.id.clone());
+                }
+            }
+        }
+        match next_tool {
+            Some(id) => anchor_id = id,
+            None => break,
+        }
+    }
+
+    let tool_row_id = new.id.clone();
+    let mut row = new.into_active_model();
+    row.parent_id = Set(Some(anchor_id.clone()));
+    message::Entity::insert(row).exec_without_returning(tx.conn()?).await?;
+
+    // Reparent every pre-existing child of `anchor_id` onto the spliced tool
+    // row so active_context visits [owner, ..., new_tool, next_row, ...] and
+    // sibling branches keep a shared parent.
+    message::Entity::update_many()
+        .col_expr(message::Column::ParentId, Expr::value(tool_row_id.clone()))
+        .filter(message::Column::ConversationId.eq(conversation_id))
+        .filter(message::Column::ParentId.eq(&anchor_id))
+        .filter(message::Column::Id.ne(&tool_row_id))
+        .exec(tx.conn()?)
+        .await?;
+
+    conversation::Entity::update_many()
+        .col_expr(conversation::Column::HeadMessageId, Expr::value(tool_row_id.clone()))
+        .filter(conversation::Column::Id.eq(conversation_id))
+        .filter(conversation::Column::HeadMessageId.eq(&anchor_id))
+        .exec(tx.conn()?)
+        .await?;
+
+    Ok(Some(SpliceToolResultOutcome {
+        tool_row_id,
+        replaced_parent: anchor_id,
+    }))
+}
+
 /// Fill in an assistant row once the model has finished with it.
 /// `RecordNotFound` when there is no such row.
 #[allow(clippy::too_many_arguments)]
@@ -1735,5 +1843,97 @@ mod tests {
         assert_eq!(q2.sibling_ids, vec!["q".to_string(), "q2".to_string()]);
         // And the frozen row itself is not a version of anything.
         assert!(points.iter().all(|p| p.message_id != "mem"));
+    }
+
+    #[tokio::test]
+    async fn splice_tool_result_inserts_under_owning_assistant_and_preserves_head() {
+        let db = with_conversations(&["c1"]).await;
+        append(&db, row("q", "c1", "user"), None).await;
+        append(&db, row("a1", "c1", "assistant"), Some("q")).await;
+        let mut t1 = row("t1", "c1", "tool");
+        t1.tool_call_id = Some("call_a".into());
+        append(&db, t1, Some("a1")).await;
+        append(&db, row("a2", "c1", "assistant"), Some("t1")).await;
+        append(&db, row("a3", "c1", "assistant"), Some("a2")).await;
+
+        let mut late = row("t_bg", "c1", "tool");
+        late.tool_call_id = Some("call_bg".into());
+        let outcome = db
+            .write(async |tx| splice_tool_result_after_assistant(tx, "c1", "a1", late).await)
+            .await
+            .unwrap()
+            .expect("spliced");
+        assert_eq!(outcome.tool_row_id, "t_bg");
+        assert_eq!(outcome.replaced_parent, "t1");
+
+        // Idempotent: a second splice for the same call_id under a1 is ignored.
+        let mut dup = row("t_bg_dup", "c1", "tool");
+        dup.tool_call_id = Some("call_bg".into());
+        let second = db
+            .write(async |tx| splice_tool_result_after_assistant(tx, "c1", "a1", dup).await)
+            .await
+            .unwrap();
+        assert!(second.is_none());
+
+        let conv = crate::db::sea::ops::conversation::get(&db, "c1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(conv.head_message_id.as_deref(), Some("a3"));
+
+        let history = list(&db, "c1").await.unwrap();
+        assert_eq!(
+            path_ids(&active_context(&history, conv.head_message_id.as_deref())),
+            ["q", "a1", "t1", "t_bg", "a2", "a3"]
+        );
+
+        // Deleting a2 removes a2..a3 and keeps a1's spliced tool result intact.
+        db.write(async |tx| delete_subtree(tx, "c1", "a2").await).await.unwrap();
+        let after_delete = list(&db, "c1").await.unwrap();
+        assert_eq!(
+            path_ids(&active_context(&after_delete, Some("t_bg"))),
+            ["q", "a1", "t1", "t_bg"]
+        );
+    }
+
+    #[tokio::test]
+    async fn splice_tool_result_advances_head_when_owner_is_head_and_preserves_branches() {
+        let db = with_conversations(&["c1"]).await;
+        append(&db, row("q", "c1", "user"), None).await;
+        append(&db, row("a1", "c1", "assistant"), Some("q")).await;
+
+        // Owner is currently the head and has zero prior tool rows.
+        let mut t1 = row("t1", "c1", "tool");
+        t1.tool_call_id = Some("call_1".into());
+        let outcome = db
+            .write(async |tx| splice_tool_result_after_assistant(tx, "c1", "a1", t1).await)
+            .await
+            .unwrap()
+            .expect("spliced at head");
+        assert_eq!(outcome.replaced_parent, "a1");
+        let conv = crate::db::sea::ops::conversation::get(&db, "c1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(conv.head_message_id.as_deref(), Some("t1"));
+
+        // Now branch two children under t1 and splice a second late tool result.
+        append(&db, row("b1", "c1", "assistant"), Some("t1")).await;
+        append(&db, row("b2", "c1", "assistant"), Some("t1")).await;
+        let mut t2 = row("t2", "c1", "tool");
+        t2.tool_call_id = Some("call_2".into());
+        let second = db
+            .write(async |tx| splice_tool_result_after_assistant(tx, "c1", "a1", t2).await)
+            .await
+            .unwrap()
+            .expect("spliced before branch");
+        assert_eq!(second.replaced_parent, "t1");
+
+        let history = list(&db, "c1").await.unwrap();
+        let ctx = active_context(&history, Some("b2"));
+        assert_eq!(path_ids(&ctx), ["q", "a1", "t1", "t2", "b2"]);
+        let points = branch_points(&history, &ctx.path);
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].sibling_ids, ["b1", "b2"]);
     }
 }

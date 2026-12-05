@@ -274,12 +274,13 @@ fn has_diff(call: &ToolCall) -> bool {
 /// ran and broke, and says which in `_meta.claudeCode.nonExecutionKind`. Read
 /// as an error, a "no" the user clicked a moment ago was drawn as the tool
 /// failing. The other kinds (`interrupted`, `cancelled`, whatever ships next)
-/// stay errors: the tool did not run, and nobody declined it.
+/// and ACP's `cancelled` terminal status stay errors: the tool did not run,
+/// and nobody declined it.
 fn result_of(call: &ToolCall) -> Option<Effect> {
     let outcome = match call.status.as_deref() {
         Some("completed") => ToolOutcome::Success,
         Some("failed") if refused(call) => ToolOutcome::Denied,
-        Some("failed") => ToolOutcome::Error,
+        Some("failed") | Some("cancelled") => ToolOutcome::Error,
         _ => return None,
     };
     Some(Effect::ToolResult {
@@ -1406,6 +1407,26 @@ mod tests {
                 call_id: "call_1".into(),
                 result: "Showing lines 1-1 of 1\n1: meridian-agy-probe-ok".into(),
                 outcome: ToolOutcome::Success,
+            }
+        );
+    }
+
+    #[test]
+    fn cancelled_tool_call_status_maps_to_error_result() {
+        let cancelled = effect_of(update(
+            r#"{
+              "sessionUpdate": "tool_call_update",
+              "toolCallId": "call_bg",
+              "status": "cancelled",
+              "rawOutput": "task canceled"
+            }"#,
+        ));
+        assert_eq!(
+            cancelled,
+            Effect::ToolResult {
+                call_id: "call_bg".into(),
+                result: "task canceled".into(),
+                outcome: ToolOutcome::Error,
             }
         );
     }
