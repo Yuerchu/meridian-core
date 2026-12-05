@@ -1432,7 +1432,7 @@ pub struct ToolCall {
     /// `read` / `edit` / `execute` / `think` / `other` …
     #[serde(default)]
     pub kind: Option<String>,
-    /// `pending` / `in_progress` / `completed` / `failed`.
+    /// `pending` / `in_progress` / `completed` / `failed` / `cancelled`.
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]

@@ -190,6 +190,40 @@ pub(crate) async fn append_tool_result(
     }
 }
 
+/// Splice a late tool result directly after the assistant row that issued the
+/// call, without moving the conversation head unless that anchor was the head.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn splice_tool_result(
+    db: &Db,
+    conversation_id: &str,
+    turn_id: &str,
+    assistant_message_id: &str,
+    call_id: &str,
+    content: &str,
+    schema_version: i32,
+    outcome: &'static str,
+) -> Option<message_ops::SpliceToolResultOutcome> {
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let row = message::Model {
+        tool_call_id: Some(call_id.to_owned()),
+        schema_version,
+        tool_outcome: Some(outcome.to_owned()),
+        ..turn_row(&message_id, conversation_id, turn_id, "tool", content)
+    };
+    match db
+        .write(async |tx| {
+            message_ops::splice_tool_result_after_assistant(tx, conversation_id, assistant_message_id, row).await
+        })
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            tracing::error!("failed to splice late tool result: {e}");
+            None
+        }
+    }
+}
+
 /// Record something a person said while the turn was already running.
 ///
 /// A user row, not an assistant one, and it belongs to the turn it is steering
