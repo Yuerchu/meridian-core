@@ -42,6 +42,9 @@ pub mod listen_guard;
 pub mod logging;
 pub mod mcp;
 pub mod media;
+/// Letting a deployment that trusts its rooms with what it heard one-to-one
+/// carry those memories into group turns. Off unless asked for by name.
+pub mod memory_policy;
 /// Watching the account balance and this install's own spending, and telling
 /// somebody over a webhook. Not desktop-only: it is an HTTP client, not a
 /// server.
