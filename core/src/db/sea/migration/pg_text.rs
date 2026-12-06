@@ -450,6 +450,15 @@ pub(super) fn statements(name: &str, set: TableSet) -> Result<Vec<String>, DbErr
             out
         }
         "m0024_board_task_reviews" => render(&m0024_board_task_reviews::objects(), set)?,
+        "m0025_board_task_attach" => raw(
+            vec![
+                "ALTER TABLE board_tasks ADD COLUMN attached_notified_at BIGINT".into(),
+                "ALTER TABLE board_tasks DROP CONSTRAINT IF EXISTS board_tasks_source_check".into(),
+                "ALTER TABLE board_tasks ADD CONSTRAINT board_tasks_source_check CHECK (source IN ('local', 'attached'))"
+                    .into(),
+            ],
+            set,
+        ),
         other => return Err(DbErr::Migration(format!("unknown PostgreSQL migration {other}"))),
     };
     Ok(statements)

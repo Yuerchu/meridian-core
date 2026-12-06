@@ -20,7 +20,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::acp::{AcpAgentProfile, ProjectChoice, SessionOpening};
-use crate::db::entity::board_task::BoardAgentKind;
+use crate::db::entity::board_task::{BoardAgentKind, BoardSource, BoardStage};
 use crate::db::entity::board_task_review::{self, BoardReviewKind, BoardReviewStatus};
 use crate::db::entity::queued_prompt::Delivery;
 use crate::db::sea::ops::{
@@ -34,6 +34,88 @@ use crate::worktree;
 /// `messages.source` value for review requests and verdicts delivered between
 /// Kanban author and reviewer conversations.
 pub const REVIEW_CONTEXT_SOURCE: &str = "board_review";
+
+/// `messages.source` value for the one-shot system context notice written when
+/// an existing conversation is attached to the agent board without a worktree.
+pub const ATTACH_CONTEXT_SOURCE: &str = "board_attach";
+
+/// Canonical `<board_attached>` notice persisted as a `role = "context"` row
+/// for native conversations and delivered once via ACP `Owed` on the next
+/// hosted prompt.
+pub fn format_board_attached_message(card_title: &str, stage: BoardStage, project_name: &str) -> String {
+    let stage_str = stage.as_str();
+    format!(
+        "<board_attached card=\"{card_title}\" stage=\"{stage_str}\" project=\"{project_name}\" mode=\"attached_no_worktree\">\n\
+         This conversation has been attached to the Meridian Agent Board as a tracked card in column `{stage_str}` under project `{project_name}`.\n\
+         No dedicated git worktree was created: you are continuing directly in this conversation's existing working directory. \
+         Be mindful of concurrent changes if other cards work in the same repository.\n\
+         When Kanban collaboration tools (`board_list_peers`, `board_lock`, `board_request_review`) are available in this session, \
+         you can inspect sibling cards, serialize shared repository operations, and request peer/final-gate reviews.\n\
+         </board_attached>"
+    )
+}
+
+/// If `conversation_id` belongs to an attached (no-worktree) board card whose
+/// one-shot `<board_attached>` context notice has not yet been written (e.g. it
+/// was attached while a previous turn was running), write it now as a frozen
+/// `role = "context"` row at the conversation head and mark
+/// `attached_notified_at`. Must be called while the caller holds the turn lease
+/// (so `head_message_id` cannot race with another turn) and before reading
+/// `active_context`.
+pub async fn flush_pending_attach_context(
+    db: &crate::db::sea::cap::Db,
+    conversation_id: &str,
+    now: i64,
+) -> Result<bool, String> {
+    // pool-read-before-write: fast-path check avoids acquiring an IMMEDIATE
+    // write lock on every native turn when no attach notice is pending; the
+    // write transaction below re-reads and re-checks the card row.
+    let Some(card) = board_task::for_conversation(db, conversation_id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(false);
+    };
+    if card.source != BoardSource::Attached || card.attached_notified_at.is_some() {
+        return Ok(false);
+    }
+    let conv_id = conversation_id.to_owned();
+    let card_id = card.id.clone();
+    let msg_id = uuid::Uuid::new_v4().to_string();
+    db.write(async |tx| {
+        let Some(latest_card) = board_task::get(tx, &card_id).await? else {
+            return Ok::<_, crate::db::sea::DbErr>(false);
+        };
+        if latest_card.source != BoardSource::Attached || latest_card.attached_notified_at.is_some() {
+            return Ok(false);
+        }
+        let Some(conv) = conversation_ops::get(tx, &conv_id).await? else {
+            return Ok(false);
+        };
+        let project_name = project_ops::get(tx, &latest_card.project_id)
+            .await?
+            .map(|p| p.name)
+            .unwrap_or_else(|| latest_card.project_id.clone());
+        let notice = format_board_attached_message(&latest_card.title, latest_card.stage, &project_name);
+        message_ops::append_context(
+            tx,
+            &message_ops::ContextRowInsert {
+                id: &msg_id,
+                conversation_id: &conv_id,
+                content: &notice,
+                turn_id: None,
+                source: ATTACH_CONTEXT_SOURCE,
+                created_at: now,
+            },
+            conv.head_message_id.as_deref(),
+        )
+        .await?;
+        board_task::mark_attached_notified(tx, &card_id, now).await?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
 
 /// Channel matching `commands::board::BOARD_UPDATED_CHANNEL`.
 const BOARD_UPDATED_CHANNEL: &str = "board-updated";
@@ -97,7 +179,22 @@ impl BoardCoordinator {
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("board card `{task_id}` not found"))?;
-        let Some(worktree_path) = task.worktree_path.clone() else {
+        let worktree_path = if let Some(path) = task.worktree_path.clone() {
+            path
+        } else if task.source == BoardSource::Attached
+            && task.worktree_removed_at.is_none()
+            && let Some(conv_id) = task.conversation_id.as_deref()
+        {
+            match crate::workspace::resolve_workspace_dir(&self.services.db, conv_id).await? {
+                Some(dir) => dir.to_string_lossy().into_owned(),
+                None => {
+                    return Err(format!(
+                        "board card `{}` has no working folder; assign a local folder to its project before requesting review",
+                        task.title
+                    ));
+                }
+            }
+        } else {
             return Err(format!(
                 "board card `{}` has no active worktree; start the card before requesting review",
                 task.title

@@ -94,6 +94,7 @@ pub(super) const MIGRATION_NAMES: &[&str] = &[
     "m0022_remote_agent_sessions",
     "m0023_acp_agents",
     "m0024_board_task_reviews",
+    "m0025_board_task_attach",
 ];
 
 struct PgMigration {
