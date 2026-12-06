@@ -278,6 +278,7 @@ pub fn validate_terminal_auth_launch(
 
     // Re-run `child_env::apply_configured` rules against the merged map so
     // `MERIDIAN_*`, `=`, NUL, and case-collision invariants hold identically.
+    // windows-console-allowed: never spawned; throwaway probe for child_env::apply_configured validation
     let mut probe = std::process::Command::new("unused");
     let map: HashMap<String, String> = merged.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     crate::child_env::apply_configured(&mut probe, &map)?;

@@ -254,13 +254,18 @@ impl DockerConnector {
         if let Some(driver) = &self.driver {
             return driver.control(args);
         }
-        let run = Command::new(&self.config.binary)
-            .args(args)
+        let mut cmd = Command::new(&self.config.binary);
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output();
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            // CREATE_NO_WINDOW: without it every docker control call flashes a console.
+            cmd.creation_flags(0x08000000);
+        }
+        let run = cmd.output();
 
         let out = tokio::time::timeout(CONTROL_TIMEOUT, run)
             .await

@@ -694,6 +694,8 @@ async fn send_lark_cli_alert(receive_id: &str, text: &str) {
             "--text",
             text,
         ]);
+        // CREATE_NO_WINDOW: without it every Kanban Lark alert flashes a console.
+        c.creation_flags(0x08000000);
         c
     };
     #[cfg(not(target_os = "windows"))]
