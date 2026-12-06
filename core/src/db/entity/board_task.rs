@@ -9,8 +9,10 @@ use crate::db::types::{EpochMs, checked_text_enum};
 checked_text_enum!(
     /// Where a card came from.
     BoardSource {
-        /// Put on the board by a person — typed into a column.
+        /// Put on the board by a person — typed into a column, owns a dedicated worktree.
         Local = "local",
+        /// An existing conversation attached to the board without creating a worktree.
+        Attached = "attached",
     }
 );
 
@@ -64,6 +66,9 @@ pub struct Model {
     /// When a person removed the worktree. The card stays, and its
     /// conversation may not run again: there is nowhere for it to work.
     pub worktree_removed_at: Option<EpochMs>,
+    /// When the board-attachment system notice was delivered to a hosted ACP
+    /// session (`Some` immediately for native cards, `None` for local cards).
+    pub attached_notified_at: Option<EpochMs>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

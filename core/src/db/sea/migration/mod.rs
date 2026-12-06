@@ -39,6 +39,7 @@ pub mod m0021_drop_tool_categories;
 pub mod m0022_remote_agent_sessions;
 pub mod m0023_acp_agents;
 pub mod m0024_board_task_reviews;
+pub mod m0025_board_task_attach;
 #[cfg(feature = "postgres")]
 pub mod pg;
 #[cfg(feature = "postgres")]
@@ -81,6 +82,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0022RemoteAgentSessions),
             Box::new(M0023AcpAgents),
             Box::new(M0024BoardTaskReviews),
+            Box::new(M0025BoardTaskAttach),
         ]
     }
 }
@@ -151,6 +153,7 @@ pub fn sqlite_statements() -> Vec<String> {
     all.extend(m0022_remote_agent_sessions::sqlite_statements());
     all.extend(m0023_acp_agents::sqlite_statements());
     all.extend(m0024_board_task_reviews::sqlite_statements());
+    all.extend(m0025_board_task_attach::sqlite_statements());
     all
 }
 
@@ -971,6 +974,61 @@ impl MigrationTrait for M0024BoardTaskReviews {
         }
         for statement in m0024_board_task_reviews::sqlite_statements() {
             conn.execute_unprepared(&statement).await?;
+        }
+        Ok(())
+    }
+}
+
+pub struct M0025BoardTaskAttach;
+
+impl MigrationName for M0025BoardTaskAttach {
+    fn name(&self) -> &str {
+        "m0025_board_task_attach"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0025BoardTaskAttach {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        if conn.get_database_backend() != DbBackend::Sqlite {
+            return Err(DbErr::Migration(
+                "m0025_board_task_attach is rendered for SQLite only".into(),
+            ));
+        }
+        let on = conn
+            .query_one_raw(sea_orm::Statement::from_string(
+                DbBackend::Sqlite,
+                "PRAGMA foreign_keys",
+            ))
+            .await?
+            .map(|row| row.try_get_by_index::<i64>(0))
+            .transpose()?
+            .unwrap_or(0);
+        if on != 0 {
+            return Err(DbErr::Migration(
+                "m0025_board_task_attach must run with foreign keys off; dropping board_tasks would cascade into board_task_reviews"
+                    .into(),
+            ));
+        }
+        for statement in m0025_board_task_attach::sqlite_statements() {
+            conn.execute_unprepared(&statement).await?;
+        }
+        let fk_rows = conn
+            .query_all_raw(sea_orm::Statement::from_string(
+                DbBackend::Sqlite,
+                "PRAGMA foreign_key_check(\"board_task_reviews\")",
+            ))
+            .await?;
+        if !fk_rows.is_empty() {
+            return Err(DbErr::Migration(format!(
+                "m0025_board_task_attach left {} broken foreign key(s) in board_task_reviews",
+                fk_rows.len()
+            )));
         }
         Ok(())
     }

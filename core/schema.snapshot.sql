@@ -431,12 +431,6 @@ CREATE UNIQUE INDEX "idx_acp_sessions_agent_session" ON "acp_sessions" ("agent_i
 
 CREATE INDEX "idx_acp_sessions_agent" ON "acp_sessions" ("agent_id" ASC);
 
-CREATE TABLE "board_tasks" ( "id" text NOT NULL PRIMARY KEY, "project_id" text NOT NULL, "conversation_id" text, "source" text NOT NULL, "title" text NOT NULL, "request" text, "stage" text NOT NULL, "position" integer NOT NULL, "agent_kind" text, "worktree_path" text, "created_at" integer NOT NULL, "updated_at" integer NOT NULL, "worktree_removed_at" integer, "acp_agent_id" text, FOREIGN KEY ("project_id") REFERENCES "projects" ("id") ON DELETE CASCADE, FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE SET NULL, FOREIGN KEY ("acp_agent_id") REFERENCES "acp_agents" ("id") ON DELETE SET NULL, CHECK (source IN ('local')), CHECK (stage IN ('backlog', 'running', 'review', 'done')), CHECK (agent_kind IN ('native', 'acp')) );
-
-CREATE INDEX "idx_board_tasks_stage" ON "board_tasks" ("stage" ASC, "position" ASC);
-
-CREATE UNIQUE INDEX "idx_board_tasks_conversation" ON "board_tasks" ("conversation_id" ASC);
-
 CREATE TABLE "background_tasks" ( "id" text NOT NULL PRIMARY KEY, "conversation_id" text NOT NULL, "runner" text NOT NULL, "external_id" text, "spawned_turn_id" text, "spawned_call_id" text, "kind" text NOT NULL, "command" text, "description" text, "cwd" text, "sandbox" text, "state" text NOT NULL, "exit_code" integer, "ended_reason" text, "output_path" text, "output_bytes" integer NOT NULL DEFAULT 0, "output_truncated" integer NOT NULL DEFAULT 0, "started_at" integer NOT NULL, "ended_at" integer, "notified_at" integer, "notified_turn_id" text, FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE CASCADE, CHECK (runner IN ('native', 'acp')), CHECK (kind IN ('command', 'agent')), CHECK (state IN ('running', 'completed', 'failed', 'stopped', 'lost')), CHECK (output_truncated IN (0, 1)) );
 
 CREATE INDEX "idx_background_tasks_conversation" ON "background_tasks" ("conversation_id" ASC, "started_at" ASC);
@@ -450,4 +444,10 @@ CREATE UNIQUE INDEX "idx_board_task_reviews_conversation" ON "board_task_reviews
 CREATE TABLE "board_review_configs" ( "id" text NOT NULL PRIMARY KEY, "project_id" text, "pair_agent_kind" text, "pair_acp_agent_id" text, "pair_model" text, "final_agent_kind" text, "final_acp_agent_id" text, "final_model" text, "lark_notify_enabled" integer NOT NULL DEFAULT 0, "lark_notify_receive_id" text, "lark_notify_after_secs" integer NOT NULL DEFAULT 180, "updated_at" integer NOT NULL, FOREIGN KEY ("project_id") REFERENCES "projects" ("id") ON DELETE CASCADE, FOREIGN KEY ("pair_acp_agent_id") REFERENCES "acp_agents" ("id") ON DELETE SET NULL, FOREIGN KEY ("final_acp_agent_id") REFERENCES "acp_agents" ("id") ON DELETE SET NULL, CHECK ((id = 'global' AND project_id IS NULL) OR (project_id IS NOT NULL AND id = project_id)), CHECK (pair_agent_kind IN ('native', 'acp')), CHECK (final_agent_kind IN ('native', 'acp')), CHECK (lark_notify_enabled IN (0, 1)), CHECK (lark_notify_after_secs >= 0) );
 
 CREATE UNIQUE INDEX "idx_board_review_configs_project" ON "board_review_configs" ("project_id" ASC);
+
+CREATE TABLE "board_tasks" ( "id" text NOT NULL PRIMARY KEY, "project_id" text NOT NULL, "conversation_id" text, "source" text NOT NULL, "title" text NOT NULL, "request" text, "stage" text NOT NULL, "position" integer NOT NULL, "agent_kind" text, "worktree_path" text, "created_at" integer NOT NULL, "updated_at" integer NOT NULL, "worktree_removed_at" integer, "acp_agent_id" text, "attached_notified_at" integer, FOREIGN KEY ("project_id") REFERENCES "projects" ("id") ON DELETE CASCADE, FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE SET NULL, FOREIGN KEY ("acp_agent_id") REFERENCES "acp_agents" ("id") ON DELETE SET NULL, CHECK (source IN ('local', 'attached')), CHECK (stage IN ('backlog', 'running', 'review', 'done')), CHECK (agent_kind IN ('native', 'acp')) );
+
+CREATE INDEX "idx_board_tasks_stage" ON "board_tasks" ("stage" ASC, "position" ASC);
+
+CREATE UNIQUE INDEX "idx_board_tasks_conversation" ON "board_tasks" ("conversation_id" ASC);
 

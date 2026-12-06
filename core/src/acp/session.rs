@@ -1875,6 +1875,10 @@ struct Owed {
     /// sessions keep their own history, so an undelivered result has to ride
     /// the next `session/prompt` and receive its own acknowledgement ledger.
     shell: Option<PendingShellContext>,
+    /// One-shot notice when an existing ACP conversation is attached to the
+    /// agent board without a worktree. Delivered in front of the next prompt
+    /// and settled in `board_tasks.attached_notified_at` once the adapter reads it.
+    board_attached: Option<PendingBoardAttach>,
     /// The agent cannot see the conversation it is answering into.
     ///
     /// Not a ledger like the other two — there is nothing to write down, only
@@ -1891,6 +1895,11 @@ struct Owed {
 
 struct PendingShellContext {
     item_ids: Vec<String>,
+    rendered: String,
+}
+
+struct PendingBoardAttach {
+    task_id: String,
     rendered: String,
 }
 
@@ -2093,6 +2102,9 @@ impl Owed {
         if let Some(shell) = &self.shell {
             parts.push(&shell.rendered);
         }
+        if let Some(attached) = &self.board_attached {
+            parts.push(&attached.rendered);
+        }
         if parts.is_empty() {
             return text.to_string();
         }
@@ -2106,7 +2118,12 @@ impl Owed {
     }
 
     fn is_empty(&self) -> bool {
-        self.turns.is_none() && self.queued.is_none() && self.shell.is_none() && !self.memory_lost && !self.tools_lost
+        self.turns.is_none()
+            && self.queued.is_none()
+            && self.shell.is_none()
+            && self.board_attached.is_none()
+            && !self.memory_lost
+            && !self.tools_lost
     }
 
     /// Write the ledgers down, now that the agent has had them.
@@ -2127,6 +2144,16 @@ impl Owed {
                 .await;
             if let Err(error) = settled {
                 tracing::warn!(error = %error, count, "could not settle ACP shell context");
+            }
+        }
+        if let Some(attached) = self.board_attached {
+            let task_id = attached.task_id;
+            let settled = services
+                .db
+                .write(async |tx| crate::db::sea::ops::board_task::mark_attached_notified(tx, &task_id, now_ms()).await)
+                .await;
+            if let Err(error) = settled {
+                tracing::warn!(error = %error, task_id = %task_id, "could not settle ACP board attachment notice");
             }
         }
         if self.memory_lost
@@ -3395,12 +3422,41 @@ impl AcpSession {
                 .await?,
             queued: crate::agent::queue::owed(services, &self.conversation_id).await,
             shell: self.pending_shell_context(services).await?,
+            board_attached: self.pending_board_attach(services).await?,
             // Read, not taken. A turn can assemble this and then die before a
             // byte leaves; clearing it here would spend the one chance to say
             // it on a prompt nobody received.
             memory_lost: self.shared.memory_lost.lock().is_ok_and(|slot| *slot),
             tools_lost: self.shared.tools_lost.lock().is_ok_and(|slot| *slot),
         })
+    }
+
+    /// Pending one-shot `<board_attached>` notice for an existing ACP
+    /// conversation attached to the agent board without a worktree. Read, not
+    /// taken: only an adapter reply settles `attached_notified_at`.
+    async fn pending_board_attach(&self, services: &Services) -> Result<Option<PendingBoardAttach>, String> {
+        use crate::db::entity::board_task::BoardSource;
+        use crate::db::sea::ops::{board_task, project};
+
+        let Some(card) = board_task::for_conversation(&services.db, &self.conversation_id)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        if card.source != BoardSource::Attached || card.attached_notified_at.is_some() {
+            return Ok(None);
+        }
+        let project_name = project::get(&services.db, &card.project_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|p| p.name)
+            .unwrap_or_else(|| card.project_id.clone());
+        let rendered = crate::board_collab::format_board_attached_message(&card.title, card.stage, &project_name);
+        Ok(Some(PendingBoardAttach {
+            task_id: card.id,
+            rendered,
+        }))
     }
 
     /// Shell results on the active branch that this hosted session has never
@@ -4110,6 +4166,7 @@ mod tests {
                 .unwrap(),
             queued: None,
             shell: None,
+            board_attached: None,
             memory_lost: false,
             tools_lost: false,
         };
@@ -4133,6 +4190,7 @@ mod tests {
                 .unwrap(),
             queued: None,
             shell: None,
+            board_attached: None,
             memory_lost: true,
             tools_lost: false,
         };
@@ -4151,6 +4209,22 @@ mod tests {
             ..Owed::default()
         };
         assert!(!alone.is_empty());
+
+        let attached_only = Owed {
+            board_attached: Some(PendingBoardAttach {
+                task_id: "card-1".into(),
+                rendered: crate::board_collab::format_board_attached_message(
+                    "Quick feature",
+                    crate::db::entity::board_task::BoardStage::Running,
+                    "meridian",
+                ),
+            }),
+            ..Owed::default()
+        };
+        assert!(!attached_only.is_empty());
+        let attached_prompt = attached_only.in_front_of("keep going");
+        assert!(attached_prompt.starts_with("<board_attached "), "{attached_prompt}");
+        assert!(attached_prompt.ends_with("keep going"), "{attached_prompt}");
         assert!(alone.in_front_of("hello").ends_with("\n\nhello"));
 
         let shell = Owed {

@@ -79,13 +79,17 @@ pub async fn configured_dir_in(db: &impl Snapshot, conversation_id: &str) -> Res
         .await
         .map_err(|e| e.to_string())?
     {
-        return match card.worktree_path {
-            Some(worktree) => Ok((Some(PathBuf::from(worktree)), true)),
-            None => Err(format!(
+        if let Some(worktree) = card.worktree_path {
+            return Ok((Some(PathBuf::from(worktree)), true));
+        }
+        if card.worktree_removed_at.is_some() || card.source != crate::db::entity::board_task::BoardSource::Attached {
+            return Err(format!(
                 "this conversation works board card \"{}\", whose worktree was removed; it has nowhere to work",
                 card.title
-            )),
-        };
+            ));
+        }
+        // Attached (no-worktree) cards fall through to the conversation's normal
+        // working-directory resolution (ACP cwd or project path).
     }
 
     if let Some(review) = sea_ops::board_task_review::for_conversation(db, conversation_id)
@@ -95,12 +99,17 @@ pub async fn configured_dir_in(db: &impl Snapshot, conversation_id: &str) -> Res
         let card = sea_ops::board_task::get(db, &review.task_id)
             .await
             .map_err(|e| e.to_string())?;
-        return match card.and_then(|c| c.worktree_path) {
-            Some(_) => Ok((Some(PathBuf::from(review.worktree_path)), true)),
-            None => Err(
+        let still_available = card.as_ref().is_some_and(|c| {
+            c.worktree_path.is_some()
+                || (c.source == crate::db::entity::board_task::BoardSource::Attached && c.worktree_removed_at.is_none())
+        });
+        return if still_available {
+            Ok((Some(PathBuf::from(review.worktree_path)), true))
+        } else {
+            Err(
                 "this review conversation belongs to a board card whose worktree was removed; it has nowhere to work"
                     .into(),
-            ),
+            )
         };
     }
 
@@ -329,6 +338,45 @@ mod tests {
             resolve_workspace_dir(&db, "hosted-plain").await.unwrap(),
             Some(PathBuf::from(project.path())),
             "a hosted conversation that is not a card keeps its session cwd"
+        );
+    }
+
+    /// An attached (no-worktree) board card has `worktree_path = NULL` and
+    /// `worktree_removed_at = NULL`, so it must fall through to the
+    /// conversation's ordinary directory (project path for native, session cwd
+    /// for ACP) instead of being rejected as a removed worktree.
+    #[tokio::test]
+    async fn an_attached_board_card_falls_through_to_its_ordinary_directory() {
+        let db = sea_test_db().await;
+        let project = tempfile::tempdir().unwrap();
+        let acp_cwd = tempfile::tempdir().unwrap();
+        let project_path = project.path().to_string_lossy().replace('\'', "''");
+        let acp_cwd_path = acp_cwd.path().to_string_lossy().replace('\'', "''");
+        execute_for_tests(
+            &db,
+            &format!(
+                "INSERT INTO projects (id, name, path, created_at, updated_at) VALUES ('p', 'P', '{project_path}', 1, 1);
+                 INSERT INTO conversations (id, project_id, agent_kind, created_at, updated_at) VALUES
+                     ('att-native', 'p', NULL, 1, 1),
+                     ('att-acp', 'p', 'acp', 1, 1);
+                 INSERT INTO acp_sessions (conversation_id, cwd, created_at, updated_at) VALUES
+                     ('att-acp', '{acp_cwd_path}', 1, 1);
+                 INSERT INTO board_tasks (id, project_id, conversation_id, source, title, stage, position,
+                                          agent_kind, acp_agent_id, worktree_path, created_at, updated_at, worktree_removed_at)
+                 VALUES ('t-att-n', 'p', 'att-native', 'attached', 'native chat', 'running', 0, 'native', NULL, NULL, 1, 1, NULL),
+                        ('t-att-a', 'p', 'att-acp', 'attached', 'acp chat', 'running', 1, 'acp', 'claude_code', NULL, 1, 1, NULL)"
+            ),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            resolve_workspace_dir(&db, "att-native").await.unwrap(),
+            Some(PathBuf::from(project.path()))
+        );
+        assert_eq!(
+            resolve_workspace_dir(&db, "att-acp").await.unwrap(),
+            Some(PathBuf::from(acp_cwd.path()))
         );
     }
 }

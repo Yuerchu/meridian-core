@@ -23,6 +23,19 @@ pub struct BoardTaskInsert<'a> {
     pub now: EpochMs,
 }
 
+/// An existing conversation attached to the board without creating a worktree.
+pub struct BoardTaskAttachInsert<'a> {
+    pub id: &'a str,
+    pub project_id: &'a str,
+    pub conversation_id: &'a str,
+    pub title: &'a str,
+    pub stage: BoardStage,
+    pub agent_kind: BoardAgentKind,
+    pub acp_agent_id: Option<&'a str>,
+    pub attached_notified_at: Option<EpochMs>,
+    pub now: EpochMs,
+}
+
 /// What starting a card writes: the conversation that works it, which agent
 /// that is, and where it works. The card moves to `running` with it.
 pub struct BoardTaskStartChangeset<'a> {
@@ -76,8 +89,41 @@ pub async fn insert(tx: &WriteTx, row: &BoardTaskInsert<'_>) -> Result<board_tas
         created_at: Set(row.now),
         updated_at: Set(row.now),
         worktree_removed_at: Set(None),
+        attached_notified_at: Set(None),
     };
     board_task::Entity::insert(model).exec_with_returning(tx.conn()?).await
+}
+
+pub async fn insert_attached(tx: &WriteTx, row: &BoardTaskAttachInsert<'_>) -> Result<board_task::Model, DbErr> {
+    let position = next_position(last_position(tx, row.stage, None).await?);
+    let model = board_task::ActiveModel {
+        id: Set(row.id.to_string()),
+        project_id: Set(row.project_id.to_string()),
+        conversation_id: Set(Some(row.conversation_id.to_string())),
+        source: Set(BoardSource::Attached),
+        title: Set(row.title.to_string()),
+        request: Set(None),
+        stage: Set(row.stage),
+        position: Set(position),
+        agent_kind: Set(Some(row.agent_kind)),
+        acp_agent_id: Set(row.acp_agent_id.map(str::to_string)),
+        worktree_path: Set(None),
+        created_at: Set(row.now),
+        updated_at: Set(row.now),
+        worktree_removed_at: Set(None),
+        attached_notified_at: Set(row.attached_notified_at),
+    };
+    board_task::Entity::insert(model).exec_with_returning(tx.conn()?).await
+}
+
+pub async fn mark_attached_notified(tx: &WriteTx, id: &str, now: EpochMs) -> Result<u64, DbErr> {
+    let done = board_task::Entity::update_many()
+        .col_expr(board_task::Column::AttachedNotifiedAt, Expr::value(now))
+        .filter(board_task::Column::Id.eq(id))
+        .filter(board_task::Column::AttachedNotifiedAt.is_null())
+        .exec(tx.conn()?)
+        .await?;
+    Ok(done.rows_affected)
 }
 
 pub async fn get(db: &impl Read, id: &str) -> Result<Option<board_task::Model>, DbErr> {
