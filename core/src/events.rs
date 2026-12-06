@@ -649,6 +649,10 @@ pub enum ChatStreamEvent {
         /// window that joins half way still learns whether there is a question
         /// above this turn or not.
         trigger: crate::turn::TurnTrigger,
+        /// The model writing this row — the same value `begin_assistant` just
+        /// persisted, carried live so the transcript shows the model's avatar
+        /// and keeps grouping consistent before the post-turn reload lands.
+        model_id: Option<String>,
     },
     UserMessage {
         content: String,

@@ -1213,12 +1213,13 @@ impl Shared {
         // single loose end, which is what a steered message needs to hang off.
         let last = self.write_interjections(&turn_id, &last, &interjected).await;
 
+        let model = self.model();
         match begin_assistant(
             &self.services.db,
             &self.conversation_id,
             &turn_id,
             (None, Some(self.provider_label.as_str())),
-            &self.model(),
+            &model,
             Some(&last),
         )
         .await
@@ -1236,6 +1237,7 @@ impl Shared {
                     turn_id: turn_id.clone(),
                     conversation_id: self.conversation_id.clone(),
                     trigger,
+                    model_id: Some(model),
                 });
             }
             // The database is not answering, which the rest of this turn is
@@ -1553,12 +1555,13 @@ impl Shared {
             tracing::warn!(%error, conversation_id = %self.conversation_id, "could not record an unprompted turn");
             return false;
         }
+        let model = self.model();
         let message_id = match begin_assistant(
             &self.services.db,
             &self.conversation_id,
             &turn_id,
             (None, Some(self.provider_label.as_str())),
-            &self.model(),
+            &model,
             Some(&head),
         )
         .await
@@ -1603,6 +1606,7 @@ impl Shared {
             turn_id: turn_id.clone(),
             conversation_id: self.conversation_id.clone(),
             trigger,
+            model_id: Some(model),
         });
         self.watch(turn_id);
         true
@@ -3211,12 +3215,13 @@ impl AcpSession {
             .write_prompt_row(services, &turn_id, text, queued, &context)
             .await?;
 
+        let model = self.shared.model();
         let assistant_message_id = begin_assistant(
             &services.db,
             &self.conversation_id,
             &turn_id,
             (None, Some(self.shared.provider_label.as_str())),
-            &self.shared.model(),
+            &model,
             Some(&user_message_id),
         )
         .await?;
@@ -3246,6 +3251,7 @@ impl AcpSession {
             turn_id: turn_id.clone(),
             conversation_id: self.conversation_id.clone(),
             trigger: crate::turn::TurnTrigger::User,
+            model_id: Some(model),
         });
 
         // Read after the turn record exists, so `asking` can exclude it, and

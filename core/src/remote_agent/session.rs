@@ -642,6 +642,7 @@ impl RemoteAgentSession {
             turn_id,
             conversation_id: self.conversation_id.clone(),
             trigger: TurnTrigger::User,
+            model_id: Some(self.model_label.clone()),
         });
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
