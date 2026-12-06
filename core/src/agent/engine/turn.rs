@@ -712,6 +712,7 @@ async fn run(
             turn_id: turn_id.clone(),
             conversation_id: conversation_id.clone(),
             trigger,
+            model_id: Some(params.model.clone()),
         })?;
 
         let result = {
@@ -3101,6 +3102,11 @@ mod tests {
         assert_eq!(rows.len(), 1, "one assistant row and nothing else");
         assert_eq!(rows[0].content, "here you go");
         assert_eq!(outcome.progress.message_id.as_deref(), Some(rows[0].id.as_str()));
+        assert_eq!(
+            emit.0.lock().unwrap()[0].1["model_id"].as_str(),
+            rows[0].model_id.as_deref(),
+            "message_start must carry the same model_id persisted on the assistant row",
+        );
     }
 
     /// The tool result has to reach the *next* request, or the model answers
