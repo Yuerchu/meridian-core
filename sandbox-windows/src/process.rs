@@ -22,6 +22,7 @@ use windows_sys::Win32::System::Console::STD_ERROR_HANDLE;
 use windows_sys::Win32::System::Console::STD_INPUT_HANDLE;
 use windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE;
 use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
 use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
 use windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT;
@@ -130,7 +131,10 @@ pub unsafe fn create_process_as_user(
     }
     si.lpAttributeList = attrs.as_mut_ptr();
 
-    let creation_flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+    // CREATE_NO_WINDOW: Meridian is a GUI process with no attached console;
+    // without it every sandboxed command (PowerShell, cmd, bash) flashes a
+    // visible console window on Winsta0\Default.
+    let creation_flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
     let ok = CreateProcessAsUserW(
         h_token,
         std::ptr::null(),
