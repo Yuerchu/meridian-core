@@ -459,6 +459,38 @@ pub(super) fn statements(name: &str, set: TableSet) -> Result<Vec<String>, DbErr
             ],
             set,
         ),
+        "m0026_clear_remote_agent_message_source" => raw(
+            vec!["UPDATE messages SET source = NULL WHERE source = 'remote_agent'".into()],
+            set,
+        ),
+        "m0027_fix_remote_agent_tool_calls" => raw(
+            vec![
+                "UPDATE messages \
+                 SET tool_calls = ( \
+                     SELECT jsonb_agg( \
+                         jsonb_build_object( \
+                             'id', elem->>'id', \
+                             'type', 'function', \
+                             'function', jsonb_build_object( \
+                                 'name', elem->>'name', \
+                                 'arguments', COALESCE(elem->>'arguments', '') \
+                             ) \
+                         ) \
+                     )::text \
+                     FROM jsonb_array_elements(messages.tool_calls::jsonb) AS elem \
+                 ) \
+                 WHERE role = 'assistant' \
+                   AND schema_version >= 2 \
+                   AND tool_calls IS NOT NULL \
+                   AND tool_calls LIKE '[%' \
+                   AND EXISTS ( \
+                       SELECT 1 FROM jsonb_array_elements(messages.tool_calls::jsonb) AS elem \
+                       WHERE NOT (elem ? 'function') AND (elem ? 'name') \
+                   )"
+                .into(),
+            ],
+            set,
+        ),
         other => return Err(DbErr::Migration(format!("unknown PostgreSQL migration {other}"))),
     };
     Ok(statements)

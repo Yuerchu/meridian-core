@@ -65,6 +65,10 @@ struct ActiveTurn {
     /// Total tokens reported across rounds in this turn.
     input_tokens: Option<i32>,
     output_tokens: Option<i32>,
+    /// Most recent server error frame received during this turn (Foxline sends
+    /// `error` followed by `completion_done(finish_reason="error")` without a
+    /// message field, so we carry the error text across to `finish_turn`).
+    last_error: Option<String>,
     /// Completed when the turn finishes (race-free oneshot for callers / tests).
     done_tx: oneshot::Sender<Result<(), String>>,
 }
@@ -210,7 +214,7 @@ impl RemoteAgentSession {
             sender_id: None,
             parent_id: None,
             compact_anchor_id: None,
-            source: Some("remote_agent".into()),
+            source: None,
             turn_id: Some(turn_id.clone()),
             tool_outcome: None,
             cache_read_tokens: None,
@@ -241,11 +245,10 @@ impl RemoteAgentSession {
             .await
             .map_err(|e| e.to_string())?;
 
-        let _ = self.services.events.emit_chat(ChatStreamEvent::UserMessage {
-            content: content.to_owned(),
-            message_id: user_msg_id.clone(),
-            conversation_id: self.conversation_id.clone(),
-        });
+        // Do NOT emit `ChatStreamEvent::UserMessage` here: the composer already
+        // appended an optimistic user bubble for this send, and `UserMessage`
+        // is reserved for runner-injected steering/interjections (matching
+        // native chat and `acp/session.rs`).
 
         let append_req_id = uuid::Uuid::new_v4().to_string();
         let complete_req_id = uuid::Uuid::new_v4().to_string();
@@ -267,6 +270,7 @@ impl RemoteAgentSession {
                 parent_id: Some(user_msg_id),
                 input_tokens: None,
                 output_tokens: None,
+                last_error: None,
                 done_tx,
             });
         }
@@ -514,6 +518,10 @@ impl RemoteAgentSession {
                     error = %message,
                     "remote agent server reported error"
                 );
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(turn) = guard.active_turn.as_mut() {
+                    turn.last_error = Some(message);
+                }
             }
             RemoteAgentEvent::ConnectionClosed { reason } => {
                 let (health, stop_msg) = match reason {
@@ -1082,7 +1090,14 @@ impl RemoteAgentSession {
             .map(|r| r.local_message_id.clone())
             .or(turn.parent_id);
 
-        let turn_status = match reason {
+        let had_output = turn.open_round.is_some() || turn.last_completed_round.is_some();
+        let effective_reason = if matches!(reason, ChatStopReason::EndTurn) && turn.last_error.is_some() && !had_output
+        {
+            ChatStopReason::Error
+        } else {
+            reason
+        };
+        let turn_status = match effective_reason {
             ChatStopReason::EndTurn | ChatStopReason::MaxTokens | ChatStopReason::Refusal => {
                 crate::db::models::turn::TurnStatus::Done
             }
@@ -1091,9 +1106,12 @@ impl RemoteAgentSession {
                 crate::db::models::turn::TurnStatus::Failed
             }
         };
+        let effective_error = error_message
+            .or(turn.last_error)
+            .or_else(|| matches!(effective_reason, ChatStopReason::Error).then(|| "Remote agent turn failed.".into()));
         let now = now_ms();
         let tid = turn.turn_id.clone();
-        let err_clone = error_message.clone();
+        let err_clone = effective_error.clone();
         let _ = self
             .services
             .db
@@ -1101,17 +1119,18 @@ impl RemoteAgentSession {
             .await;
 
         let _ = self.services.events.emit_chat(ChatStreamEvent::Stop {
-            reason,
+            reason: effective_reason,
             message_id: last_msg_id,
             turn_id: turn.turn_id,
             conversation_id: self.conversation_id.clone(),
             input_tokens: turn.input_tokens,
             output_tokens: turn.output_tokens,
         });
+        let _ = self.services.events.emit_conversation_updated(&self.conversation_id);
 
         drop(turn.lease);
-        let outcome = match error_message {
-            Some(err) if matches!(reason, ChatStopReason::Error) => Err(err),
+        let outcome = match effective_error {
+            Some(err) if matches!(effective_reason, ChatStopReason::Error) => Err(err),
             _ => Ok(()),
         };
         let _ = turn.done_tx.send(outcome);
@@ -1386,6 +1405,20 @@ mod tests {
         }
 
         let tools = build_exposed_workspace_tools(&services);
+        let captured_events = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        struct CaptureSink(Arc<Mutex<Vec<serde_json::Value>>>);
+        impl crate::events::EventSink for CaptureSink {
+            fn emit(&self, channel: &str, payload: &serde_json::Value) -> Result<(), String> {
+                if channel == "chat-stream" {
+                    self.0.lock().unwrap().push(payload.clone());
+                }
+                Ok(())
+            }
+        }
+        let _sink = services
+            .events
+            .register(Arc::new(CaptureSink(captured_events.clone())), false);
+
         let session = RemoteAgentSession::spawn(
             services.clone(),
             &DummyAdapter,
@@ -1405,6 +1438,18 @@ mod tests {
             .expect("done channel should resolve")
             .expect("turn should succeed");
 
+        // `send_prompt` must not emit `user_message` — the composer already
+        // appends an optimistic bubble, so emitting it duplicates the prompt.
+        {
+            let events = captured_events.lock().unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|ev| ev.get("type").and_then(|v| v.as_str()) == Some("user_message")),
+                "send_prompt must not emit ChatStreamEvent::UserMessage"
+            );
+        }
+
         // Both initial and resumed request_completion must carry the full exposed tool set.
         {
             let reqs = conn.completion_requests.lock().unwrap();
@@ -1421,9 +1466,192 @@ mod tests {
             assert!(results[0].content.contains("hello from workspace"));
         }
 
-        // Transcript persisted user + assistant1 + tool + assistant2.
+        // Transcript persisted user + assistant1 + tool + assistant2, all with valid public `source: None`
+        // and canonical OpenAI `tool_calls` format.
         let persisted = message_ops::list(&services.db, "c1").await.unwrap();
         assert_eq!(persisted.len(), 4);
+        assert!(persisted.iter().all(|m| m.source.is_none()));
+        let parsed_calls = crate::agent::tool_calls::parse_stored_tool_calls(
+            persisted[1].schema_version,
+            persisted[1].tool_calls.as_deref(),
+        )
+        .expect("persisted remote_agent tool_calls must satisfy parse_stored_tool_calls");
+        assert_eq!(parsed_calls.len(), 1);
+        assert_eq!(parsed_calls[0].name, "read_file");
         assert_eq!(persisted[3].content, "File says: hello!");
+    }
+
+    #[tokio::test]
+    async fn server_error_before_completion_done_propagates_to_registry_send_prompt() {
+        struct ErroringConn {
+            tx: mpsc::Sender<RemoteAgentEvent>,
+        }
+        #[async_trait]
+        impl RemoteAgentConnection for ErroringConn {
+            async fn send_user_message(&self, _req: &str, _content: &str) -> Result<(), String> {
+                Ok(())
+            }
+            async fn request_completion(&self, _req: &str, _tools: &[ExposedToolSpec]) -> Result<(), String> {
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(RemoteAgentEvent::Error {
+                            code: Some("permission_denied".into()),
+                            message: "client-side per-request MCP not enabled".into(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(RemoteAgentEvent::TurnFinished {
+                            reason: RemoteTurnFinishReason::Error,
+                            message: None,
+                        })
+                        .await;
+                });
+                Ok(())
+            }
+            async fn send_tool_result(&self, _req: &str, _res: &ClientToolExecutionResult) -> Result<(), String> {
+                Ok(())
+            }
+            async fn send_tool_confirmation(
+                &self,
+                _req: &str,
+                _dec: &RemoteToolConfirmationDecision,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            async fn stop_completion(&self, _req: &str) -> Result<(), String> {
+                Ok(())
+            }
+            async fn close(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        struct ErrorAdapter;
+        #[async_trait]
+        impl RemoteAgentAdapter for ErrorAdapter {
+            fn descriptor(&self) -> RemoteAgentDescriptor {
+                RemoteAgentDescriptor {
+                    id: "err_adapter".into(),
+                    display_name: "ErrAdapter".into(),
+                    auth_kind: RemoteAuthKind::DeviceCode,
+                    base_url: None,
+                }
+            }
+            async fn start_auth(&self, _: &Services) -> Result<RemoteAuthChallenge, String> {
+                unimplemented!()
+            }
+            async fn cancel_auth(&self) -> Result<(), String> {
+                Ok(())
+            }
+            async fn auth_status(&self, _: &Services) -> Result<RemoteAuthStatus, String> {
+                unimplemented!()
+            }
+            async fn disconnect(&self, _: &Services) -> Result<(), String> {
+                Ok(())
+            }
+            async fn list_agents(&self, _: &Services, _: RemoteAgentListQuery) -> Result<RemoteAgentPage, String> {
+                unimplemented!()
+            }
+            async fn list_sessions(
+                &self,
+                _: &Services,
+                _: RemoteSessionListQuery,
+            ) -> Result<RemoteSessionPage, String> {
+                unimplemented!()
+            }
+            async fn create_session(
+                &self,
+                _: &Services,
+                _: RemoteSessionCreateParams,
+            ) -> Result<RemoteSessionCreated, String> {
+                unimplemented!()
+            }
+            async fn fetch_session_meta(&self, _: &Services, id: &str) -> Result<RemoteSessionMeta, String> {
+                Ok(RemoteSessionMeta {
+                    remote_session_id: id.into(),
+                    title: "Err Test".into(),
+                    remote_agent_id: "a1".into(),
+                    remote_agent_name: "Agent".into(),
+                    message_count: 0,
+                    adapter_state_json: None,
+                })
+            }
+            async fn fetch_messages(
+                &self,
+                _: &Services,
+                _: &str,
+                _: i64,
+                _: i64,
+            ) -> Result<Vec<RemoteMessageRecord>, String> {
+                Ok(vec![])
+            }
+            async fn connect(
+                &self,
+                _: &Services,
+                _: &str,
+                _: Vec<ExposedToolSpec>,
+            ) -> Result<(Box<dyn RemoteAgentConnection>, mpsc::Receiver<RemoteAgentEvent>), String> {
+                let (tx, rx) = mpsc::channel(16);
+                Ok((Box::new(ErroringConn { tx }), rx))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let services = crate::services::bare_services(dir.path()).await;
+        services.remote_agents.register(Arc::new(ErrorAdapter));
+        services
+            .db
+            .write(async |tx| {
+                let conv = crate::db::entity::conversation::Model {
+                    id: "c-err".into(),
+                    title: Some("Err".into()),
+                    assistant_id: None,
+                    is_pinned: SqlBool::FALSE,
+                    is_archived: SqlBool::FALSE,
+                    message_count: 0,
+                    created_at: 1,
+                    updated_at: 1,
+                    project_id: None,
+                    thinking_level: None,
+                    fast_mode: SqlBool::FALSE,
+                    mode: None,
+                    head_message_id: None,
+                    accept_edits: SqlBool::FALSE,
+                    parent_conversation_id: None,
+                    spawned_by_message_id: None,
+                    spawned_by_call_id: None,
+                    spawned_turn_id: None,
+                    agent_kind: Some(crate::remote_agent::AGENT_KIND.into()),
+                    agent_provider_id: None,
+                    agent_model_id: None,
+                    logical_model_id: None,
+                    deployment_id: None,
+                };
+                conversation_ops::insert(tx, conv).await?;
+                session_ops::upsert(
+                    tx,
+                    RemoteAgentSessionUpsert {
+                        conversation_id: "c-err".into(),
+                        adapter_kind: "err_adapter".into(),
+                        remote_session_id: "rs-err".into(),
+                        remote_agent_id: "a1".into(),
+                        remote_agent_name: "Agent".into(),
+                        cwd: dir.path().to_string_lossy().into_owned(),
+                        adapter_state_json: None,
+                    },
+                    1,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+
+        let err = services
+            .remote_agents
+            .send_prompt(&services, "c-err", "hello", None)
+            .await
+            .expect_err("registry.send_prompt must await turn completion and return server error");
+        assert!(err.contains("client-side per-request MCP not enabled"), "got: {err}");
     }
 }

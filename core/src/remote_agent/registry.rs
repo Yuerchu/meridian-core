@@ -260,8 +260,11 @@ impl RemoteAgentRegistry {
         turn_id: Option<String>,
     ) -> Result<(), String> {
         let session = self.ensure_connected(services, conversation_id).await?;
-        session.send_prompt(content, turn_id).await?;
-        Ok(())
+        let done_rx = session.send_prompt(content, turn_id).await?;
+        match done_rx.await {
+            Ok(result) => result,
+            Err(_) => Err("Remote agent session closed before turn finished.".into()),
+        }
     }
 
     /// Stop an active turn on `conversation_id`, if any.

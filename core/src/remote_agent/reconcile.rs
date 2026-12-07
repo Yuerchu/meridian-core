@@ -242,20 +242,29 @@ async fn fetch_all_from(
 }
 
 pub(crate) fn serialize_tool_calls_json(tool_calls: &[RemoteToolCall]) -> Option<String> {
-    if tool_calls.is_empty() {
-        return None;
-    }
-    let mapped: Vec<serde_json::Value> = tool_calls
+    let calls: Vec<crate::provider::ToolCall> = tool_calls
         .iter()
-        .map(|tc| {
-            serde_json::json!({
-                "id": tc.id,
-                "name": tc.name,
-                "arguments": tc.arguments,
+        .filter_map(|tc| {
+            let name = tc
+                .client_tool_ref
+                .as_ref()
+                .map(|r| r.original_tool_name.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(tc.name.as_str());
+            if tc.id.is_empty() || name.is_empty() {
+                return None;
+            }
+            Some(crate::provider::ToolCall {
+                id: tc.id.clone(),
+                name: name.to_owned(),
+                arguments: tc.arguments.clone(),
             })
         })
         .collect();
-    serde_json::to_string(&mapped).ok()
+    if calls.is_empty() {
+        return None;
+    }
+    Some(crate::agent::tool_calls::serialize_tool_calls_openai(&calls))
 }
 
 fn build_message_row(conversation_id: &str, record: &RemoteMessageRecord, model_label: &str) -> message::Model {
@@ -283,18 +292,24 @@ fn build_message_row(conversation_id: &str, record: &RemoteMessageRecord, model_
         model_id: (record.role == RemoteMessageRole::Assistant).then(|| model_label.to_owned()),
         input_tokens: None,
         output_tokens: None,
-        tool_calls: serialize_tool_calls_json(&record.tool_calls),
-        tool_call_id: record.tool_call_id.clone(),
+        tool_calls: (record.role == RemoteMessageRole::Assistant)
+            .then(|| serialize_tool_calls_json(&record.tool_calls))
+            .flatten(),
+        tool_call_id: (record.role == RemoteMessageRole::Tool)
+            .then(|| record.tool_call_id.clone())
+            .flatten(),
         sort_order: 0,
         created_at: record.created_at_ms,
-        reasoning_content: record.reasoning.clone(),
+        reasoning_content: (record.role == RemoteMessageRole::Assistant)
+            .then(|| record.reasoning.clone())
+            .flatten(),
         rating: None,
         schema_version: 2,
         is_compact_summary: SqlBool::FALSE,
         sender_id: None,
         parent_id: None,
         compact_anchor_id: None,
-        source: Some("remote_agent".to_owned()),
+        source: None,
         turn_id: None,
         tool_outcome,
         cache_read_tokens: None,
@@ -572,7 +587,9 @@ mod tests {
             .push(msg("r4", 4, RemoteMessageRole::Assistant, "web reply"));
         let (rep3, _) = reconcile_conversation(&services, &adapter, "c1").await.unwrap();
         assert_eq!(rep3.added_messages, 2);
-        assert_eq!(message_ops::list(&services.db, "c1").await.unwrap().len(), 4);
+        let all_msgs = message_ops::list(&services.db, "c1").await.unwrap();
+        assert_eq!(all_msgs.len(), 4);
+        assert!(all_msgs.iter().all(|m| m.source.is_none()));
     }
 
     #[tokio::test]
