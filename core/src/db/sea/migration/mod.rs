@@ -40,6 +40,8 @@ pub mod m0022_remote_agent_sessions;
 pub mod m0023_acp_agents;
 pub mod m0024_board_task_reviews;
 pub mod m0025_board_task_attach;
+pub mod m0026_clear_remote_agent_message_source;
+pub mod m0027_fix_remote_agent_tool_calls;
 #[cfg(feature = "postgres")]
 pub mod pg;
 #[cfg(feature = "postgres")]
@@ -83,6 +85,8 @@ impl MigratorTrait for Migrator {
             Box::new(M0023AcpAgents),
             Box::new(M0024BoardTaskReviews),
             Box::new(M0025BoardTaskAttach),
+            Box::new(M0026ClearRemoteAgentMessageSource),
+            Box::new(M0027FixRemoteAgentToolCalls),
         ]
     }
 }
@@ -154,6 +158,8 @@ pub fn sqlite_statements() -> Vec<String> {
     all.extend(m0023_acp_agents::sqlite_statements());
     all.extend(m0024_board_task_reviews::sqlite_statements());
     all.extend(m0025_board_task_attach::sqlite_statements());
+    all.extend(m0026_clear_remote_agent_message_source::sqlite_statements());
+    all.extend(m0027_fix_remote_agent_tool_calls::sqlite_statements());
     all
 }
 
@@ -1029,6 +1035,62 @@ impl MigrationTrait for M0025BoardTaskAttach {
                 "m0025_board_task_attach left {} broken foreign key(s) in board_task_reviews",
                 fk_rows.len()
             )));
+        }
+        Ok(())
+    }
+}
+
+pub struct M0026ClearRemoteAgentMessageSource;
+
+impl MigrationName for M0026ClearRemoteAgentMessageSource {
+    fn name(&self) -> &str {
+        "m0026_clear_remote_agent_message_source"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0026ClearRemoteAgentMessageSource {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        if conn.get_database_backend() != DbBackend::Sqlite {
+            return Err(DbErr::Migration(
+                "m0026_clear_remote_agent_message_source is rendered for SQLite only".into(),
+            ));
+        }
+        for statement in m0026_clear_remote_agent_message_source::sqlite_statements() {
+            conn.execute_unprepared(&statement).await?;
+        }
+        Ok(())
+    }
+}
+
+pub struct M0027FixRemoteAgentToolCalls;
+
+impl MigrationName for M0027FixRemoteAgentToolCalls {
+    fn name(&self) -> &str {
+        "m0027_fix_remote_agent_tool_calls"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0027FixRemoteAgentToolCalls {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        if conn.get_database_backend() != DbBackend::Sqlite {
+            return Err(DbErr::Migration(
+                "m0027_fix_remote_agent_tool_calls is rendered for SQLite only".into(),
+            ));
+        }
+        for statement in m0027_fix_remote_agent_tool_calls::sqlite_statements() {
+            conn.execute_unprepared(&statement).await?;
         }
         Ok(())
     }
