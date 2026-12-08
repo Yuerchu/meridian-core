@@ -986,7 +986,13 @@ fn truncate_to_tokens(content: &str, counter: &TokenCounter, limit: usize) -> (S
 }
 
 fn hash(content: &str) -> String {
-    format!("{:x}", Sha256::digest(content.as_bytes()))
+    Sha256::digest(content.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut acc, byte| {
+            use std::fmt::Write;
+            let _ = write!(acc, "{byte:02x}");
+            acc
+        })
 }
 
 fn normalise_display_path(path: &str) -> String {

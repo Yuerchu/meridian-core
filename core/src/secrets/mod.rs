@@ -147,7 +147,11 @@ pub fn environment_id_from_path(path: &Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(canonical.as_bytes());
     let digest = hasher.finalize();
-    let hex = format!("{digest:x}");
+    let hex = digest.iter().fold(String::with_capacity(64), |mut acc, byte| {
+        use std::fmt::Write;
+        let _ = write!(acc, "{byte:02x}");
+        acc
+    });
     let short = hex.get(..12).unwrap_or(hex.as_str());
     format!("env-{short}")
 }

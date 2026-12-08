@@ -19,13 +19,13 @@ meridian-core = { path = "../core" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
+toml = "1"
 # `--help` is the whole interface here; hand-rolled argument parsing is exactly
 # the kind of thing that is subtly wrong for a year.
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 # The platform's application data directory, for the `--data-dir` default.
-dirs = "6"
+dirs = "7"
 
 [dev-dependencies]
 # `test_db` is behind a feature rather than `cfg(test)`: this is a different

@@ -67,7 +67,14 @@ pub type PlanReviewStoreResult<T> = Result<T, PlanReviewStoreError>;
 pub fn markdown_sha256(content: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
-    format!("{:x}", hasher.finalize())
+    hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut acc, byte| {
+            use std::fmt::Write;
+            let _ = write!(acc, "{byte:02x}");
+            acc
+        })
 }
 
 fn json_object(value: &str, field: &'static str) -> PlanReviewStoreResult<()> {

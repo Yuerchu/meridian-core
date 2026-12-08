@@ -115,13 +115,13 @@ fn capture_thread(
             .default_input_config()
             .map_err(|e| format!("Cannot read microphone config: {e}"))?;
 
-        let sample_rate = config.sample_rate().0;
+        let sample_rate = config.sample_rate();
         let channels = config.channels() as usize;
         let (samples_tx, samples_rx) = mpsc::channel::<Vec<f32>>();
 
         let stream = device
             .build_input_stream(
-                &config.into(),
+                config.into(),
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
                     // Pre-roll: the device is warm but the user has not started
                     // recording, so this audio is deliberately dropped.
