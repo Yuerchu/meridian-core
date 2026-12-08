@@ -66,14 +66,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Ported from Codex (Apache-2.0)
 keyring = { version = "3.6", default-features = false, features = ["crypto-rust"] }
-age = "0.11"
+age = "0.13"
 anyhow = "1"
-base64 = "0.22"
+base64 = "0.23"
 ring = "0.17"
-sha2 = "0.10"
-hmac = "0.12"
+sha2 = "0.11"
+hmac = "0.13"
 image = { version = "0.25", default-features = false, features = ["png", "gif"] }
-rand = "0.9"
+rand = "0.10"
 regex = "1"
 mime_guess = "2"
 bytes = "1"
@@ -86,12 +86,12 @@ glob = "0.3"
 # rather than a hand-rolled Myers, because blame's correctness rests entirely
 # on the diff's line identity — and a golden test pins the outputs so an
 # upstream algorithm change cannot silently reassign lines. Apache-2.0.
-similar = "2"
+similar = "3"
 # OneBot WebSocket server (desktop only)
 axum = { version = "0.8", features = ["ws"] }
 percent-encoding = "2"
 # Database
-libsqlite3-sys = { version = "0.37", features = ["bundled"] }
+libsqlite3-sys = { version = "0.40", features = ["bundled"] }
 # SeaORM, over sqlx. No
 # `with-bigdecimal`: on SQLite its reader goes through f64, and money is a
 # `Decimal` with its own TEXT mapping in `decimal.rs`.
@@ -108,22 +108,22 @@ sqlx = { version = "0.9", default-features = false, features = ["sqlite"] }
 uuid = { version = "1", features = ["v4", "v5"] }
 os_info = { version = "3", default-features = false }
 chrono = { version = "0.4", features = ["serde"] }
-strum = { version = "0.27", features = ["derive"] }
-dirs = "6"
-tiktoken = "3.5"
+strum = { version = "0.28", features = ["derive"] }
+dirs = "7"
+tiktoken = "5"
 
 # Offline voice input. From 1.13.8 sherpa-onnx-sys downloads the prebuilt
 # libraries for every target itself, Android included, and copies the Android
 # ones into the Tauri project's jniLibs; nothing has to fetch them beforehand.
-sherpa-onnx = { version = "1.13.8", default-features = false, features = ["shared"] }
+sherpa-onnx = { version = "2.0.3", default-features = false, features = ["shared"] }
 tar = "0.4"
-bzip2 = "0.4"
+bzip2 = "0.6"
 
 # Microphone capture, desktop only: Android records inside the WebView.
 [target.'cfg(not(target_os = "android"))'.dependencies]
-cap-std = "3"
-cap-fs-ext = "3"
-cpal = "0.15"
+cap-std = "4"
+cap-fs-ext = "4"
+cpal = "0.18"
 # The Claude Code hook endpoint. All three already arrive under reqwest, so
 # promoting them to direct dependencies adds exactly one crate to the lock file
 # (`httpdate`, for the server's Date header) rather than a router's worth: axum

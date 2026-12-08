@@ -14,7 +14,6 @@ use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{ArrayType, ColumnType, Nullable, ValueType, ValueTypeErr};
 use sea_orm::{ActiveValue, ColIdx, IntoActiveValue, Iterable, QueryResult, TryGetError, TryGetable, Value};
 use serde::{Deserialize, Serialize};
-use strum::IntoEnumIterator;
 
 use crate::db::types::{EpochMs, SqlBool};
 

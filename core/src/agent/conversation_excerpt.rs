@@ -220,7 +220,13 @@ async fn freeze_in(
         out.push(PreparedContextItem {
             id: uuid::Uuid::new_v4().to_string(),
             kind: MessageContextKind::Conversation,
-            content_hash: format!("{:x}", Sha256::digest(content.as_bytes())),
+            content_hash: Sha256::digest(content.as_bytes())
+                .iter()
+                .fold(String::with_capacity(64), |mut acc, byte| {
+                    use std::fmt::Write;
+                    let _ = write!(acc, "{byte:02x}");
+                    acc
+                }),
             byte_count: content.len().min(i32::MAX as usize) as i32,
             line_count: content.lines().count().min(i32::MAX as usize) as i32,
             token_count: token_count.min(i32::MAX as usize) as i32,

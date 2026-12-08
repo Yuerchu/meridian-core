@@ -24,7 +24,7 @@ sea-orm = ["meridian-provider-sdk/sea-orm"]
 [dependencies]
 async-stream = "0.3"
 async-trait = "0.1"
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 eventsource-stream = "0.2"
 futures = { version = "0.3", default-features = false, features = ["std"] }
@@ -37,7 +37,7 @@ reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls-webpki-r
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-strum = { version = "0.27", features = ["derive"] }
+strum = { version = "0.28", features = ["derive"] }
 tokio = { version = "1", features = ["sync", "time", "rt"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4", "v5"] }

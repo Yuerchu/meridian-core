@@ -94,7 +94,12 @@ pub fn verify_runtime(dll_path: &Path) -> Result<(), LiteRtError> {
             }
             digest.update(&buffer[..count]);
         }
-        if format!("{:x}", digest.finalize()) != entry.sha256 {
+        let actual_hex = digest.finalize().iter().fold(String::with_capacity(64), |mut acc, b| {
+            use std::fmt::Write;
+            let _ = write!(acc, "{b:02x}");
+            acc
+        });
+        if actual_hex != entry.sha256 {
             return Err(LiteRtError::RuntimeIntegrity(format!(
                 "{}: SHA-256 mismatch for LiteRT-LM {}",
                 file_path.display(),
