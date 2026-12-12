@@ -107,7 +107,7 @@ pub enum BatchPreviewError {
     #[error("invalid pricing tiers: {0}")]
     InvalidTiers(String),
     #[error(transparent)]
-    Db(#[from] sea_orm::DbErr),
+    Database(#[from] sea_orm::DbErr),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -127,7 +127,7 @@ pub enum BatchApplyError {
     #[error("invalid pricing tiers: {0}")]
     InvalidTiers(String),
     #[error(transparent)]
-    Db(#[from] sea_orm::DbErr),
+    Database(#[from] sea_orm::DbErr),
 }
 
 fn classify_source(
