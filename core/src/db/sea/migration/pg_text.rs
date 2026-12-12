@@ -491,6 +491,13 @@ pub(super) fn statements(name: &str, set: TableSet) -> Result<Vec<String>, DbErr
             ],
             set,
         ),
+        "m0028_model_profile_pricing_source" => raw(
+            vec![
+                "ALTER TABLE model_profiles ADD COLUMN pricing_source TEXT CHECK (pricing_source IN ('manual', 'models_dev'))"
+                    .into(),
+            ],
+            set,
+        ),
         other => return Err(DbErr::Migration(format!("unknown PostgreSQL migration {other}"))),
     };
     Ok(statements)

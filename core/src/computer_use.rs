@@ -447,9 +447,9 @@ mod win {
             }
 
             // Convert BGRA -> RGBA (opaque alpha).
-            for chunk in bgra.chunks_exact_mut(4) {
-                chunk.swap(0, 2);
-                chunk[3] = 255;
+            for pixel in bgra.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+                pixel[3] = 255;
             }
             let orig_w = width as u32;
             let orig_h = height as u32;

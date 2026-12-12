@@ -468,6 +468,7 @@ mod tests {
             icon: None,
             routing_policy: crate::provider::RoutingPolicy::StickyManual,
             is_archived: SqlBool::FALSE,
+            pricing_source: None,
         };
         let config = config_entity::Model {
             id: format!("{model_id}-config"),
@@ -513,6 +514,7 @@ mod tests {
                             cache_ttl: profile.cache_ttl,
                             pricing_tiers: profile.pricing_tiers.clone(),
                             capability_overrides: None,
+                            pricing_source: None,
                             updated_at: 0,
                         },
                     )

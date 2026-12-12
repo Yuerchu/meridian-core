@@ -214,6 +214,7 @@ mod tests {
             icon: None,
             routing_policy: crate::provider::RoutingPolicy::StickyManual,
             is_archived: crate::db::types::SqlBool::FALSE,
+            pricing_source: None,
         }
     }
 
@@ -314,6 +315,7 @@ mod tests {
             cache_ttl: None,
             pricing_tiers: None,
             capability_overrides: None,
+            pricing_source: None,
             updated_at: 7,
         };
         let after = db.write(async |tx| update(tx, "p", changes).await).await.unwrap();
@@ -346,6 +348,7 @@ mod tests {
                     cache_ttl: None,
                     pricing_tiers: None,
                     capability_overrides: None,
+                    pricing_source: None,
                     updated_at: 9,
                 };
                 update(tx, "nope", changes).await

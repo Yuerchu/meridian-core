@@ -1459,6 +1459,7 @@ mod tests {
             icon: None,
             routing_policy: provider::RoutingPolicy::StickyManual,
             is_archived: crate::db::types::SqlBool::FALSE,
+            pricing_source: None,
         };
         let config = crate::db::entity::model_config::Model {
             id: "cfg-claude".into(),

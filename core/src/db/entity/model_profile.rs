@@ -11,9 +11,20 @@
 use sea_orm::ActiveValue::Set;
 use sea_orm::entity::prelude::*;
 
-use crate::db::types::{EpochMs, SqlBool};
+use crate::db::types::{EpochMs, SqlBool, checked_text_enum};
 use crate::decimal::Decimal;
 use crate::provider::{CapabilityDomain, PromptCacheTtl, RoutingPolicy};
+
+checked_text_enum!(
+    /// Who last wrote the four base token prices on a `model_profiles` row.
+    ///
+    /// `None` means unpriced (or a pre-m0028 legacy row whose origin is
+    /// conservatively inferred during batch preview).
+    PricingSource {
+        Manual = "manual",
+        ModelsDev = "models_dev",
+    }
+);
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "model_profiles")]
@@ -41,6 +52,7 @@ pub struct Model {
     pub icon: Option<String>,
     pub routing_policy: RoutingPolicy,
     pub is_archived: SqlBool,
+    pub pricing_source: Option<PricingSource>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -69,6 +81,7 @@ pub struct ModelProfileChangeset {
     pub cache_ttl: Option<PromptCacheTtl>,
     pub pricing_tiers: Option<String>,
     pub capability_overrides: Option<String>,
+    pub pricing_source: Option<PricingSource>,
     pub updated_at: EpochMs,
 }
 
@@ -89,6 +102,7 @@ impl ModelProfileChangeset {
             cache_ttl: Set(self.cache_ttl),
             pricing_tiers: Set(self.pricing_tiers),
             capability_overrides: Set(self.capability_overrides),
+            pricing_source: Set(self.pricing_source),
             updated_at: Set(self.updated_at),
             ..Default::default()
         }
