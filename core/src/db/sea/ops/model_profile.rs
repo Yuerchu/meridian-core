@@ -215,6 +215,8 @@ mod tests {
             routing_policy: crate::provider::RoutingPolicy::StickyManual,
             is_archived: crate::db::types::SqlBool::FALSE,
             pricing_source: None,
+            derived_capabilities: None,
+            capability_source: None,
         }
     }
 
@@ -315,6 +317,8 @@ mod tests {
             cache_ttl: None,
             pricing_tiers: None,
             capability_overrides: None,
+            derived_capabilities: None,
+            capability_source: None,
             pricing_source: None,
             updated_at: 7,
         };
@@ -348,6 +352,8 @@ mod tests {
                     cache_ttl: None,
                     pricing_tiers: None,
                     capability_overrides: None,
+                    derived_capabilities: None,
+                    capability_source: None,
                     pricing_source: None,
                     updated_at: 9,
                 };

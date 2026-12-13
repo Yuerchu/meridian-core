@@ -1,11 +1,10 @@
-//! Writing models.dev prices onto `model_profiles`, plus batch diff preview and
-//! version-guarded selective apply.
+//! Writing models.dev prices, token limits, and derived capabilities onto
+//! `model_profiles`, plus batch diff preview and version-guarded selective
+//! apply.
 //!
-//! The decision and the write have to see the same row, so they share the
-//! caller's transaction: a save landing between "this profile has no prices"
-//! and the update would otherwise be overwritten. The rules about *which* row
-//! may be written silently live in [`crate::provider::models_dev`], beside the
-//! document they were read from.
+//! The decision and the write share the caller's transaction so concurrent
+//! saves cannot be silently overwritten. L3 user `capability_overrides` are
+//! never modified by any operation in this module.
 
 use std::collections::{HashMap, HashSet};
 
@@ -13,14 +12,18 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use tracing::warn;
 
 use crate::agent::pricing::{PriceTier, parse_tiers};
-use crate::db::entity::model_profile::PricingSource;
+use crate::agent::tokenizer::safe_threshold;
+use crate::db::entity::model_profile::{CapabilitySource, PricingSource};
 use crate::db::entity::{model_config, model_profile, provider};
 use crate::db::sea::cap::sealed::Access;
 use crate::db::sea::cap::{Snapshot, WriteTx};
 use crate::db::sea::ops;
 use crate::decimal::Decimal;
 use crate::provider::CapabilityDomain;
-use crate::provider::models_dev::{ModelFacts, ModelsDevSnapshot, SyncReport, catalog_of, may_write};
+use crate::provider::capabilities::ProviderCapabilityOverrides;
+use crate::provider::models_dev::{
+    ModelFacts, ModelsDevSnapshot, SyncReport, catalog_of, may_write, may_write_capabilities,
+};
 use crate::util::now_ms;
 
 /// Where a row's current pricing came from, shown per row in batch preview.
@@ -37,7 +40,19 @@ pub enum PricingSourceStatus {
     RelayOverride,
 }
 
-/// Whether models.dev had a pricing match for this config's provider and model.
+/// Where a row's L2 `derived_capabilities` came from, shown per row in batch preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilitySourceStatus {
+    /// Never populated from `models.dev`.
+    Unset,
+    /// Managed/derived from `models.dev`.
+    ModelsDev,
+    /// Explicitly cleared or marked manual by the user.
+    Manual,
+}
+
+/// Whether models.dev had a match for this config's provider and model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BatchMatchStatus {
@@ -79,11 +94,21 @@ pub struct BatchPricePreviewItem {
     pub profile_updated_at: i64,
     pub config_updated_at: i64,
     pub source_status: PricingSourceStatus,
+    pub capability_source_status: CapabilitySourceStatus,
     pub match_status: BatchMatchStatus,
     pub models_dev_provider_id: Option<String>,
     pub models_dev_model_id: Option<String>,
     pub current_pricing: BatchPricingValues,
     pub proposed_pricing: Option<BatchPricingValues>,
+    pub current_context_window: i32,
+    pub proposed_context_window: Option<i32>,
+    pub current_max_output_tokens: Option<i32>,
+    pub proposed_max_output_tokens: Option<i32>,
+    pub current_derived_capabilities: Option<ProviderCapabilityOverrides>,
+    pub proposed_derived_capabilities: Option<ProviderCapabilityOverrides>,
+    pub has_price_diff: bool,
+    pub has_limit_diff: bool,
+    pub has_capability_diff: bool,
     pub has_diff: bool,
     pub can_apply: bool,
 }
@@ -94,6 +119,9 @@ pub struct BatchPriceApplyItem {
     pub profile_id: String,
     pub expected_profile_updated_at: i64,
     pub expected_config_updated_at: i64,
+    pub apply_prices: bool,
+    pub apply_limits: bool,
+    pub apply_capabilities: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -106,6 +134,8 @@ pub struct BatchPriceApplyReport {
 pub enum BatchPreviewError {
     #[error("invalid pricing tiers: {0}")]
     InvalidTiers(String),
+    #[error("invalid derived capabilities: {0}")]
+    InvalidCapabilities(String),
     #[error(transparent)]
     Database(#[from] sea_orm::DbErr),
 }
@@ -114,18 +144,22 @@ pub enum BatchPreviewError {
 pub enum BatchApplyError {
     #[error("no models were selected")]
     EmptySelection,
+    #[error("nothing was selected to apply for `{0}`")]
+    NothingToApply(String),
     #[error("duplicate model config `{0}` in selection")]
     DuplicateConfig(String),
     #[error("stale preview: {0}")]
     Stale(String),
     #[error("relay pricing override cannot be batch-overwritten for `{0}`")]
     RelayOverride(String),
-    #[error("conflicting models.dev prices selected for shared profile `{0}`")]
+    #[error("conflicting models.dev values selected for shared profile `{0}`")]
     ProfileConflict(String),
-    #[error("no models.dev pricing match for `{0}`")]
+    #[error("no models.dev match for `{0}`")]
     Unmatched(String),
     #[error("invalid pricing tiers: {0}")]
     InvalidTiers(String),
+    #[error("invalid derived capabilities: {0}")]
+    InvalidCapabilities(String),
     #[error(transparent)]
     Database(#[from] sea_orm::DbErr),
 }
@@ -149,8 +183,6 @@ fn classify_source(
         Some(PricingSource::ModelsDev) => PricingSourceStatus::ModelsDev,
         Some(PricingSource::Manual) => PricingSourceStatus::Manual,
         None => {
-            // Legacy pre-m0026 priced row: only attribute to models.dev if its
-            // four base rates still exactly match today's candidate.
             let matches_candidate = candidate.is_some_and(|facts| {
                 profile.input_price == facts.input_price
                     && profile.output_price == facts.output_price
@@ -161,6 +193,20 @@ fn classify_source(
                 PricingSourceStatus::ModelsDev
             } else {
                 PricingSourceStatus::Manual
+            }
+        }
+    }
+}
+
+fn classify_capability_source(profile: &model_profile::Model) -> CapabilitySourceStatus {
+    match profile.capability_source {
+        Some(CapabilitySource::ModelsDev) => CapabilitySourceStatus::ModelsDev,
+        Some(CapabilitySource::Manual) => CapabilitySourceStatus::Manual,
+        None => {
+            if profile.derived_capabilities.is_some() {
+                CapabilitySourceStatus::ModelsDev
+            } else {
+                CapabilitySourceStatus::Unset
             }
         }
     }
@@ -238,22 +284,40 @@ pub async fn preview_batch(
             }
         };
 
+        let current_derived_capabilities = profile
+            .derived_capabilities
+            .as_deref()
+            .map(ProviderCapabilityOverrides::parse)
+            .transpose()
+            .map_err(BatchPreviewError::InvalidCapabilities)?;
+
         let (match_status, candidate) = match catalog_of(provider_row) {
             None => (BatchMatchStatus::UnmatchedProvider, None),
-            Some(catalog_id) => match snapshot.facts(&catalog_id, &provider_row.base_url, &config.model_id) {
+            Some(catalog_id) => match snapshot.facts_any(&catalog_id, &provider_row.base_url, &config.model_id) {
                 Some(facts) => (BatchMatchStatus::Matched, Some(facts)),
                 None => (BatchMatchStatus::UnmatchedModel, None),
             },
         };
 
         let source_status = classify_source(config, profile, candidate);
-        let proposed_pricing = candidate.map(BatchPricingValues::from_facts);
-        let has_diff = proposed_pricing
-            .as_ref()
-            .is_some_and(|proposed| *proposed != current_pricing);
-        let can_apply = match_status == BatchMatchStatus::Matched
-            && source_status != PricingSourceStatus::RelayOverride
-            && has_diff;
+        let capability_source_status = classify_capability_source(profile);
+        let proposed_pricing = candidate
+            .filter(|facts| facts.has_prices())
+            .map(BatchPricingValues::from_facts);
+        let proposed_context_window = candidate.and_then(|facts| facts.context_window);
+        let proposed_max_output_tokens = candidate.and_then(|facts| facts.max_output_tokens);
+        let proposed_derived_capabilities = candidate.and_then(|facts| facts.derived_capabilities.clone());
+
+        let has_price_diff = source_status != PricingSourceStatus::RelayOverride
+            && proposed_pricing
+                .as_ref()
+                .is_some_and(|proposed| *proposed != current_pricing);
+        let has_limit_diff = proposed_context_window.is_some_and(|ctx| ctx != profile.context_window)
+            || (proposed_max_output_tokens.is_some() && proposed_max_output_tokens != profile.max_output_tokens);
+        let has_capability_diff =
+            proposed_derived_capabilities.is_some() && proposed_derived_capabilities != current_derived_capabilities;
+        let has_diff = has_price_diff || has_limit_diff || has_capability_diff;
+        let can_apply = match_status == BatchMatchStatus::Matched && has_diff;
 
         items.push(BatchPricePreviewItem {
             config_id: config.id.clone(),
@@ -266,11 +330,21 @@ pub async fn preview_batch(
             profile_updated_at: profile.updated_at,
             config_updated_at: config.updated_at,
             source_status,
+            capability_source_status,
             match_status,
             models_dev_provider_id: candidate.map(|f| f.provider_id.clone()),
             models_dev_model_id: candidate.map(|f| f.model_id.clone()),
             current_pricing,
             proposed_pricing,
+            current_context_window: profile.context_window,
+            proposed_context_window,
+            current_max_output_tokens: profile.max_output_tokens,
+            proposed_max_output_tokens,
+            current_derived_capabilities,
+            proposed_derived_capabilities,
+            has_price_diff,
+            has_limit_diff,
+            has_capability_diff,
             has_diff,
             can_apply,
         });
@@ -279,8 +353,17 @@ pub async fn preview_batch(
     Ok(items)
 }
 
+struct PendingProfileBatchWrite {
+    profile: model_profile::Model,
+    facts: ModelFacts,
+    apply_prices: bool,
+    apply_limits: bool,
+    apply_capabilities: bool,
+}
+
 /// Applies explicitly selected rows from a verified preview snapshot in one
-/// atomic transaction. Unselected rows are never touched.
+/// atomic transaction. Unselected rows and L3 `capability_overrides` are never
+/// touched.
 pub async fn apply_batch(
     tx: &WriteTx,
     snapshot: &ModelsDevSnapshot,
@@ -291,13 +374,14 @@ pub async fn apply_batch(
     }
 
     let mut seen_configs: HashSet<&str> = HashSet::with_capacity(items.len());
-    // Deduplicate writes per profile while asserting that multiple configs
-    // pointing at the same profile agree on the candidate pricing.
-    let mut writes_by_profile: HashMap<String, (model_profile::Model, ModelFacts)> = HashMap::new();
+    let mut writes_by_profile: HashMap<String, PendingProfileBatchWrite> = HashMap::new();
 
     for item in items {
         if !seen_configs.insert(item.config_id.as_str()) {
             return Err(BatchApplyError::DuplicateConfig(item.config_id.clone()));
+        }
+        if !item.apply_prices && !item.apply_limits && !item.apply_capabilities {
+            return Err(BatchApplyError::NothingToApply(item.config_id.clone()));
         }
 
         let config = model_config::Entity::find_by_id(&item.config_id)
@@ -310,7 +394,7 @@ pub async fn apply_batch(
                 config.model_id
             )));
         }
-        if config.overrides_pricing.get() {
+        if item.apply_prices && config.overrides_pricing.get() {
             return Err(BatchApplyError::RelayOverride(config.model_id));
         }
 
@@ -332,22 +416,43 @@ pub async fn apply_batch(
         let Some(catalog_id) = catalog_of(&provider_row) else {
             return Err(BatchApplyError::Unmatched(config.model_id));
         };
-        let Some(facts) = snapshot.facts(&catalog_id, &provider_row.base_url, &config.model_id) else {
+        let Some(facts) = snapshot.facts_any(&catalog_id, &provider_row.base_url, &config.model_id) else {
             return Err(BatchApplyError::Unmatched(config.model_id));
         };
+        if item.apply_prices && !facts.has_prices() {
+            return Err(BatchApplyError::Unmatched(config.model_id));
+        }
 
-        if let Some((_, existing_facts)) = writes_by_profile.get(&profile.id) {
-            if !existing_facts.same_pricing(facts) {
+        if let Some(existing) = writes_by_profile.get_mut(&profile.id) {
+            if (existing.apply_prices || item.apply_prices) && !existing.facts.same_pricing(facts) {
                 return Err(BatchApplyError::ProfileConflict(profile.name));
             }
+            if (existing.apply_limits || item.apply_limits) && !existing.facts.same_limits(facts) {
+                return Err(BatchApplyError::ProfileConflict(profile.name));
+            }
+            if (existing.apply_capabilities || item.apply_capabilities) && !existing.facts.same_capabilities(facts) {
+                return Err(BatchApplyError::ProfileConflict(profile.name));
+            }
+            existing.apply_prices |= item.apply_prices;
+            existing.apply_limits |= item.apply_limits;
+            existing.apply_capabilities |= item.apply_capabilities;
         } else {
-            writes_by_profile.insert(profile.id.clone(), (profile, facts.clone()));
+            writes_by_profile.insert(
+                profile.id.clone(),
+                PendingProfileBatchWrite {
+                    profile,
+                    facts: facts.clone(),
+                    apply_prices: item.apply_prices,
+                    apply_limits: item.apply_limits,
+                    apply_capabilities: item.apply_capabilities,
+                },
+            );
         }
     }
 
     let applied_profiles = writes_by_profile.len();
-    for (_, (profile, facts)) in writes_by_profile {
-        write_prices_with_tiers(tx, &profile, &facts).await?;
+    for (_, pending) in writes_by_profile {
+        write_batch_profile_update(tx, &pending).await?;
     }
 
     Ok(BatchPriceApplyReport {
@@ -356,11 +461,10 @@ pub async fn apply_batch(
     })
 }
 
-/// Every profile the snapshot can price automatically.
+/// Every profile the snapshot can price or enrich automatically (opt-in sync).
 ///
-/// A profile reached through two providers that disagree is skipped rather
-/// than resolved: the same model on a vendor's API and on a reseller can carry
-/// different rates, and choosing one would bill against a number nobody set.
+/// A profile reached through two providers that disagree is skipped rather than
+/// resolved. Never overwrites manual prices or L3 `capability_overrides`.
 pub async fn apply(tx: &WriteTx, snapshot: &ModelsDevSnapshot) -> Result<SyncReport, sea_orm::DbErr> {
     let providers = provider::Entity::find().all(tx.conn()?).await?;
     let by_id: HashMap<&str, &provider::Model> = providers.iter().map(|row| (row.id.as_str(), row)).collect();
@@ -377,32 +481,37 @@ pub async fn apply(tx: &WriteTx, snapshot: &ModelsDevSnapshot) -> Result<SyncRep
         let Some(configs) = per_profile.get(profile.id.as_str()) else {
             continue;
         };
-        let mut agreed: Option<&ModelFacts> = None;
-        let mut ambiguous = false;
+        let mut agreed_price: Option<&ModelFacts> = None;
+        let mut price_ambiguous = false;
+        let mut agreed_caps: Option<&ModelFacts> = None;
+        let mut caps_ambiguous = false;
+
         for config in configs {
-            if config.overrides_pricing.get() {
-                continue;
-            }
             let Some(row) = by_id.get(config.provider_id.as_str()) else {
                 continue;
             };
             let Some(catalog_id) = catalog_of(row) else {
                 continue;
             };
-            let Some(facts) = snapshot.facts(&catalog_id, &row.base_url, &config.model_id) else {
-                continue;
-            };
-            match agreed {
-                None => agreed = Some(facts),
-                Some(existing) if existing.same_base_prices(facts) => {}
-                Some(_) => {
-                    ambiguous = true;
-                    break;
+            if let Some(facts) = snapshot.facts_any(&catalog_id, &row.base_url, &config.model_id) {
+                if !config.overrides_pricing.get() && facts.has_prices() {
+                    match agreed_price {
+                        None => agreed_price = Some(facts),
+                        Some(existing) if existing.same_base_prices(facts) => {}
+                        Some(_) => price_ambiguous = true,
+                    }
+                }
+                if facts.has_capabilities() {
+                    match agreed_caps {
+                        None => agreed_caps = Some(facts),
+                        Some(existing) if existing.same_capabilities(facts) => {}
+                        Some(_) => caps_ambiguous = true,
+                    }
                 }
             }
         }
 
-        if ambiguous {
+        if price_ambiguous {
             warn!(
                 profile = %profile.name,
                 "models.dev prices disagree across the providers reaching this profile; left alone"
@@ -410,26 +519,31 @@ pub async fn apply(tx: &WriteTx, snapshot: &ModelsDevSnapshot) -> Result<SyncRep
             report.ambiguous += 1;
             continue;
         }
-        let Some(facts) = agreed else {
-            report.unmatched += 1;
-            continue;
+
+        let write_price = agreed_price.filter(|facts| may_write(profile, facts));
+        let write_caps = if caps_ambiguous {
+            None
+        } else {
+            agreed_caps.filter(|facts| may_write_capabilities(profile, facts))
         };
-        if !may_write(profile, facts) {
-            report.kept += 1;
+
+        if write_price.is_none() && write_caps.is_none() {
+            if agreed_price.is_some() || agreed_caps.is_some() {
+                report.kept += 1;
+            } else {
+                report.unmatched += 1;
+            }
             continue;
         }
-        write_prices(tx, profile, facts).await?;
+
+        write_auto_sync(tx, profile, write_price, write_caps).await?;
         report.filled += 1;
     }
     Ok(report)
 }
 
-/// One model, right after its configuration was saved.
-///
-/// `Ok(false)` when nothing was written — the provider is not one models.dev
-/// describes, the model is not in the snapshot, the row overrides pricing, or
-/// the profile already carries prices. That is the ordinary outcome, not a
-/// failure.
+/// One model, right after its configuration was saved (only called when opt-in
+/// auto-sync is enabled).
 pub async fn fill_one(
     tx: &WriteTx,
     snapshot: &ModelsDevSnapshot,
@@ -447,13 +561,10 @@ pub async fn fill_one(
     else {
         return Ok(false);
     };
-    if config.overrides_pricing.get() {
-        return Ok(false);
-    }
     let Some(catalog_id) = catalog_of(&provider_row) else {
         return Ok(false);
     };
-    let Some(facts) = snapshot.facts(&catalog_id, &provider_row.base_url, model_id) else {
+    let Some(facts) = snapshot.facts_any(&catalog_id, &provider_row.base_url, model_id) else {
         return Ok(false);
     };
     let Some(profile) = model_profile::Entity::find_by_id(&config.profile_id)
@@ -462,66 +573,162 @@ pub async fn fill_one(
     else {
         return Ok(false);
     };
-    if !may_write(&profile, facts) {
+
+    let write_price =
+        (!config.overrides_pricing.get() && facts.has_prices() && may_write(&profile, facts)).then_some(facts);
+    let write_caps = may_write_capabilities(&profile, facts).then_some(facts);
+    if write_price.is_none() && write_caps.is_none() {
         return Ok(false);
     }
-    write_prices(tx, &profile, facts).await?;
+
+    write_auto_sync(tx, &profile, write_price, write_caps).await?;
     Ok(true)
 }
 
-/// Every column but the four rates + `pricing_source`, written back verbatim.
-async fn write_prices(tx: &WriteTx, profile: &model_profile::Model, facts: &ModelFacts) -> Result<(), sea_orm::DbErr> {
+async fn write_auto_sync(
+    tx: &WriteTx,
+    profile: &model_profile::Model,
+    price_facts: Option<&ModelFacts>,
+    cap_facts: Option<&ModelFacts>,
+) -> Result<(), sea_orm::DbErr> {
+    let derived_json = match cap_facts {
+        Some(facts) => match facts.derived_capabilities_json() {
+            Ok(json) => json,
+            Err(error) => {
+                warn!(profile = %profile.name, error = %error, "invalid derived capabilities skipped");
+                profile.derived_capabilities.clone()
+            }
+        },
+        None => profile.derived_capabilities.clone(),
+    };
+    let capability_source = if cap_facts.is_some() && derived_json.is_some() {
+        Some(CapabilitySource::ModelsDev)
+    } else {
+        profile.capability_source
+    };
+
+    let (input_price, output_price, cache_read_price, cache_write_price, pricing_source) = match price_facts {
+        Some(facts) => (
+            facts.input_price.clone(),
+            facts.output_price.clone(),
+            facts.cache_read_price.clone(),
+            facts.cache_write_price.clone(),
+            Some(PricingSource::ModelsDev),
+        ),
+        None => (
+            profile.input_price.clone(),
+            profile.output_price.clone(),
+            profile.cache_read_price.clone(),
+            profile.cache_write_price.clone(),
+            profile.pricing_source,
+        ),
+    };
+
     let changeset = model_profile::ModelProfileChangeset {
         name: profile.name.clone(),
         capability_domain: profile.capability_domain,
         context_window: profile.context_window,
         compact_threshold: profile.compact_threshold,
         max_output_tokens: profile.max_output_tokens,
-        input_price: facts.input_price.clone(),
-        output_price: facts.output_price.clone(),
-        cache_read_price: facts.cache_read_price.clone(),
-        cache_write_price: facts.cache_write_price.clone(),
+        input_price,
+        output_price,
+        cache_read_price,
+        cache_write_price,
         cache_write_1h_price: profile.cache_write_1h_price.clone(),
         cache_ttl: profile.cache_ttl,
         pricing_tiers: profile.pricing_tiers.clone(),
         capability_overrides: profile.capability_overrides.clone(),
-        pricing_source: Some(PricingSource::ModelsDev),
+        derived_capabilities: derived_json,
+        capability_source,
+        pricing_source,
         updated_at: now_ms(),
     };
     ops::model_profile::update(tx, &profile.id, changeset).await?;
     Ok(())
 }
 
-/// Writes base rates and long-context tiers from an explicitly approved batch
-/// preview row, tagging `pricing_source = ModelsDev`.
-async fn write_prices_with_tiers(
-    tx: &WriteTx,
-    profile: &model_profile::Model,
-    facts: &ModelFacts,
-) -> Result<(), BatchApplyError> {
-    let pricing_tiers = if facts.pricing_tiers.is_empty() {
-        None
+async fn write_batch_profile_update(tx: &WriteTx, pending: &PendingProfileBatchWrite) -> Result<(), BatchApplyError> {
+    let profile = &pending.profile;
+    let facts = &pending.facts;
+
+    let (input_price, output_price, cache_read_price, cache_write_price, pricing_tiers, pricing_source) =
+        if pending.apply_prices {
+            let tiers = if facts.pricing_tiers.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::to_string(&facts.pricing_tiers)
+                        .map_err(|error| BatchApplyError::InvalidTiers(error.to_string()))?,
+                )
+            };
+            (
+                facts.input_price.clone(),
+                facts.output_price.clone(),
+                facts.cache_read_price.clone(),
+                facts.cache_write_price.clone(),
+                tiers,
+                Some(PricingSource::ModelsDev),
+            )
+        } else {
+            (
+                profile.input_price.clone(),
+                profile.output_price.clone(),
+                profile.cache_read_price.clone(),
+                profile.cache_write_price.clone(),
+                profile.pricing_tiers.clone(),
+                profile.pricing_source,
+            )
+        };
+
+    let (context_window, max_output_tokens, compact_threshold) = if pending.apply_limits {
+        let next_ctx = facts.context_window.unwrap_or(profile.context_window);
+        let next_out = facts.max_output_tokens.or(profile.max_output_tokens);
+        let next_threshold = if next_ctx != profile.context_window {
+            let out_for_calc = next_out.unwrap_or(0).max(0) as usize;
+            safe_threshold(next_ctx.max(1) as usize, out_for_calc).min(i32::MAX as usize) as i32
+        } else {
+            profile.compact_threshold
+        };
+        (next_ctx, next_out, next_threshold)
     } else {
-        Some(
-            serde_json::to_string(&facts.pricing_tiers)
-                .map_err(|error| BatchApplyError::InvalidTiers(error.to_string()))?,
+        (
+            profile.context_window,
+            profile.max_output_tokens,
+            profile.compact_threshold,
         )
     };
+
+    let (derived_capabilities, capability_source) = if pending.apply_capabilities {
+        let json = facts
+            .derived_capabilities_json()
+            .map_err(BatchApplyError::InvalidCapabilities)?;
+        let source = if json.is_some() {
+            Some(CapabilitySource::ModelsDev)
+        } else {
+            profile.capability_source
+        };
+        (json, source)
+    } else {
+        (profile.derived_capabilities.clone(), profile.capability_source)
+    };
+
     let changeset = model_profile::ModelProfileChangeset {
         name: profile.name.clone(),
         capability_domain: profile.capability_domain,
-        context_window: profile.context_window,
-        compact_threshold: profile.compact_threshold,
-        max_output_tokens: profile.max_output_tokens,
-        input_price: facts.input_price.clone(),
-        output_price: facts.output_price.clone(),
-        cache_read_price: facts.cache_read_price.clone(),
-        cache_write_price: facts.cache_write_price.clone(),
+        context_window,
+        compact_threshold,
+        max_output_tokens,
+        input_price,
+        output_price,
+        cache_read_price,
+        cache_write_price,
         cache_write_1h_price: profile.cache_write_1h_price.clone(),
         cache_ttl: profile.cache_ttl,
         pricing_tiers,
         capability_overrides: profile.capability_overrides.clone(),
-        pricing_source: Some(PricingSource::ModelsDev),
+        derived_capabilities,
+        capability_source,
+        pricing_source,
         updated_at: now_ms(),
     };
     ops::model_profile::update(tx, &profile.id, changeset).await?;
@@ -537,15 +744,30 @@ mod tests {
     use crate::db::sea::cap::Db;
     use crate::db::sea::sea_test_db;
     use crate::db::types::SqlBool;
+    use crate::provider::ThinkingStyle;
+    use crate::provider::capabilities::{CapabilityEffort, OverrideField, ProviderCapabilityOverrides};
     use crate::provider::models_dev::{ModelFacts, ModelsDevSnapshot};
     use crate::provider::registry::{ApiFormat, CredentialKind, ProviderType, TransportProfile};
 
     use super::*;
 
+    fn sample_derived() -> ProviderCapabilityOverrides {
+        ProviderCapabilityOverrides {
+            supports_thinking: OverrideField::Set(true),
+            thinking_style: OverrideField::Set(ThinkingStyle::AlwaysOn),
+            supports_thinking_off: OverrideField::Set(false),
+            supported_efforts: OverrideField::Set(vec![CapabilityEffort::Low, CapabilityEffort::High]),
+            supports_temperature: OverrideField::Set(false),
+            supports_top_p: OverrideField::Set(false),
+            ..Default::default()
+        }
+    }
+
     fn facts(input: &str, output: &str) -> ModelFacts {
         ModelFacts {
             provider_id: "anthropic".into(),
             model_id: "claude-sonnet-4".into(),
+            canonical_model_id: Some("anthropic/claude-sonnet-4".into()),
             name: Some("Claude Sonnet 4".into()),
             context_window: Some(200_000),
             max_output_tokens: Some(64_000),
@@ -554,6 +776,7 @@ mod tests {
             cache_read_price: None,
             cache_write_price: None,
             pricing_tiers: Vec::new(),
+            derived_capabilities: None,
         }
     }
 
@@ -593,7 +816,7 @@ mod tests {
             name: format!("profile {id}"),
             context_window: 200_000,
             compact_threshold: 150_000,
-            max_output_tokens: None,
+            max_output_tokens: Some(64_000),
             input_price: input.map(|value| value.parse().unwrap()),
             output_price: output.map(|value| value.parse().unwrap()),
             cache_read_price: None,
@@ -611,6 +834,8 @@ mod tests {
             routing_policy: crate::provider::RoutingPolicy::StickyManual,
             is_archived: SqlBool::FALSE,
             pricing_source: None,
+            derived_capabilities: None,
+            capability_source: None,
         }
     }
 
@@ -780,7 +1005,6 @@ mod tests {
         assert!(filled);
         assert_eq!(read_profile(&db, "prof").await.input_price, Some("3".parse().unwrap()));
 
-        // A profile the person then priced is not touched again.
         db.write(async |tx| {
             ops::model_profile::update(
                 tx,
@@ -790,7 +1014,7 @@ mod tests {
                     capability_domain: crate::provider::CapabilityDomain::Chat,
                     context_window: 200_000,
                     compact_threshold: 150_000,
-                    max_output_tokens: None,
+                    max_output_tokens: Some(64_000),
                     input_price: Some("9".parse().unwrap()),
                     output_price: Some("9".parse().unwrap()),
                     cache_read_price: None,
@@ -799,6 +1023,8 @@ mod tests {
                     cache_ttl: None,
                     pricing_tiers: None,
                     capability_overrides: None,
+                    derived_capabilities: None,
+                    capability_source: None,
                     pricing_source: Some(PricingSource::Manual),
                     updated_at: 1,
                 },
@@ -880,22 +1106,91 @@ mod tests {
         let by_id: HashMap<&str, &BatchPricePreviewItem> = items.iter().map(|i| (i.config_id.as_str(), i)).collect();
         assert_eq!(by_id["c-unpriced"].source_status, PricingSourceStatus::Unpriced);
         assert!(by_id["c-unpriced"].can_apply);
-        assert!(by_id["c-unpriced"].has_diff);
+        assert!(by_id["c-unpriced"].has_price_diff);
 
         assert_eq!(by_id["c-manual"].source_status, PricingSourceStatus::Manual);
         assert!(by_id["c-manual"].can_apply);
 
-        // Even though models.dev price changed from 4/20 to 3/15, pricing_source
-        // accurately remembers this profile was previously written by models.dev!
         assert_eq!(by_id["c-mdev"].source_status, PricingSourceStatus::ModelsDev);
         assert!(by_id["c-mdev"].can_apply);
-        assert!(by_id["c-mdev"].has_diff);
+        assert!(by_id["c-mdev"].has_price_diff);
 
         assert_eq!(by_id["c-relay"].source_status, PricingSourceStatus::RelayOverride);
+        assert!(!by_id["c-relay"].has_price_diff);
         assert!(!by_id["c-relay"].can_apply);
 
-        // Preview must not have mutated any row.
         assert_eq!(read_profile(&db, "prof-unpriced").await.input_price, None);
+    }
+
+    #[tokio::test]
+    async fn batch_apply_writes_limits_and_derived_capabilities_without_touching_l3_overrides() {
+        let db = sea_test_db().await;
+        let mut p1 = profile_row("prof-1", Some("3"), Some("15"));
+        p1.context_window = 200_000;
+        p1.max_output_tokens = None;
+        p1.capability_overrides = Some(r#"{"default_effort":"high"}"#.into());
+        let mut c1 = config_row("c1", "p", "prof-1");
+        c1.overrides_pricing = SqlBool::TRUE;
+
+        seed(&db, vec![provider_row("p")], vec![p1], vec![c1]).await;
+
+        let mut model_facts = facts("3", "15");
+        model_facts.context_window = Some(1_000_000);
+        model_facts.max_output_tokens = Some(128_000);
+        model_facts.derived_capabilities = Some(sample_derived());
+        let mut models = HashMap::new();
+        models.insert("claude-sonnet-4".to_owned(), model_facts);
+        let mut providers = HashMap::new();
+        providers.insert("anthropic".to_owned(), models);
+        let snap = ModelsDevSnapshot::from_facts(providers);
+
+        let preview = db.read(async |tx| preview_batch(tx, &snap, None).await).await.unwrap();
+        assert_eq!(preview.len(), 1);
+        let item = &preview[0];
+        assert!(!item.has_price_diff);
+        assert!(item.has_limit_diff);
+        assert!(item.has_capability_diff);
+        assert!(item.can_apply);
+
+        // Relay pricing row can apply limits + derived capabilities when apply_prices=false.
+        db.write(async |tx| {
+            apply_batch(
+                tx,
+                &snap,
+                &[BatchPriceApplyItem {
+                    config_id: "c1".into(),
+                    profile_id: "prof-1".into(),
+                    expected_profile_updated_at: item.profile_updated_at,
+                    expected_config_updated_at: item.config_updated_at,
+                    apply_prices: false,
+                    apply_limits: true,
+                    apply_capabilities: true,
+                }],
+            )
+            .await
+        })
+        .await
+        .unwrap();
+
+        let after = read_profile(&db, "prof-1").await;
+        assert_eq!(after.context_window, 1_000_000);
+        assert_eq!(after.max_output_tokens, Some(128_000));
+        assert!(after.compact_threshold > 900_000 && after.compact_threshold < 1_000_000);
+        assert_eq!(after.capability_source, Some(CapabilitySource::ModelsDev));
+        assert_eq!(
+            after
+                .derived_capabilities
+                .as_deref()
+                .map(ProviderCapabilityOverrides::parse)
+                .transpose()
+                .unwrap(),
+            Some(sample_derived())
+        );
+        // L3 manual override must survive completely untouched!
+        assert_eq!(
+            after.capability_overrides.as_deref(),
+            Some(r#"{"default_effort":"high"}"#)
+        );
     }
 
     #[tokio::test]
@@ -918,7 +1213,7 @@ mod tests {
         let preview = db.read(async |tx| preview_batch(tx, &snap, None).await).await.unwrap();
         let by_id: HashMap<&str, &BatchPricePreviewItem> = preview.iter().map(|i| (i.config_id.as_str(), i)).collect();
 
-        // Relay override is rejected even if forged in the apply payload.
+        // Relay override with apply_prices=true is rejected.
         let relay_err = db
             .write(async |tx| {
                 apply_batch(
@@ -929,6 +1224,9 @@ mod tests {
                         profile_id: "prof-3".into(),
                         expected_profile_updated_at: by_id["c3"].profile_updated_at,
                         expected_config_updated_at: by_id["c3"].config_updated_at,
+                        apply_prices: true,
+                        apply_limits: false,
+                        apply_capabilities: false,
                     }],
                 )
                 .await
@@ -947,6 +1245,9 @@ mod tests {
                         profile_id: "prof-1".into(),
                         expected_profile_updated_at: 999_999,
                         expected_config_updated_at: by_id["c1"].config_updated_at,
+                        apply_prices: true,
+                        apply_limits: false,
+                        apply_capabilities: false,
                     }],
                 )
                 .await
@@ -966,6 +1267,9 @@ mod tests {
                         profile_id: "prof-1".into(),
                         expected_profile_updated_at: by_id["c1"].profile_updated_at,
                         expected_config_updated_at: by_id["c1"].config_updated_at,
+                        apply_prices: true,
+                        apply_limits: false,
+                        apply_capabilities: false,
                     }],
                 )
                 .await

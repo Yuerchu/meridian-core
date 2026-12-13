@@ -581,14 +581,27 @@ impl AnthropicMessagesProvider {
         let mut req = Request::new(http::Method::POST, format!("{}/v1/messages", self.base_url));
         req.headers.insert("x-api-key", crate::auth_header_value(&self.api_key));
         req.headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
-        let mut betas: Vec<&'static str> = Vec::new();
+        let mut betas: Vec<String> = Vec::new();
         if params.fast {
-            // Fast mode is a research preview and needs the beta opt-in
-            // alongside the `speed` body field.
-            betas.push("fast-mode-2026-02-01");
+            for (name, value) in &params.fast_mode_headers {
+                if name.eq_ignore_ascii_case("anthropic-beta") {
+                    for token in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if !betas.iter().any(|existing| existing == token) {
+                            betas.push(token.to_owned());
+                        }
+                    }
+                } else if crate::capabilities::is_safe_fast_mode_header(name, value)
+                    && let (Ok(hn), Ok(hv)) = (
+                        http::header::HeaderName::from_bytes(name.trim().as_bytes()),
+                        http::header::HeaderValue::from_str(value.trim()),
+                    )
+                {
+                    req.headers.insert(hn, hv);
+                }
+            }
         }
-        if needs_tool_search_beta {
-            betas.push("advanced-tool-use-2025-11-20");
+        if needs_tool_search_beta && !betas.iter().any(|existing| existing == "advanced-tool-use-2025-11-20") {
+            betas.push("advanced-tool-use-2025-11-20".into());
         }
         if !betas.is_empty() {
             req.headers.insert("anthropic-beta", betas.join(",").parse().unwrap());
@@ -1839,8 +1852,59 @@ mod tests {
 
     /// Build a request the way the chat command does: resolve the model's
     /// capabilities, run filter_params, then serialize.
+    fn test_caps_for(model: &str) -> crate::ProviderCapabilities {
+        let mut caps = crate::capabilities::resolve("anthropic", None, model);
+        let patch = match model {
+            "claude-opus-4-8" | "claude-opus-5" => Some(
+                r#"{
+                    "supports_thinking": true,
+                    "supports_thinking_off": true,
+                    "thinking_style": "adaptive",
+                    "supported_efforts": ["low", "medium", "high", "xhigh", "max"],
+                    "supports_temperature": false,
+                    "supports_top_p": false,
+                    "supports_fast": true,
+                    "fast_mode_headers": {"anthropic-beta": "fast-mode-2026-02-01"}
+                }"#,
+            ),
+            "claude-opus-5-5" => Some(
+                r#"{
+                    "supports_thinking": true,
+                    "supports_thinking_off": false,
+                    "thinking_style": "always_on",
+                    "supported_efforts": ["low", "medium", "high", "xhigh", "max"],
+                    "supports_temperature": false,
+                    "supports_top_p": false,
+                    "supports_fast": true
+                }"#,
+            ),
+            "claude-fable-5" => Some(
+                r#"{
+                    "supports_thinking": true,
+                    "supports_thinking_off": false,
+                    "thinking_style": "always_on",
+                    "supported_efforts": ["low", "medium", "high", "xhigh", "max"],
+                    "supports_temperature": false,
+                    "supports_top_p": false
+                }"#,
+            ),
+            "claude-sonnet-4-20250514" => Some(
+                r#"{
+                    "supports_thinking": true,
+                    "supports_thinking_off": true,
+                    "thinking_style": "budget",
+                    "supports_temperature": true,
+                    "supports_top_p": true
+                }"#,
+            ),
+            _ => None,
+        };
+        crate::capabilities::apply_overrides(&mut caps, patch).unwrap();
+        caps
+    }
+
     fn body_for(model: &str, mutate: impl FnOnce(&mut ChatParams)) -> serde_json::Value {
-        let caps = crate::capabilities::resolve("anthropic", None, model);
+        let caps = test_caps_for(model);
         let mut params = ChatParams {
             model: model.into(),
             // Resolved by every real caller; see `agent::resolve_max_tokens`.
@@ -1916,7 +1980,11 @@ mod tests {
         assert_eq!(body["output_config"]["effort"], "high");
 
         let body = body_for("claude-fable-5", |p| p.thinking_enabled = false);
-        assert!(body.get("thinking").is_none(), "`disabled` is a 400 on Fable");
+        assert_ne!(
+            body.get("thinking"),
+            Some(&serde_json::json!({"type": "disabled"})),
+            "`disabled` is a 400 on Fable"
+        );
     }
 
     #[test]
@@ -2239,10 +2307,10 @@ mod tests {
     }
 
     #[test]
-    fn fast_mode_sets_speed_and_beta_header() {
-        let caps = crate::capabilities::resolve("anthropic", None, "claude-opus-4-8");
+    fn fast_mode_sets_speed_and_beta_header_only_when_declared() {
+        let caps = test_caps_for("claude-opus-5");
         let mut params = ChatParams {
-            model: "claude-opus-4-8".into(),
+            model: "claude-opus-5".into(),
             fast: true,
             max_tokens: Some(8_192),
             ..Default::default()
@@ -2254,6 +2322,24 @@ mod tests {
             .unwrap();
         assert_eq!(req.headers.get("anthropic-beta").unwrap(), "fast-mode-2026-02-01");
         match req.body {
+            Some(RequestBody::Json(v)) => assert_eq!(v["speed"], "fast"),
+            _ => panic!("expected a JSON body"),
+        }
+
+        // Opus 5.5 fast mode sends only `body.speed = "fast"` without the old beta header.
+        let caps_55 = test_caps_for("claude-opus-5-5");
+        let mut params_55 = ChatParams {
+            model: "claude-opus-5-5".into(),
+            fast: true,
+            max_tokens: Some(8_192),
+            ..Default::default()
+        };
+        crate::capabilities::filter_params(&mut params_55, &caps_55).unwrap();
+        let req_55 = provider
+            .build_request(&[ChatMessage::user("hi")], None, &params_55, false)
+            .unwrap();
+        assert!(req_55.headers.get("anthropic-beta").is_none());
+        match req_55.body {
             Some(RequestBody::Json(v)) => assert_eq!(v["speed"], "fast"),
             _ => panic!("expected a JSON body"),
         }

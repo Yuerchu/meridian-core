@@ -40,6 +40,16 @@ pub trait OpenAIChatExtension: Send + Sync {
         serialize_openai_messages(messages)
     }
 
+    /// Serialize normalized messages with access to resolved [`ChatParams`]
+    /// (for example `interleaved_reasoning_field` on relays).
+    fn serialize_messages_with_params(
+        &self,
+        messages: &[ChatMessage],
+        params: &ChatParams,
+    ) -> Result<Vec<Value>, ProviderError> {
+        self.serialize_messages(messages, &params.model)
+    }
+
     /// Whether `OpenAISamplingParamsMixin` (`temperature`, `top_p`) should be
     /// applied. DeepSeek chat omits them; standard OpenAI / xAI / Google apply them.
     fn supports_sampling_params(&self) -> bool {
@@ -81,6 +91,14 @@ pub struct StandardOpenAIChatExtension;
 impl OpenAIChatExtension for StandardOpenAIChatExtension {
     fn adapter_name(&self) -> &'static str {
         "OpenAIChatProvider"
+    }
+
+    fn serialize_messages_with_params(
+        &self,
+        messages: &[ChatMessage],
+        params: &ChatParams,
+    ) -> Result<Vec<Value>, ProviderError> {
+        serialize_openai_messages_with_interleaved(messages, params.interleaved_reasoning_field)
     }
 
     fn customize_request(
@@ -248,7 +266,7 @@ impl OpenAIChatProvider {
             ));
         }
 
-        let serialized_messages = self.extension.serialize_messages(messages, &params.model)?;
+        let serialized_messages = self.extension.serialize_messages_with_params(messages, params)?;
         let mut body = OpenAIChatRequestBase::new(
             params.model.clone(),
             serialized_messages,
@@ -308,19 +326,34 @@ pub fn content_value(role: &str, content: &str) -> Result<Value, ProviderError> 
 }
 
 pub fn serialize_openai_messages(messages: &[ChatMessage]) -> Result<Vec<Value>, ProviderError> {
+    serialize_openai_messages_with_interleaved(messages, None)
+}
+
+pub fn serialize_openai_messages_with_interleaved(
+    messages: &[ChatMessage],
+    interleaved: Option<crate::InterleavedReasoningField>,
+) -> Result<Vec<Value>, ProviderError> {
     let mut carry = ToolImageCarryMixin::default();
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
         if m.role != "tool" {
             carry.flush(&mut out);
         }
-        out.push(serialize_openai_message(m, &mut carry)?);
+        out.push(serialize_openai_message_with_interleaved(m, &mut carry, interleaved)?);
     }
     carry.flush(&mut out);
     Ok(out)
 }
 
 pub fn serialize_openai_message(m: &ChatMessage, carry: &mut ToolImageCarryMixin) -> Result<Value, ProviderError> {
+    serialize_openai_message_with_interleaved(m, carry, None)
+}
+
+fn serialize_openai_message_with_interleaved(
+    m: &ChatMessage,
+    carry: &mut ToolImageCarryMixin,
+    interleaved: Option<crate::InterleavedReasoningField>,
+) -> Result<Value, ProviderError> {
     let rendered = crate::render_message(m, crate::SenderRendering::NameField).map_err(ProviderError::Parse)?;
     let content = if m.role == "tool" && m.origin == crate::MessageOrigin::ToolSearchResult {
         Value::String(crate::tool_result_summary_or_content(m))
@@ -333,6 +366,13 @@ pub fn serialize_openai_message(m: &ChatMessage, carry: &mut ToolImageCarryMixin
     let mut msg = serde_json::json!({ "role": m.role, "content": content });
     if let Some(ref name) = rendered.name {
         msg["name"] = serde_json::json!(name);
+    }
+    if interleaved == Some(crate::InterleavedReasoningField::ReasoningContent)
+        && m.role == "assistant"
+        && m.tool_calls.is_some()
+        && let Some(ref rc) = m.reasoning_content
+    {
+        msg["reasoning_content"] = serde_json::json!(rc);
     }
     if let Some(ref tool_calls) = m.tool_calls {
         msg["tool_calls"] = serde_json::json!(

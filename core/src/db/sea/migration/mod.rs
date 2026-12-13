@@ -43,6 +43,7 @@ pub mod m0025_board_task_attach;
 pub mod m0026_clear_remote_agent_message_source;
 pub mod m0027_fix_remote_agent_tool_calls;
 pub mod m0028_model_profile_pricing_source;
+pub mod m0029_model_profile_derived_capabilities;
 #[cfg(feature = "postgres")]
 pub mod pg;
 #[cfg(feature = "postgres")]
@@ -89,6 +90,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0026ClearRemoteAgentMessageSource),
             Box::new(M0027FixRemoteAgentToolCalls),
             Box::new(M0028ModelProfilePricingSource),
+            Box::new(M0029ModelProfileDerivedCapabilities),
         ]
     }
 }
@@ -1120,6 +1122,34 @@ impl MigrationTrait for M0028ModelProfilePricingSource {
             ));
         }
         for statement in m0028_model_profile_pricing_source::sqlite_statements() {
+            conn.execute_unprepared(&statement).await?;
+        }
+        Ok(())
+    }
+}
+
+pub struct M0029ModelProfileDerivedCapabilities;
+
+impl MigrationName for M0029ModelProfileDerivedCapabilities {
+    fn name(&self) -> &str {
+        "m0029_model_profile_derived_capabilities"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0029ModelProfileDerivedCapabilities {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        if conn.get_database_backend() != DbBackend::Sqlite {
+            return Err(DbErr::Migration(
+                "m0029_model_profile_derived_capabilities is rendered for SQLite only".into(),
+            ));
+        }
+        for statement in m0029_model_profile_derived_capabilities::sqlite_statements() {
             conn.execute_unprepared(&statement).await?;
         }
         Ok(())

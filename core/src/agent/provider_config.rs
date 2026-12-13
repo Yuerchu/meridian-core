@@ -544,6 +544,48 @@ pub fn resolve_max_tokens(assistant_override: Option<i32>, model_max_output: usi
     }
 }
 
+/// Single source of truth for resolving effective [`ProviderCapabilities`] for
+/// one `(provider, model)` pair, shared by `resolve_turn_params` and the
+/// Settings UI (`get_provider_capabilities`).
+///
+/// Resolution order:
+/// 1. L1 protocol-level safe default (`registry::get_capabilities`)
+/// 2. Local model metadata (`local_model::apply_capabilities`)
+/// 3. L2 `models.dev` derived capabilities (`model_profiles.derived_capabilities`)
+/// 4. L3 user profile overrides (`model_profiles.capability_overrides`)
+/// 5. L3b deployment overrides (`model_configs.capability_overrides`)
+/// 6. Wire protocol ceiling narrowing (`narrow_to_wire_protocol` + local adapter)
+pub async fn resolve_effective_capabilities(
+    db: &Db,
+    provider_id: Option<&str>,
+    provider_type: &str,
+    api_format: &str,
+    transport_profile: &str,
+    codex_request_shape: bool,
+    model: &str,
+    derived_capabilities: Option<&str>,
+    profile_overrides: Option<&str>,
+    deployment_overrides: Option<&str>,
+) -> Result<(ProviderCapabilities, Option<provider::local_model::ModelInfo>), String> {
+    let mut caps = provider::registry::get_capabilities(provider_type, api_format, transport_profile, model)?;
+    let local_info = provider::local_model::apply_capabilities(db, provider_id, provider_type, &mut caps).await?;
+    provider::capabilities::apply_overrides(&mut caps, derived_capabilities)?;
+    provider::capabilities::apply_overrides(&mut caps, profile_overrides)?;
+    provider::capabilities::apply_overrides(&mut caps, deployment_overrides)?;
+    if local_info.is_some() {
+        provider::local_model::narrow_to_adapter(&mut caps);
+    }
+    provider::capabilities::narrow_to_wire_protocol(
+        provider_type,
+        Some(api_format),
+        Some(transport_profile),
+        codex_request_shape,
+        model,
+        &mut caps,
+    );
+    Ok((caps, local_info))
+}
+
 pub async fn resolve_turn_params(db: &Db, input: TurnParamsResolveRequest<'_>) -> Result<TurnParams, String> {
     let TurnParamsResolveRequest {
         assistant,
@@ -571,23 +613,21 @@ pub async fn resolve_turn_params(db: &Db, input: TurnParamsResolveRequest<'_>) -
         None => None,
     };
 
-    let mut caps = provider::registry::get_capabilities(provider_type, api_format, transport_profile, model)?;
-    let local_info = provider::local_model::apply_capabilities(db, provider_id, provider_type, &mut caps).await?;
-    provider::capabilities::apply_overrides(
-        &mut caps,
+    let (caps, local_info) = resolve_effective_capabilities(
+        db,
+        provider_id,
+        provider_type,
+        api_format,
+        transport_profile,
+        codex_request_shape,
+        model,
+        model_config.as_ref().and_then(|mc| mc.derived_capabilities.as_deref()),
         model_config.as_ref().and_then(|mc| mc.capability_overrides.as_deref()),
-    )?;
-    // After the patch: no per-model correction can hand back a field the
-    // adapter will not put on the wire.
-    if local_info.is_some() {
-        provider::local_model::narrow_to_adapter(&mut caps);
-    }
-    if codex_request_shape {
-        provider::capabilities::narrow_to_codex_shape(&mut caps);
-    }
-    if provider_type == "google" {
-        provider::capabilities::narrow_to_google_wire(Some(api_format), model, &mut caps);
-    }
+        model_config
+            .as_ref()
+            .and_then(|mc| mc.deployment_capability_overrides.as_deref()),
+    )
+    .await?;
 
     let model_window = model_config
         .as_ref()
@@ -803,11 +843,28 @@ mod tests {
     }
 
     async fn resolve_for(db: &Db, model: &str, assistant: &assistant::Model) -> TurnParams {
+        seed(
+            db,
+            provider_row(ProviderType::Openai, "OpenAI", "https://api.openai.com", ApiFormat::Responses),
+            Some(FlatModelConfig {
+                model_id: model,
+                context_window: 200_000,
+                compact_threshold: 160_000,
+                max_output_tokens: Some(64_000),
+                capability_overrides: match model {
+                    "o3" => Some(r#"{"supports_thinking":true,"thinking_style":"effort_only","supported_efforts":["low","medium","high"],"supports_temperature":false,"supports_top_p":false}"#),
+                    "gpt-4o" => Some(r#"{"supports_thinking":false,"supports_temperature":true,"supports_top_p":true}"#),
+                    _ => None,
+                },
+                ..Default::default()
+            }),
+        )
+        .await;
         resolve_turn_params(
             db,
             TurnParamsResolveRequest {
                 assistant: Some(assistant),
-                provider_id: None,
+                provider_id: Some("p1"),
                 provider_type: "openai",
                 api_format: "responses",
                 transport_profile: "standard",
@@ -826,11 +883,42 @@ mod tests {
     #[tokio::test]
     async fn gemini_25_turn_resolution_preserves_budget_and_the_off_capability() {
         let db = sea_test_db().await;
+        seed(
+            &db,
+            provider_row(
+                ProviderType::Google,
+                "Google",
+                "https://generativelanguage.googleapis.com",
+                ApiFormat::GeminiGenerateContent,
+            ),
+            None,
+        )
+        .await;
         for (model, supports_off) in [
             ("gemini-2.5-pro", false),
             ("gemini-2.5-flash", true),
             ("gemini-2.5-flash-lite", true),
         ] {
+            let patch = format!(
+                r#"{{"supports_thinking":true,"thinking_style":"budget","supports_thinking_off":{supports_off}}}"#
+            );
+            db.write(async |tx| {
+                seed_flat(
+                    tx,
+                    &FlatModelConfig {
+                        id: model,
+                        model_id: model,
+                        context_window: 1_048_576,
+                        compact_threshold: 900_000,
+                        max_output_tokens: Some(65_536),
+                        capability_overrides: Some(&patch),
+                        ..Default::default()
+                    },
+                )
+                .await
+            })
+            .await
+            .unwrap();
             for budget in [None, Some(-1), Some(4097)] {
                 let mut assistant = assistant_with(None);
                 assistant.thinking_budget = budget;
@@ -838,7 +926,7 @@ mod tests {
                     &db,
                     TurnParamsResolveRequest {
                         assistant: Some(&assistant),
-                        provider_id: None,
+                        provider_id: Some("p1"),
                         provider_type: "google",
                         api_format: "gemini_generate_content",
                         transport_profile: "standard",
@@ -986,8 +1074,106 @@ mod tests {
         .unwrap();
         assert!(!with_provider.caps.supports_tools);
 
-        // And it is the row that says so, not the catalog.
-        assert!(resolve_for(&db, "gpt-4o", &assistant).await.caps.supports_tools);
+        // Without the row override, L1 protocol safe default still allows tools.
+        assert!(provider::capabilities::resolve("openai", Some("chat_completions"), "gpt-4o").supports_tools);
+    }
+
+    #[tokio::test]
+    async fn capability_resolution_obeys_l1_l2_l3_and_wire_narrowing_order() {
+        let db = sea_test_db().await;
+        let row = provider_row(
+            ProviderType::Anthropic,
+            "Anthropic",
+            "https://api.anthropic.com",
+            ApiFormat::ChatCompletions,
+        );
+        seed(&db, row, None).await;
+        let profile = crate::db::entity::model_profile::Model {
+            id: "prof-opus55".into(),
+            name: "Claude Opus 5.5".into(),
+            context_window: 1_000_000,
+            compact_threshold: 900_000,
+            max_output_tokens: Some(128_000),
+            input_price: None,
+            output_price: None,
+            cache_read_price: None,
+            cache_write_price: None,
+            cache_write_1h_price: None,
+            cache_ttl: None,
+            pricing_tiers: None,
+            // L2 derived from models.dev: AlwaysOn, supports_fast=true, no temperature
+            derived_capabilities: Some(
+                r#"{"supports_thinking":true,"thinking_style":"always_on","supports_thinking_off":false,"supported_efforts":["low","medium","high","xhigh","max"],"supports_temperature":false,"supports_fast":true}"#
+                    .into(),
+            ),
+            capability_source: Some(crate::db::entity::model_profile::CapabilitySource::ModelsDev),
+            // L3 manual override: user restricts default_effort to high and disables fast
+            capability_overrides: Some(r#"{"default_effort":"high","supports_fast":false}"#.into()),
+            created_at: 0,
+            updated_at: 0,
+            canonical_id: Some("anthropic/claude-opus-5-5".into()),
+            capability_domain: provider::CapabilityDomain::Chat,
+            family: Some("anthropic-claude".into()),
+            icon: None,
+            routing_policy: provider::RoutingPolicy::StickyManual,
+            is_archived: crate::db::types::SqlBool::FALSE,
+            pricing_source: None,
+        };
+        let config = crate::db::entity::model_config::Model {
+            id: "cfg-opus55".into(),
+            provider_id: "p1".into(),
+            model_id: "claude-opus-5-5".into(),
+            profile_id: "prof-opus55".into(),
+            overrides_pricing: crate::db::types::SqlBool::FALSE,
+            input_price: None,
+            output_price: None,
+            cache_read_price: None,
+            cache_write_price: None,
+            cache_write_1h_price: None,
+            pricing_tiers: None,
+            server_tools: None,
+            server_tool_price: None,
+            created_at: 0,
+            updated_at: 0,
+            protocol_override: None,
+            is_enabled: crate::db::types::SqlBool::TRUE,
+            priority: 0,
+            capability_overrides: None,
+        };
+        db.write(async |tx| {
+            crate::db::sea::ops::model_profile::insert(tx, profile).await?;
+            crate::db::sea::ops::model_config::upsert(tx, config).await
+        })
+        .await
+        .unwrap();
+
+        let assistant = assistant_with(Some(0.7));
+        let turn = resolve_turn_params(
+            &db,
+            TurnParamsResolveRequest {
+                assistant: Some(&assistant),
+                provider_id: Some("p1"),
+                provider_type: "anthropic",
+                api_format: "chat_completions",
+                transport_profile: "standard",
+                codex_request_shape: false,
+                codex_request_kind: provider::codex_metadata::CodexRequestKind::Turn,
+                codex_thread_source: provider::codex_metadata::CodexThreadSource::User,
+                model: "claude-opus-5-5",
+                thinking_level: Some("off"),
+                fast: true,
+            },
+        )
+        .await
+        .unwrap();
+        // L2 sets AlwaysOn & supports_thinking_off=false => requesting "off" keeps thinking on without sending disabled.
+        assert_eq!(turn.params.thinking_style, provider::ThinkingStyle::AlwaysOn);
+        assert!(turn.params.thinking_enabled);
+        assert!(!turn.params.supports_thinking_off);
+        assert_eq!(turn.params.temperature, None);
+        // L3 manual override wins over L2: default_effort=high and supports_fast=false.
+        assert_eq!(turn.params.thinking_effort.as_deref(), Some("high"));
+        assert!(!turn.params.fast);
     }
 
     /// The stored list outlives what it names. Moving a model from the Responses
@@ -1358,7 +1544,9 @@ mod tests {
             context_window: 500_000,
             compact_threshold: 400_000,
             max_output_tokens: None,
+            derived_capabilities: None,
             capability_overrides: None,
+            deployment_capability_overrides: None,
             input_price: Some(decimal("2")),
             output_price: Some(decimal("6")),
             cache_read_price: None,
@@ -1442,7 +1630,7 @@ mod tests {
             name: "Claude Sonnet 4.6".into(),
             context_window: 200_000,
             compact_threshold: 160_000,
-            max_output_tokens: None,
+            max_output_tokens: Some(64_000),
             input_price: None,
             output_price: None,
             cache_read_price: None,
@@ -1460,6 +1648,8 @@ mod tests {
             routing_policy: provider::RoutingPolicy::StickyManual,
             is_archived: crate::db::types::SqlBool::FALSE,
             pricing_source: None,
+            derived_capabilities: None,
+            capability_source: None,
         };
         let config = crate::db::entity::model_config::Model {
             id: "cfg-claude".into(),
@@ -1555,26 +1745,45 @@ mod tests {
                 context_window: 128_000,
                 compact_threshold: 0,
                 max_output_tokens: Some(16_000),
+                capability_overrides: Some(r#"{"deferred_tool_mode":"responses_client_search"}"#),
                 server_tools: Some(r#"["web_search"]"#),
                 ..Default::default()
             }),
         )
         .await;
+        db.write(async |tx| {
+            seed_flat(
+                tx,
+                &FlatModelConfig {
+                    id: "mc-no-search",
+                    model_id: "deepseek-v4-flash-plain",
+                    context_window: 128_000,
+                    compact_threshold: 0,
+                    max_output_tokens: Some(16_000),
+                    capability_overrides: Some(r#"{"deferred_tool_mode":"responses_client_search"}"#),
+                    server_tools: None,
+                    ..Default::default()
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
         let assistant = assistant_with(None);
 
-        // Without server_tools (unconfigured provider_id): native ResponsesClientSearch is active.
+        // Without server_tools: native ResponsesClientSearch is active.
         let native = resolve_turn_params(
             &db,
             TurnParamsResolveRequest {
                 assistant: Some(&assistant),
-                provider_id: None,
+                provider_id: Some("p1"),
                 provider_type: "deepseek",
                 api_format: "responses",
                 transport_profile: "standard",
                 codex_request_shape: false,
                 codex_request_kind: provider::codex_metadata::CodexRequestKind::Turn,
                 codex_thread_source: provider::codex_metadata::CodexThreadSource::User,
-                model: "deepseek-v4-flash",
+                model: "deepseek-v4-flash-plain",
                 thinking_level: None,
                 fast: false,
             },

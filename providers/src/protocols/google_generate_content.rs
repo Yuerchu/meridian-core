@@ -1057,7 +1057,24 @@ mod tests {
     use crate::state::{GoogleThoughtSignature, ProviderState, ProviderStatePayload, ProviderStateProducer};
 
     fn resolved_params(model: &str, budget: Option<i32>, level: Option<&str>) -> ChatParams {
-        let caps = capabilities::resolve("google", Some("gemini_generate_content"), model);
+        let mut caps = capabilities::resolve("google", Some("gemini_generate_content"), model);
+        let patch = if model.starts_with("gemini-2.5-pro") {
+            Some(
+                r#"{"supports_thinking":true,"thinking_style":"budget","supports_thinking_off":false,"supports_temperature":true,"supports_top_p":true}"#,
+            )
+        } else if model.starts_with("gemini-2.5-flash") {
+            Some(
+                r#"{"supports_thinking":true,"thinking_style":"budget","supports_thinking_off":true,"supports_temperature":true,"supports_top_p":true}"#,
+            )
+        } else if model.starts_with("gemini-3") {
+            Some(
+                r#"{"supports_thinking":true,"thinking_style":"effort_only","supports_thinking_off":false,"supported_efforts":["low","medium","high"],"default_effort":"medium"}"#,
+            )
+        } else {
+            None
+        };
+        capabilities::apply_overrides(&mut caps, patch).unwrap();
+        capabilities::narrow_to_wire_protocol("google", Some("gemini_generate_content"), None, false, model, &mut caps);
         let (thinking_enabled, thinking_budget, thinking_effort) =
             capabilities::resolve_thinking(true, budget, level).unwrap();
         let mut params = ChatParams {

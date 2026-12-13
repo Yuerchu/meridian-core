@@ -55,7 +55,10 @@ impl OpenAIChatExtension for DeepSeekChatExtension {
         body: &mut Map<String, Value>,
         _headers: &mut http::HeaderMap,
     ) -> Result<(), ProviderError> {
-        if !params.thinking_enabled {
+        if !params.thinking_enabled
+            && params.thinking_style == crate::ThinkingStyle::ToggleOff
+            && params.supports_thinking_off
+        {
             let thinking = serde_json::to_value(DeepSeekThinkingRequest { kind: "disabled" })
                 .map_err(|e| ProviderError::Parse(e.to_string()))?;
             body.insert("thinking".into(), thinking);
@@ -124,6 +127,8 @@ mod tests {
         let params = ChatParams {
             model: "deepseek-reasoner".into(),
             thinking_enabled: false,
+            thinking_style: crate::ThinkingStyle::ToggleOff,
+            supports_thinking_off: true,
             temperature: Some(0.7),
             top_p: Some(0.9),
             max_tokens: Some(4096),
