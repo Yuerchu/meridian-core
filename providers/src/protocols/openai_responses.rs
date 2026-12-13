@@ -2316,7 +2316,10 @@ mod tests {
 
     #[test]
     fn reasoning_effort_is_nested_and_verbosity_defaults_from_catalog() {
-        let body = body_for("gpt-5.6-sol", |p| p.thinking_effort = Some("max".into()));
+        let body = body_for("gpt-5.6-sol", |p| {
+            p.thinking_enabled = true;
+            p.thinking_effort = Some("max".into());
+        });
         assert_eq!(body["reasoning"]["effort"], "max");
         assert_eq!(body["text"]["verbosity"], "low", "catalog default applies when unset");
     }
@@ -3359,7 +3362,10 @@ mod tests {
     /// the `reasoning_summary_text.delta` events never arrive.
     #[test]
     fn asking_for_effort_asks_for_the_summary_too() {
-        let body = body_for("gpt-5.6-sol", |p| p.thinking_effort = Some("max".into()));
+        let body = body_for("gpt-5.6-sol", |p| {
+            p.thinking_enabled = true;
+            p.thinking_effort = Some("max".into());
+        });
         assert_eq!(body["reasoning"]["summary"], "auto");
         let body = body_for("gpt-5.6-sol", |p| p.thinking_effort = None);
         assert!(body.get("reasoning").is_none(), "no effort, no reasoning object");

@@ -76,6 +76,11 @@ pub enum ProviderStatePayload {
         /// preventing cross-provider replay when two providers serve the same
         /// model name. `None` on legacy rows written before this existed.
         provider_id: Option<String>,
+        /// Canonical SHA-256 hex digest of the wire prefix (`system`, `tools`,
+        /// and preceding `messages`, excluding `cache_control`) under which this
+        /// turn's blocks were produced. `None` on legacy rows written before
+        /// digest tracking existed.
+        prefix_digest: Option<String>,
     },
     /// Reasoning items alone, from before an assistant message's phase had
     /// anywhere to live. Still read for rows written then; nothing writes it
@@ -259,6 +264,8 @@ struct StoredAnthropicContentBlocksPayload {
     blocks: Vec<StoredAnthropicContentBlock>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix_digest: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -387,6 +394,7 @@ pub enum ProviderStateUpdate {
         position: usize,
         block_json: String,
         provider_id: Option<String>,
+        prefix_digest: Option<String>,
     },
     /// A whole reasoning item, not a delta — the Responses API sends it complete
     /// on `response.output_item.done`, so there is nothing to accumulate.
@@ -493,6 +501,7 @@ impl ProviderState {
             ProviderStatePayload::AnthropicContentBlocks {
                 blocks,
                 provider_id: stored_provider,
+                ..
             } => {
                 if let (Some(stored), Some(current)) = (stored_provider.as_deref(), provider_id)
                     && stored != current
@@ -505,6 +514,77 @@ impl ProviderState {
         }
     }
 
+    /// Canonical prefix digest stored alongside Anthropic content blocks, if
+    /// present and matching `(model, provider_id)`.
+    pub fn anthropic_prefix_digest(&self, model: &str, provider_id: Option<&str>) -> Option<&str> {
+        if self.producer.vendor != "anthropic" || self.producer.protocol != "messages" || self.producer.model != model {
+            return None;
+        }
+        match &self.payload {
+            ProviderStatePayload::AnthropicContentBlocks {
+                provider_id: stored_provider,
+                prefix_digest,
+                ..
+            } => {
+                if let (Some(stored), Some(current)) = (stored_provider.as_deref(), provider_id)
+                    && stored != current
+                {
+                    return None;
+                }
+                prefix_digest.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a raw Anthropic content block JSON object is a prefix-bound
+    /// thinking block (`thinking` or `redacted_thinking`).
+    pub fn is_anthropic_thinking_block_json(block_json: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(block_json)
+            .ok()
+            .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string))
+            .is_some_and(|t| matches!(t.as_str(), "thinking" | "redacted_thinking"))
+    }
+
+    /// Return a copy of this state with Anthropic `thinking` and
+    /// `redacted_thinking` blocks removed, or `None` if nothing remains (or
+    /// for legacy `AnthropicThinkingSignature`). Non-Anthropic states are
+    /// returned unchanged.
+    ///
+    /// Used after the user explicitly confirms a prefix-breaking configuration
+    /// change (e.g. editing System Prompt or toggling tools): the persisted
+    /// `reasoning_content` column keeps the human-readable thinking in the UI,
+    /// while the wire blocks bound to the old prefix are dropped so the next
+    /// GA Anthropic request does not fail with HTTP 400.
+    pub fn strip_anthropic_thinking(&self) -> Option<Self> {
+        match &self.payload {
+            ProviderStatePayload::AnthropicThinkingSignature { .. } => None,
+            ProviderStatePayload::AnthropicContentBlocks {
+                blocks, provider_id, ..
+            } => {
+                let remaining: Vec<AnthropicContentBlock> = blocks
+                    .iter()
+                    .filter(|block| !Self::is_anthropic_thinking_block_json(&block.block_json))
+                    .cloned()
+                    .collect();
+                if remaining.is_empty() {
+                    None
+                } else {
+                    Some(Self {
+                        version: self.version,
+                        producer: self.producer.clone(),
+                        payload: ProviderStatePayload::AnthropicContentBlocks {
+                            blocks: remaining,
+                            provider_id: provider_id.clone(),
+                            prefix_digest: None,
+                        },
+                    })
+                }
+            }
+            _ => Some(self.clone()),
+        }
+    }
+
     /// Whether this state carries cryptographically prefix-bound thinking
     /// blocks (Anthropic `thinking` / `redacted_thinking` or legacy thinking
     /// signatures). Mutating any message ahead of such a row breaks prefix
@@ -512,14 +592,34 @@ impl ProviderState {
     pub fn has_prefix_bound_thinking(&self) -> bool {
         match &self.payload {
             ProviderStatePayload::AnthropicThinkingSignature { .. } => true,
-            ProviderStatePayload::AnthropicContentBlocks { blocks, .. } => blocks.iter().any(|block| {
-                serde_json::from_str::<serde_json::Value>(&block.block_json)
-                    .ok()
-                    .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string))
-                    .is_some_and(|t| matches!(t.as_str(), "thinking" | "redacted_thinking"))
-            }),
+            ProviderStatePayload::AnthropicContentBlocks { blocks, .. } => blocks
+                .iter()
+                .any(|block| Self::is_anthropic_thinking_block_json(&block.block_json)),
             _ => false,
         }
+    }
+
+    /// Whether this state carries Anthropic prefix-bound thinking matching an
+    /// optional `(provider_id, model_id)` filter.
+    pub fn matches_anthropic_thinking_scope(&self, provider_id: Option<&str>, model_id: Option<&str>) -> bool {
+        if !self.has_prefix_bound_thinking() {
+            return false;
+        }
+        if let Some(model) = model_id
+            && self.producer.model != model
+        {
+            return false;
+        }
+        if let Some(target_provider) = provider_id {
+            match &self.payload {
+                ProviderStatePayload::AnthropicContentBlocks {
+                    provider_id: Some(stored_provider),
+                    ..
+                } if stored_provider != target_provider => return false,
+                _ => {}
+            }
+        }
+        true
     }
 
     pub fn google_signatures_for(&self, protocol: &str, model: &str) -> Option<&[GoogleThoughtSignature]> {
@@ -680,7 +780,11 @@ impl ProviderState {
                     return Err("Anthropic thinking signature is empty".into());
                 }
             }
-            ProviderStatePayload::AnthropicContentBlocks { blocks, provider_id } => {
+            ProviderStatePayload::AnthropicContentBlocks {
+                blocks,
+                provider_id,
+                prefix_digest,
+            } => {
                 if self.producer.vendor != "anthropic" || self.producer.protocol != "messages" {
                     return Err("Anthropic content blocks have the wrong producer".into());
                 }
@@ -689,6 +793,9 @@ impl ProviderState {
                 }
                 if provider_id.as_deref().is_some_and(str::is_empty) {
                     return Err("Anthropic content blocks provider_id is empty".into());
+                }
+                if prefix_digest.as_deref().is_some_and(str::is_empty) {
+                    return Err("Anthropic content blocks prefix_digest is empty".into());
                 }
             }
             ProviderStatePayload::CodexReasoning { items } => {
@@ -792,22 +899,25 @@ impl From<&ProviderState> for StoredProviderStateV1 {
                     },
                 }
             }
-            ProviderStatePayload::AnthropicContentBlocks { blocks, provider_id } => {
-                StoredProviderStateV1::AnthropicContentBlocks {
-                    version: state.version,
-                    producer: producer(),
-                    payload: StoredAnthropicContentBlocksPayload {
-                        blocks: blocks
-                            .iter()
-                            .map(|block| StoredAnthropicContentBlock {
-                                position: block.position,
-                                block_json: block.block_json.clone(),
-                            })
-                            .collect(),
-                        provider_id: provider_id.clone(),
-                    },
-                }
-            }
+            ProviderStatePayload::AnthropicContentBlocks {
+                blocks,
+                provider_id,
+                prefix_digest,
+            } => StoredProviderStateV1::AnthropicContentBlocks {
+                version: state.version,
+                producer: producer(),
+                payload: StoredAnthropicContentBlocksPayload {
+                    blocks: blocks
+                        .iter()
+                        .map(|block| StoredAnthropicContentBlock {
+                            position: block.position,
+                            block_json: block.block_json.clone(),
+                        })
+                        .collect(),
+                    provider_id: provider_id.clone(),
+                    prefix_digest: prefix_digest.clone(),
+                },
+            },
             ProviderStatePayload::CodexReasoning { items } => StoredProviderStateV1::CodexReasoning {
                 version: state.version,
                 producer: producer(),
@@ -933,6 +1043,7 @@ impl From<StoredProviderStateV1> for ProviderState {
                         })
                         .collect(),
                     provider_id: payload.provider_id,
+                    prefix_digest: payload.prefix_digest,
                 },
             ),
             StoredProviderStateV1::CodexReasoning {
@@ -1032,6 +1143,7 @@ impl ProviderStateAccumulator {
                 position,
                 block_json,
                 provider_id,
+                prefix_digest,
             } => {
                 if block_json.is_empty() {
                     return Ok(());
@@ -1049,6 +1161,7 @@ impl ProviderStateAccumulator {
                             payload: ProviderStatePayload::AnthropicContentBlocks {
                                 blocks: vec![arriving],
                                 provider_id,
+                                prefix_digest,
                             },
                         });
                     }
@@ -1058,6 +1171,7 @@ impl ProviderStateAccumulator {
                             ProviderStatePayload::AnthropicContentBlocks {
                                 blocks,
                                 provider_id: existing_provider,
+                                prefix_digest: existing_digest,
                             },
                         ..
                     }) if producer.model == model && *existing_provider == provider_id => {
@@ -1066,6 +1180,9 @@ impl ProviderStateAccumulator {
                         match blocks.iter_mut().find(|block| block.position == arriving.position) {
                             Some(existing) => *existing = arriving,
                             None => blocks.push(arriving),
+                        }
+                        if existing_digest.is_none() {
+                            *existing_digest = prefix_digest;
                         }
                         blocks.sort_by_key(|block| block.position);
                     }
@@ -1862,6 +1979,7 @@ mod tests {
                 position: 0,
                 block_json: r#"{"type":"thinking","thinking":"","signature":"sig"}"#.into(),
                 provider_id: None,
+                prefix_digest: None,
             })
             .unwrap_err();
         assert!(err.contains("mixed incompatible"));
@@ -1873,6 +1991,7 @@ mod tests {
             position,
             block_json: block_json.into(),
             provider_id: None,
+            prefix_digest: None,
         }
     }
 

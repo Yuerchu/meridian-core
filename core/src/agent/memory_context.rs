@@ -742,8 +742,10 @@ pub(crate) async fn load_memory_block(
 /// two rows are written.
 ///
 /// `interrupted` says how the previous turn stopped, when it did not stop
-/// cleanly. It is not persisted either, but it is genuinely about the message
-/// that follows it, and it is absent on every turn but the one after a crash.
+/// cleanly. Like memory and the checklist, it is frozen as a `role="context"`
+/// row (`source="interrupted"`) ahead of the user message so that Anthropic
+/// Preserved Thinking signatures bound to the recovery turn stay valid on the
+/// next turn.
 ///
 /// `user` is the message itself, already built by the caller through
 /// `persisted_user_message` with the instant its row will carry. Taking the

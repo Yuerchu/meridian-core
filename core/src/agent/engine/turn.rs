@@ -4102,6 +4102,7 @@ mod tests {
                         r#"{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"x"}}"#
                             .into(),
                     provider_id: None,
+                    prefix_digest: None,
                 },
             },
             StreamEvent::Stop {
