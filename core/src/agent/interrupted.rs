@@ -183,6 +183,38 @@ pub async fn load_block(
     judge(coordinator, &candidates)
 }
 
+/// `source` tag for persisted interrupted-turn notices (`role = "context"`).
+pub const SOURCE_TAG: &str = "interrupted";
+
+/// Freeze an interrupted-turn notice into the history as a `role = "context"`
+/// row, after memory and checklist and ahead of the user message, so that
+/// Anthropic Preserved Thinking signatures bound to this notice continue to
+/// match on subsequent turns.
+pub async fn persist_interrupted_injection(
+    db: &crate::db::sea::cap::Db,
+    report: &Report,
+    conversation_id: &str,
+    turn_id: &str,
+    parent: Option<String>,
+    now: i64,
+) -> Option<String> {
+    let text = report.text().trim_start();
+    if text.is_empty() {
+        return parent;
+    }
+    super::memory_context::persist_context_row(
+        db,
+        text.to_string(),
+        SOURCE_TAG.to_string(),
+        "interrupted",
+        conversation_id,
+        turn_id,
+        parent,
+        now,
+    )
+    .await
+}
+
 /// Record that these turns have now been described to the model.
 ///
 /// Called at the one moment that proves it: a reply read to the end. Not when
@@ -881,5 +913,43 @@ mod tests {
             latest(&db, &c).await.is_some(),
             "and once nobody holds it, it was cut off"
         );
+    }
+
+    /// A persisted `<interrupted_turn>` row replays byte-for-byte identically
+    /// to the live turn's `trailing_with_memory` output so Anthropic Preserved
+    /// Thinking signatures bound to it stay valid on the following turn, and
+    /// neither memory nor todo injection treats it as one of their own rows.
+    #[tokio::test]
+    async fn persisted_interrupted_row_replays_verbatim_and_coexists_with_memory_and_todo() {
+        let (db, c) = setup().await;
+        db.write(async |tx| turn::begin(tx, "dead", "c1", TurnOrigin::Desktop, None, 1000).await)
+            .await
+            .unwrap();
+        let report = latest(&db, &c).await.expect("cut-off turn produces a report");
+
+        let live = crate::agent::trailing_with_memory(None, None, Some(report.text()), None, None);
+        assert_eq!(live.len(), 1);
+
+        let persisted_id = persist_interrupted_injection(&db, &report, "c1", "t_next", None, 2000)
+            .await
+            .expect("interrupted row persisted");
+
+        let history = crate::db::sea::ops::message::list(&db, "c1").await.unwrap();
+        let ctx = crate::db::sea::ops::message::active_context(&history, Some(&persisted_id));
+        assert_eq!(ctx.path.len(), 1);
+        assert_eq!(ctx.path[0].id, persisted_id);
+        assert_eq!(ctx.path[0].role, "context");
+        assert_eq!(ctx.path[0].source.as_deref(), Some(SOURCE_TAG));
+
+        let replayed = crate::agent::build_messages_with_senders("sys", &ctx, Vec::new(), &Default::default()).unwrap();
+        // replayed[0] is the system message; replayed[1] is the persisted context row.
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(replayed[1].role, live[0].role);
+        assert_eq!(replayed[1].origin, live[0].origin);
+        assert_eq!(replayed[1].content, live[0].content);
+
+        // Todo planner ignores the `source = "interrupted"` context row without error.
+        let todo_plan = crate::agent::plan_todo_injection(&db, "c1", ctx.live()).await.unwrap();
+        assert!(todo_plan.is_none());
     }
 }

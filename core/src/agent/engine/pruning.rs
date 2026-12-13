@@ -356,6 +356,7 @@ mod tests {
                             block_json: r#"{"type":"thinking","thinking":"hm","signature":"sig"}"#.into(),
                         }],
                         provider_id: None,
+                        prefix_digest: None,
                     },
                 });
             }

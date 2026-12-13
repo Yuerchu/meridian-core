@@ -1012,6 +1012,12 @@ pub fn filter_params(params: &mut ChatParams, caps: &ProviderCapabilities) -> Re
         params.thinking_enabled = true;
         params.thinking_budget = None;
         params.thinking_effort = None;
+    } else if !params.thinking_enabled {
+        // When thinking is explicitly disabled on a model that allows turning
+        // it off, clear any residual effort/budget knobs so adapters never
+        // emit `thinking: disabled` alongside `output_config.effort` (400).
+        params.thinking_budget = None;
+        params.thinking_effort = None;
     }
     if caps.supports_thinking && params.thinking_enabled && params.thinking_effort.is_none() {
         params.thinking_effort = caps.default_effort.clone();
@@ -1546,5 +1552,29 @@ mod tests {
         );
         assert_eq!(parsed["supports_fast"], true);
         assert!(apply_overrides(&mut resolve("anthropic", None, "claude-opus-5"), Some(&both_on)).is_ok());
+    }
+
+    #[test]
+    fn filter_params_clears_residual_effort_when_thinking_is_disabled() {
+        let caps = ProviderCapabilities {
+            supports_thinking: true,
+            supports_thinking_off: true,
+            thinking_style: ThinkingStyle::Adaptive,
+            supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+            default_effort: Some("high".into()),
+            ..anthropic_default()
+        };
+        let mut params = ChatParams {
+            model: "claude-opus-5".into(),
+            max_tokens: Some(4096),
+            thinking_enabled: false,
+            thinking_budget: Some(8192),
+            thinking_effort: Some("max".into()),
+            ..Default::default()
+        };
+        filter_params(&mut params, &caps).unwrap();
+        assert!(!params.thinking_enabled);
+        assert_eq!(params.thinking_effort, None);
+        assert_eq!(params.thinking_budget, None);
     }
 }

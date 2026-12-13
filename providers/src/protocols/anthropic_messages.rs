@@ -35,6 +35,91 @@ fn ephemeral(ttl: Option<PromptCacheTtl>) -> serde_json::Value {
     }
 }
 
+/// Serializes a JSON value deterministically while omitting any `cache_control`
+/// keys so that cache breakpoint or TTL changes never affect the prefix digest.
+fn write_canonical_json_without_cache_control(out: &mut Vec<u8>, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Null => out.extend_from_slice(b"null"),
+        serde_json::Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        serde_json::Value::Number(n) => out.extend_from_slice(n.to_string().as_bytes()),
+        serde_json::Value::String(s) => {
+            let encoded = serde_json::to_string(s).expect("string serialization is infallible");
+            out.extend_from_slice(encoded.as_bytes());
+        }
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json_without_cache_control(out, item);
+            }
+            out.push(b']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push(b'{');
+            let mut entries: Vec<(&String, &serde_json::Value)> =
+                map.iter().filter(|(k, _)| k.as_str() != "cache_control").collect();
+            entries.sort_by_key(|(a, _)| *a);
+            for (i, (k, v)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                let encoded_key = serde_json::to_string(k).expect("key serialization is infallible");
+                out.extend_from_slice(encoded_key.as_bytes());
+                out.push(b':');
+                write_canonical_json_without_cache_control(out, v);
+            }
+            out.push(b'}');
+        }
+    }
+}
+
+/// Canonical SHA-256 hex digest of an Anthropic Messages API request prefix
+/// (`system` + `tools` + preceding `messages`), excluding `cache_control`.
+fn canonical_prefix_digest(
+    system: &str,
+    wire_tools: &[serde_json::Value],
+    wire_messages: &[serde_json::Value],
+) -> String {
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(b"{\"system\":");
+    write_canonical_json_without_cache_control(&mut buf, &serde_json::Value::String(system.to_string()));
+    buf.extend_from_slice(b",\"tools\":[");
+    for (i, tool) in wire_tools.iter().enumerate() {
+        if i > 0 {
+            buf.push(b',');
+        }
+        write_canonical_json_without_cache_control(&mut buf, tool);
+    }
+    buf.extend_from_slice(b"],\"messages\":[");
+    for (i, msg) in wire_messages.iter().enumerate() {
+        if i > 0 {
+            buf.push(b',');
+        }
+        write_canonical_json_without_cache_control(&mut buf, msg);
+    }
+    buf.extend_from_slice(b"]}");
+
+    let digest = ring::digest::digest(&ring::digest::SHA256, &buf);
+    let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+    for byte in digest.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+struct SerializedAnthropicMessages {
+    wire_messages: Vec<serde_json::Value>,
+    last_user: Option<usize>,
+    /// Parallel to `wire_messages`: `false` for unpersisted trailing system
+    /// context (`MessageOrigin::SystemContext` / `CompactInstruction`) so
+    /// `mark_last_block_cacheable` never pays a throwaway cache write on
+    /// ephemeral tail content.
+    tail_cacheable: Vec<bool>,
+}
+
 impl AnthropicMessagesProvider {
     pub fn new(base_url: &str, api_key: &str) -> Self {
         Self {
@@ -58,24 +143,33 @@ impl AnthropicMessagesProvider {
 
     #[cfg(test)]
     fn serialize_messages(messages: &[ChatMessage], model: &str) -> Result<Vec<serde_json::Value>, ProviderError> {
-        Self::serialize_messages_marking_user(messages, model, None, false).map(|(out, _)| out)
+        Self::serialize_messages_marking_user(messages, model, None, false, "", &[]).map(|s| s.wire_messages)
     }
 
-    /// The wire messages, and the index of the last one that is a persisted user
-    /// message — `MessageOrigin::User` or `LegacyUser`, not a tool-result batch
-    /// and not injected context. `build_request` puts a cache breakpoint there:
-    /// everything up to and including that message is on the path and replays
-    /// byte for byte next turn, whereas whatever follows it (the roster) is
-    /// rebuilt each turn and never recurs.
+    /// The wire messages, the index of the last persisted user message
+    /// (`MessageOrigin::User` or `LegacyUser`, not a tool-result batch and not
+    /// injected context), and a per-message flag saying whether a tail cache
+    /// breakpoint may land there.
+    ///
+    /// Also validates Anthropic's GA Preserved Thinking prefix binding when an
+    /// assistant row carries a recorded `prefix_digest`: if the canonical
+    /// `system` + `tools` + preceding `wire_messages` digest mismatches (or an
+    /// earlier turn in the chain already broke), only `thinking` /
+    /// `redacted_thinking` blocks are stripped from that turn and subsequent
+    /// turns while `text` and `tool_use` blocks are preserved.
     fn serialize_messages_marking_user(
         messages: &[ChatMessage],
         model: &str,
         provider_id: Option<&str>,
         use_client_tool_reference: bool,
-    ) -> Result<(Vec<serde_json::Value>, Option<usize>), ProviderError> {
+        system: &str,
+        canonical_tools: &[serde_json::Value],
+    ) -> Result<SerializedAnthropicMessages, ProviderError> {
         let mut out: Vec<serde_json::Value> = Vec::new();
+        let mut tail_cacheable: Vec<bool> = Vec::new();
         let mut pending_tool_results: Vec<serde_json::Value> = Vec::new();
         let mut last_user: Option<usize> = None;
+        let mut thinking_chain_broken = false;
 
         for m in messages {
             if m.role == "system" {
@@ -141,6 +235,7 @@ impl AnthropicMessagesProvider {
                     "role": "user",
                     "content": std::mem::take(&mut pending_tool_results),
                 }));
+                tail_cacheable.push(true);
             }
 
             // An assistant turn goes back as blocks whenever it made a call or
@@ -149,6 +244,38 @@ impl AnthropicMessagesProvider {
             // tool it ran is lost and the model starts the search over.
             if m.role == "assistant" && (m.tool_calls.is_some() || Self::has_replayable_state(m, model, provider_id)) {
                 let mut content: Vec<serde_json::Value> = Vec::new();
+                let has_thinking = m
+                    .provider_state
+                    .as_ref()
+                    .is_some_and(ProviderState::has_prefix_bound_thinking);
+                let mut strip_thinking = thinking_chain_broken;
+                if has_thinking
+                    && !strip_thinking
+                    && let Some(stored_digest) = m
+                        .provider_state
+                        .as_ref()
+                        .and_then(|s| s.anthropic_prefix_digest(model, provider_id))
+                {
+                    let current_digest = canonical_prefix_digest(system, canonical_tools, &out);
+                    if stored_digest != current_digest {
+                        strip_thinking = true;
+                        thinking_chain_broken = true;
+                        tracing::warn!(
+                            model = %model,
+                            wire_index = out.len(),
+                            reason = "prefix_digest_mismatch",
+                            "Anthropic thinking block prefix digest changed; stripping invalidated thinking blocks to avoid HTTP 400"
+                        );
+                    }
+                } else if has_thinking && strip_thinking {
+                    tracing::warn!(
+                        model = %model,
+                        wire_index = out.len(),
+                        reason = "prior_chain_broken",
+                        "Anthropic thinking chain was already invalidated earlier; stripping subsequent thinking blocks"
+                    );
+                }
+
                 if let Some(blocks) = m
                     .provider_state
                     .as_ref()
@@ -164,6 +291,14 @@ impl AnthropicMessagesProvider {
                         let value: serde_json::Value = serde_json::from_str(&block.block_json).map_err(|e| {
                             ProviderError::Parse(format!("stored Anthropic block {} is not JSON: {e}", block.position))
                         })?;
+                        if strip_thinking
+                            && matches!(
+                                value.get("type").and_then(|t| t.as_str()),
+                                Some("thinking" | "redacted_thinking")
+                            )
+                        {
+                            continue;
+                        }
                         parsed_blocks.push((block.position, value));
                     }
                     parsed_blocks.sort_by_key(|(pos, _)| *pos);
@@ -205,10 +340,12 @@ impl AnthropicMessagesProvider {
                         }
                     }
                 } else {
-                    if let (Some(reasoning), Some(sig)) = (
-                        m.reasoning_content.as_ref(),
-                        m.provider_state.as_ref().and_then(|s| s.anthropic_signature_for(model)),
-                    ) && !reasoning.is_empty()
+                    if !strip_thinking
+                        && let (Some(reasoning), Some(sig)) = (
+                            m.reasoning_content.as_ref(),
+                            m.provider_state.as_ref().and_then(|s| s.anthropic_signature_for(model)),
+                        )
+                        && !reasoning.is_empty()
                         && !sig.is_empty()
                     {
                         // Rows from before whole blocks were kept: the signature
@@ -234,6 +371,7 @@ impl AnthropicMessagesProvider {
                 // is nothing to say for it anyway.
                 if !content.is_empty() {
                     out.push(serde_json::json!({"role": "assistant", "content": content}));
+                    tail_cacheable.push(true);
                 }
                 continue;
             }
@@ -286,6 +424,10 @@ impl AnthropicMessagesProvider {
             } else {
                 out.push(serde_json::json!({"role": m.role, "content": rendered.content}));
             }
+            tail_cacheable.push(!matches!(
+                m.origin,
+                crate::MessageOrigin::SystemContext | crate::MessageOrigin::CompactInstruction
+            ));
             if m.role == "user"
                 && matches!(
                     m.origin,
@@ -298,9 +440,14 @@ impl AnthropicMessagesProvider {
 
         if !pending_tool_results.is_empty() {
             out.push(serde_json::json!({"role": "user", "content": pending_tool_results}));
+            tail_cacheable.push(true);
         }
 
-        Ok((out, last_user))
+        Ok(SerializedAnthropicMessages {
+            wire_messages: out,
+            last_user,
+            tail_cacheable,
+        })
     }
 
     /// A data URI becomes inline bytes; anything else is a URL the API fetches.
@@ -324,14 +471,24 @@ impl AnthropicMessagesProvider {
         })
     }
 
-    /// Put a breakpoint on the last cacheable block of the conversation.
+    /// Put a breakpoint on the last cacheable persisted/tool-result block of
+    /// the conversation.
     ///
     /// Within a turn, the prefix up to here is what the next round repeats
     /// verbatim, so this is the marker that makes the tool loop cacheable rather
-    /// than only the system prompt. Walks backwards when the trailing message
-    /// contains only uncacheable thinking blocks (e.g. `pause_turn`).
-    fn mark_last_block_cacheable(messages: &mut [serde_json::Value], ttl: Option<PromptCacheTtl>) {
-        for message in messages.iter_mut().rev() {
+    /// than only the system prompt. Walks backwards to skip unpersisted
+    /// trailing `SystemContext` / `CompactInstruction` blocks (so ephemeral
+    /// tails never pay a throwaway cache write) and messages containing only
+    /// uncacheable thinking blocks (e.g. `pause_turn`).
+    fn mark_last_block_cacheable(
+        messages: &mut [serde_json::Value],
+        tail_cacheable: &[bool],
+        ttl: Option<PromptCacheTtl>,
+    ) {
+        for (message, &eligible) in messages.iter_mut().zip(tail_cacheable.iter()).rev() {
+            if !eligible {
+                continue;
+            }
             if Self::mark_block_cacheable(message, ttl) {
                 break;
             }
@@ -389,6 +546,7 @@ impl AnthropicMessagesProvider {
         }
     }
 
+    #[cfg(test)]
     fn build_request(
         &self,
         messages: &[ChatMessage],
@@ -396,6 +554,17 @@ impl AnthropicMessagesProvider {
         params: &ChatParams,
         stream: bool,
     ) -> Result<Request, ProviderError> {
+        self.build_request_with_digest(messages, tools, params, stream)
+            .map(|(req, _)| req)
+    }
+
+    fn build_request_with_digest(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[ToolDefinition]>,
+        params: &ChatParams,
+        stream: bool,
+    ) -> Result<(Request, String), ProviderError> {
         // The sender note is part of the system prompt by the time it arrives —
         // every format renders the marker now, so explaining it is no longer a
         // per-adapter concern.
@@ -406,15 +575,17 @@ impl AnthropicMessagesProvider {
             .collect::<Vec<_>>()
             .join("\n\n");
 
-        // Three breakpoints, four being the ceiling: the system block (tools
-        // ride ahead of it under the same marker), the last persisted user
-        // message, and the last block of all. The middle one is what makes
-        // *history* cacheable across turns: on a surface that appends an
-        // unpersisted roster after the message, the last block is the roster,
-        // and a prefix ending in the roster is one no later request repeats —
-        // measured on QQ, not one history token was ever read back. The user
-        // message is on the path and replays byte for byte. When it is also the
-        // last message the two markers land on the same block, once.
+        // Up to four breakpoints, four being Anthropic's hard ceiling:
+        //   1. the last non-deferred tool definition (keeps tools cached when
+        //      system changes),
+        //   2. the system block,
+        //   3. the last persisted user message (makes history cacheable across
+        //      turns even when an unpersisted tail such as `<roster>` follows),
+        //   4. the last eligible persisted/tool-result message block (makes
+        //      multi-round tool loops cacheable; skips unpersisted trailing
+        //      `SystemContext` / `CompactInstruction`).
+        // When the last persisted user message is also the last eligible
+        // message, markers 3 and 4 land on the same block once (idempotent).
         let is_deepseek = self.base_url.to_ascii_lowercase().contains("deepseek")
             || params.model.to_ascii_lowercase().starts_with("deepseek");
         let effective_strategy = if is_deepseek {
@@ -427,17 +598,66 @@ impl AnthropicMessagesProvider {
         let use_client_tool_reference = params.deferred_tool_mode == crate::DeferredToolMode::AnthropicDeferred
             && effective_strategy == crate::AnthropicToolSearchStrategy::ClientToolReference;
 
-        let (mut wire_messages, last_user) = Self::serialize_messages_marking_user(
+        // Build `wire_tools` before serializing messages (and before attaching
+        // `cache_control`) so the canonical prefix digest covers the exact
+        // `system` + `tools` + preceding `messages` sent on the wire.
+        let mut wire_tools: Vec<serde_json::Value> = params
+            .server_tools
+            .iter()
+            .filter_map(|kind| Self::server_tool_definition(*kind, params.thinking_style))
+            .collect();
+        if has_deferred {
+            // Tool search (`tool_search_tool_*`) and `defer_loading: true` are
+            // GA on Anthropic's Messages API and require no beta header.
+            match effective_strategy {
+                crate::AnthropicToolSearchStrategy::ServerBm25 => {
+                    wire_tools.push(serde_json::json!({
+                        "type": "tool_search_tool_bm25_20251119",
+                        "name": "tool_search_tool_bm25",
+                    }));
+                }
+                crate::AnthropicToolSearchStrategy::ServerRegex => {
+                    wire_tools.push(serde_json::json!({
+                        "type": "tool_search_tool_regex_20251119",
+                        "name": "tool_search_tool_regex",
+                    }));
+                }
+                crate::AnthropicToolSearchStrategy::ClientToolReference => {}
+            }
+        }
+        if let Some(tools) = tools {
+            wire_tools.extend(tools.iter().map(|t| {
+                let mut obj = serde_json::json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.parameters,
+                });
+                if has_deferred && params.is_tool_deferred(&t.name) {
+                    obj["defer_loading"] = serde_json::Value::Bool(true);
+                }
+                obj
+            }));
+        }
+
+        let SerializedAnthropicMessages {
+            mut wire_messages,
+            last_user,
+            tail_cacheable,
+        } = Self::serialize_messages_marking_user(
             messages,
             &params.model,
             self.provider_id.as_deref(),
             use_client_tool_reference,
+            &system,
+            &wire_tools,
         )?;
+        let request_prefix_digest = canonical_prefix_digest(&system, &wire_tools, &wire_messages);
+
         if let Some(i) = last_user {
             Self::mark_block_cacheable(&mut wire_messages[i], params.cache_ttl);
         }
         if !params.cache_read_only_tail {
-            Self::mark_last_block_cacheable(&mut wire_messages, params.cache_ttl);
+            Self::mark_last_block_cacheable(&mut wire_messages, &tail_cacheable, params.cache_ttl);
         }
 
         let mut body = serde_json::json!({
@@ -519,46 +739,6 @@ impl AnthropicMessagesProvider {
             body["speed"] = serde_json::json!("fast");
         }
 
-        // Server tools first, then the client ones. The catalog has already
-        // narrowed the list to what this model runs.
-        let mut wire_tools: Vec<serde_json::Value> = params
-            .server_tools
-            .iter()
-            .filter_map(|kind| Self::server_tool_definition(*kind, params.thinking_style))
-            .collect();
-        let mut needs_tool_search_beta = false;
-        if has_deferred {
-            match effective_strategy {
-                crate::AnthropicToolSearchStrategy::ServerBm25 => {
-                    wire_tools.push(serde_json::json!({
-                        "type": "tool_search_tool_bm25_20251119",
-                        "name": "tool_search_tool_bm25",
-                    }));
-                    needs_tool_search_beta = true;
-                }
-                crate::AnthropicToolSearchStrategy::ServerRegex => {
-                    wire_tools.push(serde_json::json!({
-                        "type": "tool_search_tool_regex_20251119",
-                        "name": "tool_search_tool_regex",
-                    }));
-                    needs_tool_search_beta = true;
-                }
-                crate::AnthropicToolSearchStrategy::ClientToolReference => {}
-            }
-        }
-        if let Some(tools) = tools {
-            wire_tools.extend(tools.iter().map(|t| {
-                let mut obj = serde_json::json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "input_schema": t.parameters,
-                });
-                if has_deferred && params.is_tool_deferred(&t.name) {
-                    obj["defer_loading"] = serde_json::Value::Bool(true);
-                }
-                obj
-            }));
-        }
         if !wire_tools.is_empty() {
             // The tool block is the front of the cached prefix. A marker here
             // keeps every definition cached when a later turn edits the system
@@ -600,14 +780,11 @@ impl AnthropicMessagesProvider {
                 }
             }
         }
-        if needs_tool_search_beta && !betas.iter().any(|existing| existing == "advanced-tool-use-2025-11-20") {
-            betas.push("advanced-tool-use-2025-11-20".into());
-        }
         if !betas.is_empty() {
             req.headers.insert("anthropic-beta", betas.join(",").parse().unwrap());
         }
         req.body = Some(RequestBody::Json(body));
-        Ok(req)
+        Ok((req, request_prefix_digest))
     }
 }
 
@@ -999,6 +1176,8 @@ struct StreamState {
     interleaved_text: bool,
     /// Local provider row ID attached to emitted `AnthropicContentBlock` updates.
     provider_id: Option<String>,
+    /// Canonical SHA-256 hex digest of the request prefix that produced this turn.
+    prefix_digest: Option<String>,
 }
 
 /// Append a streamed delta fragment to a JSON object's string field,
@@ -1021,6 +1200,7 @@ fn flush_pending_text_blocks(state: &mut StreamState, model: &str, out: &mut Vec
                 position,
                 block_json: text_block.to_string(),
                 provider_id: state.provider_id.clone(),
+                prefix_digest: state.prefix_digest.clone(),
             },
         }));
     }
@@ -1244,6 +1424,7 @@ fn absorb(
                                 position: index,
                                 block_json: block.to_string(),
                                 provider_id: state.provider_id.clone(),
+                                prefix_digest: state.prefix_digest.clone(),
                             },
                         }));
                     } else {
@@ -1256,6 +1437,7 @@ fn absorb(
                             position: index,
                             block_json: block.to_string(),
                             provider_id: state.provider_id.clone(),
+                            prefix_digest: state.prefix_digest.clone(),
                         },
                     }));
                 }
@@ -1310,11 +1492,12 @@ impl ChatProvider for AnthropicMessagesProvider {
     ) -> Result<ChatStream, ProviderError> {
         let tools_opt = if tools.is_empty() { None } else { Some(tools.as_slice()) };
         let transport = ReqwestTransport::shared();
-        let req = self.build_request(&messages, tools_opt, &params, true)?;
+        let (req, prefix_digest) = self.build_request_with_digest(&messages, tools_opt, &params, true)?;
         let resp = transport.stream(req).await?;
         let model = params.model.clone();
         let mut state = StreamState {
             provider_id: self.provider_id.clone(),
+            prefix_digest: Some(prefix_digest),
             ..Default::default()
         };
 
@@ -1338,7 +1521,7 @@ impl ChatProvider for AnthropicMessagesProvider {
 
     async fn chat(&self, messages: Vec<ChatMessage>, params: ChatParams) -> Result<String, ProviderError> {
         let transport = ReqwestTransport::shared();
-        let req = self.build_request(&messages, None, &params, false)?;
+        let (req, _) = self.build_request_with_digest(&messages, None, &params, false)?;
         let resp = transport.execute(req).await?;
         let parsed = AnthropicMessageResponse::parse(&resp.body)?;
         let text = parsed.text();
@@ -1355,7 +1538,7 @@ impl ChatProvider for AnthropicMessagesProvider {
         params: ChatParams,
     ) -> Result<AgentResponse, ProviderError> {
         let transport = ReqwestTransport::shared();
-        let req = self.build_request(&messages, Some(&tools), &params, false)?;
+        let (req, prefix_digest) = self.build_request_with_digest(&messages, Some(&tools), &params, false)?;
         let resp = transport.execute(req).await?;
         let parsed = AnthropicMessageResponse::parse(&resp.body)?;
 
@@ -1455,6 +1638,7 @@ impl ChatProvider for AnthropicMessagesProvider {
                 payload: ProviderStatePayload::AnthropicContentBlocks {
                     blocks,
                     provider_id: self.provider_id.clone(),
+                    prefix_digest: Some(prefix_digest),
                 },
             }),
         })
@@ -1648,6 +1832,7 @@ mod tests {
                     })
                     .collect(),
                 provider_id: None,
+                prefix_digest: None,
             },
         }
     }
@@ -2031,7 +2216,8 @@ mod tests {
             "claude-test",
         )
         .unwrap();
-        AnthropicProvider::mark_last_block_cacheable(&mut messages, None);
+        let tail_cacheable = vec![true; messages.len()];
+        AnthropicProvider::mark_last_block_cacheable(&mut messages, &tail_cacheable, None);
         let blocks = messages[0]["content"].as_array().unwrap();
         assert!(blocks[0].get("cache_control").is_none());
         assert_eq!(blocks[1]["cache_control"]["type"], "ephemeral");
@@ -2206,10 +2392,10 @@ mod tests {
             .is_some_and(|block| block.get("cache_control").is_some())
     }
 
-    /// On QQ the last message is the roster, rebuilt every turn and never
-    /// persisted. A breakpoint only there is a prefix no later request repeats,
-    /// so no history was ever read back from the cache. The user message is on
-    /// the path and recurs byte for byte, so it gets a breakpoint of its own.
+    /// On surfaces that append an unpersisted `<roster>` (`SystemContext`)
+    /// after the user message, a breakpoint on the roster pays a throwaway
+    /// cache write for content that never recurs. The persisted user message
+    /// keeps its breakpoint and the trailing `SystemContext` is skipped.
     #[test]
     fn the_last_user_message_carries_a_marker_ahead_of_the_roster() {
         let body = body_with(vec![
@@ -2219,8 +2405,70 @@ mod tests {
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 2);
         assert!(marked(&messages[0]), "the user message: {}", messages[0]);
-        assert!(marked(&messages[1]), "the roster, as the last block: {}", messages[1]);
-        assert_eq!(cache_markers(&body), 3, "system, user, last");
+        assert!(
+            !marked(&messages[1]),
+            "unpersisted trailing SystemContext must not receive a throwaway cache_control write: {}",
+            messages[1]
+        );
+        assert_eq!(cache_markers(&body), 2, "system and persisted user only");
+        assert!(cache_markers(&body) <= 4);
+    }
+
+    #[test]
+    fn total_cache_control_breakpoints_never_exceed_four() {
+        let tools = [
+            crate::ToolDefinition {
+                name: "read_file".into(),
+                description: "read a file".into(),
+                parameters: serde_json::json!({ "type": "object", "properties": {} }),
+            },
+            crate::ToolDefinition {
+                name: "write_file".into(),
+                description: "write a file".into(),
+                parameters: serde_json::json!({ "type": "object", "properties": {} }),
+            },
+        ];
+        // Full multi-round tool loop + tools + system: tools + system + last_user + last tool_result = 4.
+        let body = body_with_tools(
+            vec![
+                ChatMessage::persisted_user("do", 1_600_000_000_000, None),
+                ChatMessage::assistant_with_tools(
+                    "",
+                    None,
+                    vec![ToolCall {
+                        id: "call_1".into(),
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    }],
+                ),
+                ChatMessage::tool_result("call_1", "contents"),
+            ],
+            Some(&tools),
+        );
+        assert_eq!(cache_markers(&body), 4, "tools + system + last_user + last_tool_result");
+
+        // Same with an unpersisted trailing roster: still <= 4 and roster stays unmarked.
+        let body_with_roster = body_with_tools(
+            vec![
+                ChatMessage::persisted_user("do", 1_600_000_000_000, None),
+                ChatMessage::assistant_with_tools(
+                    "",
+                    None,
+                    vec![ToolCall {
+                        id: "call_1".into(),
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    }],
+                ),
+                ChatMessage::tool_result("call_1", "contents"),
+                ChatMessage::system_context("<roster>\n- u1\n</roster>"),
+            ],
+            Some(&tools),
+        );
+        let msgs = body_with_roster["messages"].as_array().unwrap();
+        assert!(!marked(msgs.last().unwrap()), "trailing roster must stay unmarked");
+        assert!(marked(&msgs[2]), "last tool_result keeps the tail breakpoint");
+        assert_eq!(cache_markers(&body_with_roster), 4);
     }
 
     /// The tool array is the first part of the prefix a later turn repeats. A
@@ -2807,9 +3055,16 @@ mod tests {
         );
         assistant.provider_state = acc.finish();
 
-        let (out, _) =
-            AnthropicProvider::serialize_messages_marking_user(&[assistant], "claude-opus-5", Some("prov-anth"), false)
-                .unwrap();
+        let out = AnthropicProvider::serialize_messages_marking_user(
+            &[assistant],
+            "claude-opus-5",
+            Some("prov-anth"),
+            false,
+            "",
+            &[],
+        )
+        .unwrap()
+        .wire_messages;
         let blocks = out[0]["content"].as_array().unwrap();
         let types: Vec<&str> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
         assert_eq!(
@@ -2837,25 +3092,36 @@ mod tests {
             position: 0,
             block_json: r#"{"type":"thinking","thinking":"hm","signature":"sig"}"#.into(),
             provider_id: Some("prov-a".into()),
+            prefix_digest: None,
         })
         .unwrap();
         let mut assistant = ChatMessage::assistant("ok");
         assistant.provider_state = acc.finish();
 
         // Same provider replays the thinking block.
-        let (same, _) = AnthropicProvider::serialize_messages_marking_user(
+        let same = AnthropicProvider::serialize_messages_marking_user(
             &[assistant.clone()],
             "claude-opus-5",
             Some("prov-a"),
             false,
+            "",
+            &[],
         )
-        .unwrap();
+        .unwrap()
+        .wire_messages;
         assert_eq!(same[0]["content"][0]["type"], "thinking");
 
         // Different provider drops the foreign thinking block rather than sending a foreign signature.
-        let (other, _) =
-            AnthropicProvider::serialize_messages_marking_user(&[assistant], "claude-opus-5", Some("prov-b"), false)
-                .unwrap();
+        let other = AnthropicProvider::serialize_messages_marking_user(
+            &[assistant],
+            "claude-opus-5",
+            Some("prov-b"),
+            false,
+            "",
+            &[],
+        )
+        .unwrap()
+        .wire_messages;
         assert_eq!(other[0]["content"], "ok");
 
         // Legacy row (provider_id: None) still replays to matching model.
@@ -2864,9 +3130,16 @@ mod tests {
             "claude-opus-5",
             &[(0, r#"{"type":"thinking","thinking":"hm","signature":"sig"}"#)],
         ));
-        let (replayed_legacy, _) =
-            AnthropicProvider::serialize_messages_marking_user(&[legacy], "claude-opus-5", Some("prov-b"), false)
-                .unwrap();
+        let replayed_legacy = AnthropicProvider::serialize_messages_marking_user(
+            &[legacy],
+            "claude-opus-5",
+            Some("prov-b"),
+            false,
+            "",
+            &[],
+        )
+        .unwrap()
+        .wire_messages;
         assert_eq!(replayed_legacy[0]["content"][0]["type"], "thinking");
     }
 }
@@ -2939,7 +3212,7 @@ mod deferred_tool_tests {
     }
 
     #[test]
-    fn server_bm25_injects_tool_search_beta_and_never_caches_deferred_tools() {
+    fn server_bm25_uses_ga_tool_search_without_beta_header_and_never_caches_deferred_tools() {
         let provider = AnthropicMessagesProvider::new("https://api.anthropic.com", "k");
         let tools = vec![def("read_file"), def("mcp__luckin__order_coffee")];
         let params = ChatParams {
@@ -2953,9 +3226,9 @@ mod deferred_tool_tests {
         let req = provider
             .build_request(&[ChatMessage::user("order coffee")], Some(&tools), &params, true)
             .unwrap();
-        assert_eq!(
-            req.headers.get("anthropic-beta").and_then(|v| v.to_str().ok()),
-            Some("advanced-tool-use-2025-11-20")
+        assert!(
+            req.headers.get("anthropic-beta").is_none(),
+            "GA tool search and defer_loading must not send legacy advanced-tool-use beta header"
         );
         let body = body_json(&req);
         let wire_tools = body["tools"].as_array().unwrap();
@@ -3021,6 +3294,269 @@ mod deferred_tool_tests {
         assert_eq!(
             wire_msgs[2]["content"][0]["content"][0]["tool_name"],
             "mcp__luckin__order_coffee"
+        );
+    }
+}
+
+#[cfg(test)]
+mod prefix_digest_tests {
+    use super::*;
+
+    fn tool(name: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.into(),
+            description: format!("Run {name}"),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        }
+    }
+
+    fn system_msg(content: &str) -> ChatMessage {
+        ChatMessage {
+            role: "system".into(),
+            content: content.into(),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            tool_error: false,
+            provider_state: None,
+            origin: crate::MessageOrigin::LegacyUser,
+            sent_at: None,
+        }
+    }
+
+    fn body_json(req: &Request) -> serde_json::Value {
+        match req.body.as_ref().expect("json body") {
+            RequestBody::Json(v) => v.clone(),
+            _ => panic!("expected json body"),
+        }
+    }
+
+    fn assistant_with_thinking(
+        model: &str,
+        text: &str,
+        tool_calls: Option<Vec<ToolCall>>,
+        digest: String,
+    ) -> ChatMessage {
+        let mut msg = match tool_calls {
+            Some(calls) => ChatMessage::assistant_with_tools(text, Some("plan".into()), calls),
+            None => {
+                let mut m = ChatMessage::assistant(text);
+                m.reasoning_content = Some("plan".into());
+                m
+            }
+        };
+        msg.provider_state = Some(ProviderState {
+            version: 1,
+            producer: ProviderStateProducer {
+                vendor: "anthropic".into(),
+                protocol: "messages".into(),
+                model: model.into(),
+            },
+            payload: ProviderStatePayload::AnthropicContentBlocks {
+                blocks: vec![
+                    crate::state::AnthropicContentBlock {
+                        position: 0,
+                        block_json: r#"{"type":"thinking","thinking":"plan","signature":"sig-1"}"#.into(),
+                    },
+                    crate::state::AnthropicContentBlock {
+                        position: 1,
+                        block_json: r#"{"type":"redacted_thinking","data":"opaque"}"#.into(),
+                    },
+                ],
+                provider_id: None,
+                prefix_digest: Some(digest),
+            },
+        });
+        msg
+    }
+
+    fn params_for(model: &str, cache_ttl: Option<PromptCacheTtl>) -> ChatParams {
+        ChatParams {
+            model: model.into(),
+            max_tokens: Some(4096),
+            thinking_enabled: true,
+            thinking_style: ThinkingStyle::Adaptive,
+            cache_ttl,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn matching_prefix_digest_replays_thinking_blocks_even_when_cache_ttl_changes() {
+        let provider = AnthropicMessagesProvider::new("https://api.anthropic.com", "k");
+        let tools = vec![tool("read_file")];
+        let turn1_msgs = vec![system_msg("You are helpful."), ChatMessage::user("hi")];
+        let (_, digest1) = provider
+            .build_request_with_digest(
+                &turn1_msgs,
+                Some(&tools),
+                &params_for("claude-opus-5-5", Some(PromptCacheTtl::FiveMinutes)),
+                true,
+            )
+            .unwrap();
+
+        let turn2_msgs = vec![
+            system_msg("You are helpful."),
+            ChatMessage::user("hi"),
+            assistant_with_thinking("claude-opus-5-5", "hello!", None, digest1),
+            ChatMessage::user("next"),
+        ];
+        let (req2, _) = provider
+            .build_request_with_digest(
+                &turn2_msgs,
+                Some(&tools),
+                &params_for("claude-opus-5-5", Some(PromptCacheTtl::OneHour)),
+                true,
+            )
+            .unwrap();
+        let body = body_json(&req2);
+        let assistant_blocks = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(assistant_blocks[0]["type"], "thinking");
+        assert_eq!(assistant_blocks[1]["type"], "redacted_thinking");
+        assert_eq!(assistant_blocks[2]["type"], "text");
+        assert_eq!(assistant_blocks[2]["text"], "hello!");
+    }
+
+    #[test]
+    fn changed_system_prompt_strips_thinking_and_cascades_while_keeping_text_and_tool_use() {
+        let provider = AnthropicMessagesProvider::new("https://api.anthropic.com", "k");
+        let tools = vec![tool("read_file")];
+        let params = params_for("claude-opus-5-5", None);
+
+        // Turn 1 digest under old system prompt
+        let turn1_msgs = vec![system_msg("Old system prompt"), ChatMessage::user("step 1")];
+        let (_, digest1) = provider
+            .build_request_with_digest(&turn1_msgs, Some(&tools), &params, true)
+            .unwrap();
+        let a1 = assistant_with_thinking(
+            "claude-opus-5-5",
+            "checking file",
+            Some(vec![ToolCall {
+                id: "call_1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }]),
+            digest1,
+        );
+
+        // Turn 2 digest under old system prompt
+        let turn2_msgs = vec![
+            system_msg("Old system prompt"),
+            ChatMessage::user("step 1"),
+            a1.clone(),
+            ChatMessage::tool_result("call_1", "ok"),
+        ];
+        let (_, digest2) = provider
+            .build_request_with_digest(&turn2_msgs, Some(&tools), &params, true)
+            .unwrap();
+        let a2 = assistant_with_thinking("claude-opus-5-5", "done", None, digest2);
+
+        // Now replay turn 3 under a NEW system prompt: both a1 and a2 lose thinking blocks, keeping text/tool_use.
+        let turn3_msgs = vec![
+            system_msg("New system prompt"),
+            ChatMessage::user("step 1"),
+            a1,
+            ChatMessage::tool_result("call_1", "ok"),
+            a2,
+            ChatMessage::user("follow up"),
+        ];
+        let (req3, _) = provider
+            .build_request_with_digest(&turn3_msgs, Some(&tools), &params, true)
+            .unwrap();
+        let body = body_json(&req3);
+        let a1_blocks = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(a1_blocks.len(), 2);
+        assert_eq!(a1_blocks[0]["type"], "text");
+        assert_eq!(a1_blocks[1]["type"], "tool_use");
+        let a2_blocks = body["messages"][3]["content"].as_array().unwrap();
+        assert_eq!(a2_blocks.len(), 1);
+        assert_eq!(a2_blocks[0]["type"], "text");
+        assert_eq!(a2_blocks[0]["text"], "done");
+    }
+
+    #[test]
+    fn changed_tools_or_edited_history_strips_thinking_and_omits_thinking_only_assistant_turns() {
+        let provider = AnthropicMessagesProvider::new("https://api.anthropic.com", "k");
+        let tools_v1 = vec![tool("read_file")];
+        let tools_v2 = vec![tool("read_file"), tool("write_file")];
+        let params = params_for("claude-opus-5-5", None);
+
+        let (_, digest1) = provider
+            .build_request_with_digest(
+                &[system_msg("sys"), ChatMessage::user("hi")],
+                Some(&tools_v1),
+                &params,
+                true,
+            )
+            .unwrap();
+
+        // Tool list changed -> thinking stripped, text preserved.
+        let (req_tools, _) = provider
+            .build_request_with_digest(
+                &[
+                    system_msg("sys"),
+                    ChatMessage::user("hi"),
+                    assistant_with_thinking("claude-opus-5-5", "reply", None, digest1.clone()),
+                    ChatMessage::user("next"),
+                ],
+                Some(&tools_v2),
+                &params,
+                true,
+            )
+            .unwrap();
+        let body_tools = body_json(&req_tools);
+        let blocks = body_tools["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "text");
+
+        // Earlier message edited + assistant turn had ONLY thinking blocks -> omitted rather than empty content array.
+        let (req_edited, _) = provider
+            .build_request_with_digest(
+                &[
+                    system_msg("sys"),
+                    ChatMessage::user("hi edited"),
+                    assistant_with_thinking("claude-opus-5-5", "", None, digest1),
+                    ChatMessage::user("next"),
+                ],
+                Some(&tools_v1),
+                &params,
+                true,
+            )
+            .unwrap();
+        let body_edited = body_json(&req_edited);
+        let msgs = body_edited["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "thinking-only assistant turn must be omitted, not empty");
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[1]["role"], "user");
+    }
+
+    #[test]
+    fn disabled_thinking_after_filter_params_never_emits_output_config_effort() {
+        let caps = crate::ProviderCapabilities {
+            supports_thinking: true,
+            supports_thinking_off: true,
+            thinking_style: ThinkingStyle::Adaptive,
+            supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+            default_effort: Some("high".into()),
+            ..Default::default()
+        };
+        let mut params = ChatParams {
+            model: "claude-opus-5".into(),
+            max_tokens: Some(4096),
+            thinking_enabled: false,
+            thinking_effort: Some("max".into()),
+            ..Default::default()
+        };
+        crate::capabilities::filter_params(&mut params, &caps).unwrap();
+        let provider = AnthropicMessagesProvider::new("https://api.anthropic.com", "k");
+        let req = provider
+            .build_request(&[ChatMessage::user("hi")], None, &params, true)
+            .unwrap();
+        let body = body_json(&req);
+        assert_eq!(body["thinking"], serde_json::json!({"type": "disabled"}));
+        assert!(
+            body.get("output_config").is_none(),
+            "output_config.effort must not be sent alongside thinking: disabled: {body}"
         );
     }
 }

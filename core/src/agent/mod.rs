@@ -67,6 +67,7 @@ pub use context::{
 };
 pub use file_access::{build_file_access, file_access_prompt};
 pub(crate) use inline_tag::{InlineHiddenTagParser, InlineTagSpec};
+pub use interrupted::persist_interrupted_injection;
 pub(crate) use loop_guard::{LoopVerdict, ToolLoopGuard, loop_abort_message, loop_warning_message};
 pub use memory_context::{
     MemoryRequest, MemorySubjectRef, memory_budget, persist_injection, plan_injection, plan_injection_async,

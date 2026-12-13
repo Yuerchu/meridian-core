@@ -12,9 +12,9 @@ use std::collections::{HashMap, HashSet};
 
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, DbErr, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{ColumnTrait, Condition, DbErr, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, QuerySelect};
 
-use crate::db::entity::{conversation, message};
+use crate::db::entity::{assistant, conversation, message};
 use crate::db::models::message::{MessageUsage, StreamTiming};
 use crate::db::sea::cap::sealed::Access;
 use crate::db::sea::cap::{Read, WriteTx};
@@ -840,6 +840,124 @@ pub fn deepest_descendant(history: &[message::Model], from: &str) -> String {
             None => return current,
         }
     }
+}
+
+/// Filter identifying which active conversations may be affected by a
+/// prefix-breaking configuration change (System Prompt, tools, MCP, skills, or
+/// model server tools).
+#[derive(Debug, Clone, Default)]
+pub struct PrefixBoundThinkingScope<'a> {
+    pub assistant_id: Option<&'a str>,
+    pub provider_id: Option<&'a str>,
+    pub model_id: Option<&'a str>,
+}
+
+async fn scoped_active_conversation_ids(
+    db: &(impl Access + ?Sized),
+    assistant_id: Option<&str>,
+) -> Result<Vec<String>, DbErr> {
+    let mut query = conversation::Entity::find()
+        .filter(conversation::Column::IsArchived.eq(SqlBool::FALSE))
+        .select_only()
+        .column(conversation::Column::Id);
+
+    if let Some(aid) = assistant_id {
+        let is_default = assistant::Entity::find_by_id(aid)
+            .one(db.conn()?)
+            .await?
+            .is_some_and(|row| row.is_default.get());
+        if is_default {
+            query = query.filter(
+                Condition::any()
+                    .add(conversation::Column::AssistantId.eq(aid))
+                    .add(conversation::Column::AssistantId.is_null()),
+            );
+        } else {
+            query = query.filter(conversation::Column::AssistantId.eq(aid));
+        }
+    }
+
+    query.into_tuple::<String>().all(db.conn()?).await
+}
+
+async fn matching_prefix_bound_rows(
+    db: &(impl Access + ?Sized),
+    scope: &PrefixBoundThinkingScope<'_>,
+) -> Result<Vec<(String, String, crate::provider::state::ProviderState)>, DbErr> {
+    let conv_ids = scoped_active_conversation_ids(db, scope.assistant_id).await?;
+    if conv_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let rows: Vec<(String, String, Option<String>)> = message::Entity::find()
+        .filter(message::Column::ConversationId.is_in(conv_ids))
+        .filter(message::Column::Role.eq("assistant"))
+        .filter(message::Column::ProviderState.is_not_null())
+        .select_only()
+        .column(message::Column::Id)
+        .column(message::Column::ConversationId)
+        .column(message::Column::ProviderState)
+        .into_tuple()
+        .all(db.conn()?)
+        .await?;
+
+    let mut matched = Vec::new();
+    for (id, conversation_id, raw_state) in rows {
+        let Some(raw) = raw_state else {
+            continue;
+        };
+        let state = crate::provider::state::ProviderState::from_storage_json(&raw)
+            .map_err(|error| DbErr::Type(format!("message {id} has invalid persisted provider_state: {error}")))?;
+        if state.matches_anthropic_thinking_scope(scope.provider_id, scope.model_id) {
+            matched.push((id, conversation_id, state));
+        }
+    }
+    Ok(matched)
+}
+
+/// Count non-archived conversations within `scope` that currently hold at least
+/// one Anthropic prefix-bound thinking block (`thinking` / `redacted_thinking`
+/// or legacy signature).
+pub async fn count_conversations_with_prefix_bound_thinking(
+    db: &(impl Read + ?Sized),
+    scope: &PrefixBoundThinkingScope<'_>,
+) -> Result<usize, DbErr> {
+    let matched = matching_prefix_bound_rows(db, scope).await?;
+    let conversations: HashSet<String> = matched.into_iter().map(|(_, conv_id, _)| conv_id).collect();
+    Ok(conversations.len())
+}
+
+/// Strip Anthropic `thinking` / `redacted_thinking` wire blocks from
+/// `provider_state` across matching non-archived conversations after the user
+/// explicitly confirmed a prefix-breaking change. Preserves `reasoning_content`
+/// (for UI display) and non-thinking wire blocks (such as `server_tool_use`).
+/// Returns `(cleared_messages, affected_conversation_ids)`.
+pub async fn strip_prefix_bound_thinking(
+    tx: &WriteTx,
+    scope: &PrefixBoundThinkingScope<'_>,
+) -> Result<(usize, Vec<String>), DbErr> {
+    let matched = matching_prefix_bound_rows(tx, scope).await?;
+    let mut cleared = 0usize;
+    let mut affected: HashSet<String> = HashSet::new();
+
+    for (id, conv_id, state) in matched {
+        let next_raw = state
+            .strip_anthropic_thinking()
+            .map(|updated| updated.to_storage_json())
+            .transpose()
+            .map_err(|error| DbErr::Type(format!("cannot encode stripped provider_state for {id}: {error}")))?;
+        message::Entity::update_many()
+            .col_expr(message::Column::ProviderState, Expr::value(next_raw))
+            .filter(message::Column::Id.eq(&id))
+            .exec(tx.conn()?)
+            .await?;
+        cleared += 1;
+        affected.insert(conv_id);
+    }
+
+    let mut conv_ids: Vec<String> = affected.into_iter().collect();
+    conv_ids.sort();
+    Ok((cleared, conv_ids))
 }
 
 #[cfg(test)]
@@ -1935,5 +2053,164 @@ mod tests {
         let points = branch_points(&history, &ctx.path);
         assert_eq!(points.len(), 1);
         assert_eq!(points[0].sibling_ids, ["b1", "b2"]);
+    }
+
+    #[tokio::test]
+    async fn prefix_bound_thinking_count_and_strip_respect_scope_and_preserve_reasoning_content() {
+        use crate::provider::state::{
+            AnthropicContentBlock, ProviderState, ProviderStatePayload, ProviderStateProducer,
+        };
+
+        let db = sea_test_db().await;
+        execute_for_tests(
+            &db,
+            "INSERT INTO assistants (id, name, system_prompt, is_default, created_at, updated_at) VALUES ('a_def', 'Def', 'sys', 1, 1, 1), ('a_other', 'Other', 'sys', 0, 1, 1)",
+        )
+        .await
+        .unwrap();
+        execute_for_tests(
+            &db,
+            "INSERT INTO conversations (id, assistant_id, is_archived, created_at, updated_at) VALUES \
+             ('c_null', NULL, 0, 1, 1), \
+             ('c_other', 'a_other', 0, 1, 1), \
+             ('c_arch', 'a_def', 1, 1, 1)",
+        )
+        .await
+        .unwrap();
+
+        let state_with_server_tool = ProviderState {
+            version: 1,
+            producer: ProviderStateProducer {
+                vendor: "anthropic".into(),
+                protocol: "messages".into(),
+                model: "claude-opus-5-5".into(),
+            },
+            payload: ProviderStatePayload::AnthropicContentBlocks {
+                blocks: vec![
+                    AnthropicContentBlock {
+                        position: 0,
+                        block_json: r#"{"type":"thinking","thinking":"plan","signature":"sig1"}"#.into(),
+                    },
+                    AnthropicContentBlock {
+                        position: 1,
+                        block_json: r#"{"type":"server_tool_use","id":"srv_1","name":"web_search","input":{}}"#.into(),
+                    },
+                ],
+                provider_id: Some("p1".into()),
+                prefix_digest: Some("abc".into()),
+            },
+        };
+        let state_thinking_only = ProviderState {
+            version: 1,
+            producer: ProviderStateProducer {
+                vendor: "anthropic".into(),
+                protocol: "messages".into(),
+                model: "claude-sonnet-5-5".into(),
+            },
+            payload: ProviderStatePayload::AnthropicContentBlocks {
+                blocks: vec![AnthropicContentBlock {
+                    position: 0,
+                    block_json: r#"{"type":"thinking","thinking":"plan2","signature":"sig2"}"#.into(),
+                }],
+                provider_id: Some("p2".into()),
+                prefix_digest: None,
+            },
+        };
+
+        let mut m1 = row("m1", "c_null", "assistant");
+        m1.reasoning_content = Some("plan".into());
+        m1.provider_state = Some(state_with_server_tool.to_storage_json().unwrap());
+        let mut m2 = row("m2", "c_other", "assistant");
+        m2.reasoning_content = Some("plan2".into());
+        m2.provider_state = Some(state_thinking_only.to_storage_json().unwrap());
+        let mut m3 = row("m3", "c_arch", "assistant");
+        m3.provider_state = Some(state_thinking_only.to_storage_json().unwrap());
+        append(&db, m1, None).await;
+        append(&db, m2, None).await;
+        append(&db, m3, None).await;
+
+        // Global count ignores archived conversation `c_arch`.
+        assert_eq!(
+            count_conversations_with_prefix_bound_thinking(&db, &PrefixBoundThinkingScope::default())
+                .await
+                .unwrap(),
+            2
+        );
+        // Default assistant includes `assistant_id IS NULL`.
+        assert_eq!(
+            count_conversations_with_prefix_bound_thinking(
+                &db,
+                &PrefixBoundThinkingScope {
+                    assistant_id: Some("a_def"),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        // Provider + model filter narrows accurately.
+        assert_eq!(
+            count_conversations_with_prefix_bound_thinking(
+                &db,
+                &PrefixBoundThinkingScope {
+                    assistant_id: None,
+                    provider_id: Some("p1"),
+                    model_id: Some("claude-opus-5-5"),
+                }
+            )
+            .await
+            .unwrap(),
+            1
+        );
+
+        // Stripping for `a_def` drops thinking from m1, preserves server_tool_use and reasoning_content, leaves m2 intact.
+        let (cleared, affected) = db
+            .write(async |tx| {
+                strip_prefix_bound_thinking(
+                    tx,
+                    &PrefixBoundThinkingScope {
+                        assistant_id: Some("a_def"),
+                        ..Default::default()
+                    },
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(affected, vec!["c_null".to_string()]);
+
+        let m1_after = list(&db, "c_null").await.unwrap().pop().unwrap();
+        assert_eq!(m1_after.reasoning_content.as_deref(), Some("plan"));
+        let decoded = ProviderState::from_storage_json(m1_after.provider_state.as_deref().unwrap()).unwrap();
+        assert!(!decoded.has_prefix_bound_thinking());
+        assert_eq!(
+            decoded
+                .anthropic_blocks_for_provider("claude-opus-5-5", Some("p1"))
+                .unwrap()
+                .len(),
+            1,
+            "non-thinking server_tool_use block survives"
+        );
+
+        // Stripping for `a_other` clears provider_state to None since only thinking existed.
+        let (cleared2, _) = db
+            .write(async |tx| {
+                strip_prefix_bound_thinking(
+                    tx,
+                    &PrefixBoundThinkingScope {
+                        assistant_id: Some("a_other"),
+                        ..Default::default()
+                    },
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(cleared2, 1);
+        let m2_after = list(&db, "c_other").await.unwrap().pop().unwrap();
+        assert_eq!(m2_after.reasoning_content.as_deref(), Some("plan2"));
+        assert!(m2_after.provider_state.is_none());
     }
 }

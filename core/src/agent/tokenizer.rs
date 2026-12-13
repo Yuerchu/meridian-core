@@ -658,6 +658,7 @@ mod tests {
                     .to_string(),
                 }],
                 provider_id: None,
+                prefix_digest: None,
             },
         });
 
