@@ -98,6 +98,7 @@ pub(super) const MIGRATION_NAMES: &[&str] = &[
     "m0026_clear_remote_agent_message_source",
     "m0027_fix_remote_agent_tool_calls",
     "m0028_model_profile_pricing_source",
+    "m0029_model_profile_derived_capabilities",
 ];
 
 struct PgMigration {

@@ -340,6 +340,8 @@ pub async fn seed_flat(tx: &WriteTx, flat: &FlatModelConfig<'_>) -> Result<model
         routing_policy: Set(crate::provider::RoutingPolicy::StickyManual),
         is_archived: Set(crate::db::types::SqlBool::FALSE),
         pricing_source: Set(None),
+        derived_capabilities: Set(None),
+        capability_source: Set(None),
     })
     .on_conflict(
         OnConflict::column(model_profile::Column::Id)
@@ -446,6 +448,8 @@ mod tests {
                 routing_policy: crate::provider::RoutingPolicy::StickyManual,
                 is_archived: SqlBool::FALSE,
                 pricing_source: None,
+                derived_capabilities: None,
+                capability_source: None,
             };
             db.write(async |tx| profile_ops::insert(tx, profile).await)
                 .await

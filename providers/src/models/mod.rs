@@ -1,21 +1,22 @@
-//! Provider-independent canonical model capability library, model-ID
-//! canonicalizer, protocol compliance evaluator, and 3-layer orthogonal
-//! capability intersection.
+//! Provider-independent family routing catalog, model-ID canonicalizer,
+//! protocol compliance evaluator, and layered capability resolution.
 //!
 //! Model families live in `src/models/<family>.json` and are auto-discovered by
-//! `build.rs`. Each family declares its official `canonical_protocols` so
+//! `build.rs`. Chat families carry **only** family-level prefix hints and
+//! official `canonical_protocols` (zero per-model chat capabilities) so
 //! Meridian can detect degraded compatibility relays (e.g. Claude over
-//! `openai_chat`) and surface exact lost capabilities.
+//! `openai_chat`) and surface exact lost capabilities without hardcoding
+//! concrete model versions into the binary. Per-model chat capabilities come
+//! from `models.dev` derivation (L2) and user overrides (L3).
 
 use std::sync::LazyLock;
 
 use serde::Deserialize;
 
-use crate::capabilities::{CapabilityEffort, CapabilityVerbosity};
 use crate::protocols::find_protocol;
-use crate::{DeferredToolMode, PromptCacheTtl, ProviderCapabilities, ServerToolKind, ThinkingStyle};
+use crate::{ProviderCapabilities, ServerToolKind, ThinkingStyle};
 use meridian_provider_sdk::domain::ProtocolCompliance;
-use meridian_provider_sdk::media::{MediaCategory, ReadableMime};
+use meridian_provider_sdk::media::MediaCategory;
 
 include!(concat!(env!("OUT_DIR"), "/model_families.rs"));
 
@@ -38,7 +39,11 @@ pub struct ModelFamilyCatalog {
     pub models: Vec<CanonicalModelEntry>,
 }
 
-/// Inherent model capabilities (independent of which provider hosts it).
+/// Minimal prefix-to-protocol routing entry.
+///
+/// Chat model capabilities are deliberately absent here: they are resolved at
+/// runtime from L1 protocol-safe defaults, L2 `models.dev` derived
+/// capabilities, and L3 user overrides.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CanonicalModelEntry {
@@ -46,29 +51,6 @@ pub struct CanonicalModelEntry {
     #[serde(rename = "_comment")]
     pub _comment: Option<ModelComment>,
     pub canonical_protocols: Option<Vec<String>>,
-    pub supports_tools: Option<bool>,
-    pub supports_streaming_tools: Option<bool>,
-    pub supports_thinking: Option<bool>,
-    pub supports_thinking_off: Option<bool>,
-    pub readable_mime_types: Option<Vec<ReadableMime>>,
-    pub supports_temperature: Option<bool>,
-    pub supports_top_p: Option<bool>,
-    pub max_context_tokens: Option<u32>,
-    pub max_output_tokens: Option<u32>,
-    pub max_temperature: Option<f32>,
-    pub thinking_style: Option<ThinkingStyle>,
-    pub supported_efforts: Option<Vec<CapabilityEffort>>,
-    pub default_effort: Option<CapabilityEffort>,
-    pub supports_fast: Option<bool>,
-    pub supports_verbosity: Option<bool>,
-    pub default_verbosity: Option<CapabilityVerbosity>,
-    pub server_tools: Option<Vec<ServerToolKind>>,
-    pub supports_remote_compaction: Option<bool>,
-    pub responses_lite: Option<bool>,
-    pub supported_cache_ttls: Option<Vec<PromptCacheTtl>>,
-    pub default_cache_ttl: Option<PromptCacheTtl>,
-    pub default_cache_ttl_secs: Option<u32>,
-    pub deferred_tool_mode: Option<DeferredToolMode>,
 }
 
 static FAMILIES: LazyLock<Vec<ModelFamilyCatalog>> = LazyLock::new(|| {
@@ -103,18 +85,6 @@ static FAMILIES: LazyLock<Vec<ModelFamilyCatalog>> = LazyLock::new(|| {
 
 pub fn all_families() -> &'static [ModelFamilyCatalog] {
     &FAMILIES
-}
-
-/// Lookup used by `capabilities::resolve` when scoped to an origin vendor namespace.
-pub fn find_in_vendor(origin_vendor: &str, model: &str) -> Option<&'static CanonicalModelEntry> {
-    let lower = model.to_ascii_lowercase();
-    let lower = lower.strip_prefix("models/").unwrap_or(&lower);
-    FAMILIES
-        .iter()
-        .filter(|family| family.origin_vendor == origin_vendor)
-        .flat_map(|family| family.models.iter())
-        .filter(|entry| lower.starts_with(&entry.prefix))
-        .max_by_key(|entry| entry.prefix.len())
 }
 
 /// Result of canonicalizing any vendor-specific `remote_model_id` (e.g.
@@ -448,7 +418,7 @@ mod tests {
             !layered
                 .capabilities
                 .readable_mime_types
-                .contains(&ReadableMime::ApplicationPdf)
+                .contains(&meridian_provider_sdk::media::ReadableMime::ApplicationPdf)
         );
         assert!(layered.capabilities.server_tools.is_empty());
 
@@ -461,7 +431,7 @@ mod tests {
             official
                 .capabilities
                 .readable_mime_types
-                .contains(&ReadableMime::ApplicationPdf)
+                .contains(&meridian_provider_sdk::media::ReadableMime::ApplicationPdf)
         );
     }
 

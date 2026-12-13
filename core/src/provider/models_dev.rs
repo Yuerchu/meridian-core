@@ -1,5 +1,5 @@
-//! Prices and token-limit metadata from [models.dev](https://models.dev),
-//! applied to model profiles.
+//! Prices, token limits, and derived capabilities from
+//! [models.dev](https://models.dev), applied to model profiles.
 //!
 //! Automatic background sync is **opt-in** (`models_dev.price_sync`, default
 //! `false`, following #170's consent-first rule): when disabled, this module
@@ -7,26 +7,23 @@
 //! still explicitly fetch metadata on demand for a single model or run a batch
 //! diff preview.
 //!
-//! Three things it deliberately does not do.
+//! Capabilities follow the 3-layer priority model (#207):
+//! - **L1** Protocol-level safe defaults (zero hardcoded model IDs; offline-safe
+//!   and never emits HTTP-400-inducing parameters for unknown models).
+//! - **L2** `models.dev` derived capabilities stored in
+//!   `model_profiles.derived_capabilities` (visible, refreshable, offline once
+//!   saved).
+//! - **L3** User manual overrides in `model_profiles.capability_overrides`
+//!   (highest priority; never overwritten by automatic or batch sync).
 //!
-//! It does not silently rewrite a profile somebody has priced. "All four base
-//! rates are NULL" is the one state that means *nobody has said*: `Some(0)` is
-//! an explicit free model, and any other number is a decision. Automatic sync
-//! never overwrites a priced row unless its four base columns already equal
-//! what models.dev says today; explicit batch overwrite requires per-row user
-//! selection.
-//!
-//! It does not price a relay automatically. models.dev lists what a vendor
-//! charges; a relay charges what it likes, and `model_configs.overrides_pricing`
-//! is where that goes. A provider the vendor catalog cannot identify is skipped
-//! by automatic sync and batch pricing (single-model lookup still offers
-//! cross-provider candidates for explicit preview and form prefill).
-//!
-//! It does not decide capabilities. `provider/model_catalog.json` carries the
-//! request shape — `thinking_style` is the field that produces a hard 400 when
-//! wrong — and models.dev's `reasoning` flag is far too coarse to replace it.
+//! Two pricing invariants remain unchanged:
+//! - Automatic sync never silently rewrites a profile somebody has priced
+//!   unless its four base columns already equal what models.dev says today.
+//! - Automatic sync does not price a relay (`model_configs.overrides_pricing`
+//!   or unidentifiable vendor); single-model lookup still offers cross-provider
+//!   candidates for explicit preview and form prefill.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -40,7 +37,12 @@ use crate::db::sea::cap::Db;
 use crate::db::sea::ops;
 use crate::db::types::EpochMs;
 use crate::decimal::Decimal;
+use crate::files::ReadableMime;
+use crate::provider::capabilities::{
+    CapabilityEffort, OverrideField, ProviderCapabilityOverrides, is_safe_fast_mode_header,
+};
 use crate::provider::catalog;
+use crate::provider::{InterleavedReasoningField, ThinkingStyle};
 use crate::util::now_ms;
 
 pub const API_URL: &str = "https://models.dev/api.json";
@@ -64,7 +66,7 @@ pub struct NetworkEgressEntry {
 pub const EGRESS_ENTRY: NetworkEgressEntry = NetworkEgressEntry {
     id: "models_dev",
     url: API_URL,
-    purpose: "Fetch public model pricing and token-limit metadata",
+    purpose: "Fetch public model pricing, token-limit, and capability metadata",
     trigger: "Opt-in 24h background sync (default off) or explicit user fetch",
     sends_user_data: false,
 };
@@ -94,6 +96,7 @@ const PREFERRED_PROVIDER_ORDER: &[&str] = &[
 pub struct ModelFacts {
     pub provider_id: String,
     pub model_id: String,
+    pub canonical_model_id: Option<String>,
     pub name: Option<String>,
     pub context_window: Option<i32>,
     pub max_output_tokens: Option<i32>,
@@ -102,6 +105,7 @@ pub struct ModelFacts {
     pub cache_read_price: Option<Decimal>,
     pub cache_write_price: Option<Decimal>,
     pub pricing_tiers: Vec<PriceTier>,
+    pub derived_capabilities: Option<ProviderCapabilityOverrides>,
 }
 
 impl ModelFacts {
@@ -118,9 +122,22 @@ impl ModelFacts {
         self.context_window.is_some() || self.max_output_tokens.is_some()
     }
 
+    /// Whether any model capability was derived from `models.dev`.
+    pub fn has_capabilities(&self) -> bool {
+        self.derived_capabilities.as_ref().is_some_and(|caps| !caps.is_empty())
+    }
+
+    /// Serializes derived capabilities to validated storage JSON, if present.
+    pub fn derived_capabilities_json(&self) -> Result<Option<String>, String> {
+        match &self.derived_capabilities {
+            Some(caps) if !caps.is_empty() => caps.to_storage_json().map(Some),
+            _ => Ok(None),
+        }
+    }
+
     /// Whether anything useful was said at all.
     fn is_empty(&self) -> bool {
-        !self.has_prices() && !self.has_limits()
+        !self.has_prices() && !self.has_limits() && !self.has_capabilities()
     }
 
     /// Whether two entries agree on the four base token prices.
@@ -134,6 +151,16 @@ impl ModelFacts {
     /// Whether two entries agree on base prices and long-context pricing tiers.
     pub fn same_pricing(&self, other: &Self) -> bool {
         self.same_base_prices(other) && self.pricing_tiers == other.pricing_tiers
+    }
+
+    /// Whether two entries agree on token limits.
+    pub fn same_limits(&self, other: &Self) -> bool {
+        self.context_window == other.context_window && self.max_output_tokens == other.max_output_tokens
+    }
+
+    /// Whether two entries agree on derived capabilities.
+    pub fn same_capabilities(&self, other: &Self) -> bool {
+        self.derived_capabilities == other.derived_capabilities
     }
 }
 
@@ -172,9 +199,7 @@ impl ModelsDevSnapshot {
     }
 
     /// Priced facts for a model reached through one known vendor provider.
-    ///
-    /// Used by automatic sync and batch pricing: entries with limits only and
-    /// no published prices return `None`.
+    #[cfg(test)]
     pub(crate) fn facts(&self, catalog_id: &str, base_url: &str, model_id: &str) -> Option<&ModelFacts> {
         self.facts_any(catalog_id, base_url, model_id)
             .filter(|facts| facts.has_prices())
@@ -464,17 +489,80 @@ struct ApiModel {
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
+    canonical_model_id: Option<String>,
+    #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     release_date: Option<String>,
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
+    tool_call: Option<bool>,
+    #[serde(default)]
+    reasoning: Option<bool>,
+    #[serde(default)]
+    reasoning_options: Option<Vec<ApiReasoningOption>>,
+    #[serde(default)]
+    temperature: Option<bool>,
+    #[serde(default)]
     limit: Option<ApiLimit>,
     #[serde(default)]
     cost: Option<ApiCost>,
     #[serde(default)]
     modalities: Option<ApiModalities>,
+    #[serde(default)]
+    experimental: Option<ApiExperimental>,
+    #[serde(default)]
+    interleaved: Option<ApiInterleaved>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ApiReasoningOption {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    values: Option<Vec<String>>,
+    #[serde(default)]
+    min: Option<i64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    max: Option<i64>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ApiExperimental {
+    #[serde(default)]
+    modes: Option<ApiExperimentalModes>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ApiExperimentalModes {
+    #[serde(default)]
+    fast: Option<ApiExperimentalMode>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ApiExperimentalMode {
+    #[serde(default)]
+    provider: Option<ApiExperimentalModeProvider>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ApiExperimentalModeProvider {
+    #[serde(default)]
+    body: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default)]
+    headers: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum ApiInterleaved {
+    Bool(#[allow(dead_code)] bool),
+    Object {
+        #[serde(default)]
+        field: Option<String>,
+    },
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -537,6 +625,8 @@ struct ApiTierSpec {
 
 #[derive(Debug, serde::Deserialize)]
 struct ApiModalities {
+    #[serde(default)]
+    input: Option<Vec<String>>,
     #[serde(default)]
     output: Option<Vec<String>>,
 }
@@ -622,12 +712,202 @@ fn parse_pricing_tiers(cost: Option<&ApiCost>) -> Vec<PriceTier> {
     parsed
 }
 
+fn origin_vendor_for(provider_id: &str, model: &ApiModel) -> String {
+    if let Some(canonical) = model.canonical_model_id.as_deref().map(str::trim)
+        && let Some((vendor, _)) = canonical.split_once('/')
+        && !vendor.trim().is_empty()
+    {
+        return vendor.trim().to_ascii_lowercase();
+    }
+    provider_id.trim().to_ascii_lowercase()
+}
+
+fn map_input_modalities(inputs: &[String]) -> Vec<ReadableMime> {
+    let mut allowed: BTreeSet<ReadableMime> = BTreeSet::new();
+    for modality in inputs {
+        match modality.trim().to_ascii_lowercase().as_str() {
+            "image" => {
+                allowed.extend(ReadableMime::IMAGES.iter().copied());
+            }
+            "pdf" => {
+                allowed.insert(ReadableMime::ApplicationPdf);
+            }
+            "audio" => {
+                allowed.insert(ReadableMime::AudioMpeg);
+                allowed.insert(ReadableMime::AudioWav);
+                allowed.insert(ReadableMime::AudioOgg);
+            }
+            "video" => {
+                allowed.insert(ReadableMime::VideoMp4);
+                allowed.insert(ReadableMime::VideoWebm);
+            }
+            _ => {}
+        }
+    }
+    ReadableMime::ALL
+        .iter()
+        .copied()
+        .filter(|mime| allowed.contains(mime))
+        .collect()
+}
+
+/// Derives Layer 2 (`ProviderCapabilityOverrides`) from one `models.dev` model
+/// entry. Pure and deterministic — never guesses model-ID-specific overrides.
+fn derive_capabilities(provider_id: &str, model: &ApiModel) -> Option<ProviderCapabilityOverrides> {
+    let mut patch = ProviderCapabilityOverrides::default();
+    let origin_vendor = origin_vendor_for(provider_id, model);
+
+    if let Some(tool_call) = model.tool_call {
+        patch.supports_tools = OverrideField::Set(tool_call);
+    }
+
+    if let Some(temperature) = model.temperature {
+        patch.supports_temperature = OverrideField::Set(temperature);
+        patch.supports_top_p = OverrideField::Set(temperature);
+    }
+
+    if let Some(inputs) = model.modalities.as_ref().and_then(|m| m.input.as_ref())
+        && !inputs.is_empty()
+    {
+        patch.readable_mime_types = OverrideField::Set(map_input_modalities(inputs));
+    }
+
+    match model.reasoning {
+        Some(false) => {
+            patch.supports_thinking = OverrideField::Set(false);
+            patch.supports_thinking_off = OverrideField::Set(true);
+            patch.thinking_style = OverrideField::Set(ThinkingStyle::None);
+            patch.supported_efforts = OverrideField::Set(Vec::new());
+        }
+        Some(true) => {
+            patch.supports_thinking = OverrideField::Set(true);
+            let options = model.reasoning_options.as_deref().unwrap_or(&[]);
+            let has_toggle = options
+                .iter()
+                .any(|opt| opt.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("toggle")));
+            let budget_opt = options.iter().find(|opt| {
+                opt.kind
+                    .as_deref()
+                    .is_some_and(|k| k.eq_ignore_ascii_case("budget_tokens"))
+            });
+            let effort_opt = options
+                .iter()
+                .find(|opt| opt.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("effort")));
+
+            let mut effort_has_none = false;
+            let mut parsed_efforts: Vec<CapabilityEffort> = Vec::new();
+            if let Some(opt) = effort_opt
+                && let Some(values) = opt.values.as_deref()
+            {
+                let mut seen: BTreeSet<CapabilityEffort> = BTreeSet::new();
+                for value in values {
+                    let lower = value.trim().to_ascii_lowercase();
+                    if lower == "none" {
+                        effort_has_none = true;
+                    } else if let Some(effort) = CapabilityEffort::parse(&lower) {
+                        seen.insert(effort);
+                    }
+                }
+                parsed_efforts = seen.into_iter().collect();
+            }
+
+            let (style, supports_off, efforts) = if let Some(budget) = budget_opt {
+                // When `budget_tokens` is declared (including Anthropic 4.5/4.6
+                // models that list both `budget_tokens` and `effort`, plus
+                // Gemini 2.5 Flash/Pro), `Budget` is universally valid without
+                // risking HTTP 400 on models that reject `adaptive`.
+                let can_off = has_toggle || budget.min == Some(0);
+                (ThinkingStyle::Budget, can_off, parsed_efforts)
+            } else if effort_opt.is_some() {
+                let (style, can_off) = match origin_vendor.as_str() {
+                    "anthropic" => {
+                        if has_toggle {
+                            (ThinkingStyle::Adaptive, true)
+                        } else {
+                            (ThinkingStyle::AlwaysOn, false)
+                        }
+                    }
+                    "deepseek" => {
+                        if has_toggle {
+                            (ThinkingStyle::ToggleOff, true)
+                        } else {
+                            (ThinkingStyle::EffortOnly, false)
+                        }
+                    }
+                    _ => (ThinkingStyle::EffortOnly, has_toggle || effort_has_none),
+                };
+                (style, can_off, parsed_efforts)
+            } else if has_toggle {
+                let style = match origin_vendor.as_str() {
+                    "anthropic" => ThinkingStyle::Adaptive,
+                    "deepseek" => ThinkingStyle::ToggleOff,
+                    _ => ThinkingStyle::EffortOnly,
+                };
+                (style, true, Vec::new())
+            } else {
+                let style = match origin_vendor.as_str() {
+                    "anthropic" => ThinkingStyle::AlwaysOn,
+                    _ => ThinkingStyle::EffortOnly,
+                };
+                (style, false, Vec::new())
+            };
+
+            patch.thinking_style = OverrideField::Set(style);
+            patch.supports_thinking_off = OverrideField::Set(supports_off);
+            patch.supported_efforts = OverrideField::Set(efforts);
+        }
+        None => {}
+    }
+
+    if let Some(fast) = model
+        .experimental
+        .as_ref()
+        .and_then(|exp| exp.modes.as_ref())
+        .and_then(|modes| modes.fast.as_ref())
+        && let Some(prov) = fast.provider.as_ref()
+        && (prov.body.as_ref().is_some_and(|body| !body.is_empty())
+            || prov.headers.as_ref().is_some_and(|headers| !headers.is_empty()))
+    {
+        patch.supports_fast = OverrideField::Set(true);
+        let mut safe_headers: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(headers) = prov.headers.as_ref() {
+            for (name, value) in headers {
+                if is_safe_fast_mode_header(name, value) {
+                    safe_headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+                }
+            }
+        }
+        patch.fast_mode_headers = OverrideField::Set(safe_headers);
+    } else if model.reasoning.is_some() || model.tool_call.is_some() || model.temperature.is_some() {
+        patch.supports_fast = OverrideField::Set(false);
+        patch.fast_mode_headers = OverrideField::Set(BTreeMap::new());
+    }
+
+    if let Some(ApiInterleaved::Object { field: Some(raw_field) }) = &model.interleaved
+        && let Ok(parsed) = InterleavedReasoningField::parse(&raw_field.trim().to_ascii_lowercase())
+    {
+        patch.interleaved_reasoning_field = OverrideField::Set(Some(parsed));
+    }
+
+    if patch.is_empty() || patch.validate().is_err() {
+        None
+    } else {
+        Some(patch)
+    }
+}
+
 fn facts_of(provider_id: &str, model_id: &str, model: &ApiModel) -> ModelFacts {
     let cost = model.cost.as_ref();
     let limit = model.limit.as_ref();
     ModelFacts {
         provider_id: provider_id.to_owned(),
         model_id: model_id.to_owned(),
+        canonical_model_id: model
+            .canonical_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         name: model
             .name
             .as_deref()
@@ -641,6 +921,7 @@ fn facts_of(provider_id: &str, model_id: &str, model: &ApiModel) -> ModelFacts {
         cache_read_price: cost.and_then(|cost| price(cost.cache_read.as_ref())),
         cache_write_price: cost.and_then(|cost| price(cost.cache_write.as_ref())),
         pricing_tiers: parse_pricing_tiers(cost),
+        derived_capabilities: derive_capabilities(provider_id, model),
     }
 }
 
@@ -715,6 +996,19 @@ fn strip_version_segment(url: &str) -> Option<&str> {
     }
     let tail = &last[1 + digits..];
     (tail.is_empty() || tail.to_ascii_lowercase().starts_with("beta")).then_some(head)
+}
+
+/// Whether automatic sync may write/refresh L2 `derived_capabilities` on this
+/// profile. Never touches L3 `capability_overrides`.
+pub(crate) fn may_write_capabilities(profile: &model_profile::Model, facts: &ModelFacts) -> bool {
+    if !facts.has_capabilities() {
+        return false;
+    }
+    match profile.capability_source {
+        Some(model_profile::CapabilitySource::Manual) => false,
+        Some(model_profile::CapabilitySource::ModelsDev) => true,
+        None => profile.derived_capabilities.is_none(),
+    }
 }
 
 /// Whether this profile's four rates may be written silently by automatic sync.
@@ -1232,6 +1526,8 @@ mod tests {
             routing_policy: crate::provider::RoutingPolicy::StickyManual,
             is_archived: SqlBool::FALSE,
             pricing_source: None,
+            derived_capabilities: None,
+            capability_source: None,
         }
     }
 
@@ -1239,6 +1535,7 @@ mod tests {
         ModelFacts {
             provider_id: "anthropic".into(),
             model_id: "claude-sonnet-4".into(),
+            canonical_model_id: None,
             name: Some("Claude Sonnet 4".into()),
             context_window: Some(200_000),
             max_output_tokens: Some(64_000),
@@ -1247,6 +1544,7 @@ mod tests {
             cache_read_price: price_of("0.3"),
             cache_write_price: price_of("3.75"),
             pricing_tiers: Vec::new(),
+            derived_capabilities: None,
         }
     }
 
@@ -1424,5 +1722,339 @@ mod tests {
         let saved = ops::model_profile::get(&db, "profile").await.unwrap().unwrap();
         assert_eq!(saved.input_price, price_of("3"));
         assert_eq!(saved.pricing_source, Some(model_profile::PricingSource::ModelsDev));
+    }
+
+    #[test]
+    fn derives_capabilities_across_all_major_model_families() {
+        let doc = r#"{
+            "anthropic": {
+                "models": {
+                    "claude-opus-5-5": {
+                        "id": "claude-opus-5-5",
+                        "canonical_model_id": "anthropic/claude-opus-5-5",
+                        "reasoning": true,
+                        "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high", "xhigh", "max"]}],
+                        "tool_call": true,
+                        "temperature": false,
+                        "modalities": {"input": ["text", "image", "pdf"], "output": ["text"]},
+                        "limit": {"context": 1000000, "output": 128000},
+                        "experimental": {"modes": {"fast": {"provider": {"body": {"speed": "fast"}}}}}
+                    },
+                    "claude-opus-5": {
+                        "id": "claude-opus-5",
+                        "canonical_model_id": "anthropic/claude-opus-5",
+                        "reasoning": true,
+                        "reasoning_options": [{"type": "toggle"}, {"type": "effort", "values": ["low", "medium", "high", "xhigh", "max"]}],
+                        "tool_call": true,
+                        "temperature": false,
+                        "modalities": {"input": ["text", "image", "pdf"], "output": ["text"]},
+                        "experimental": {"modes": {"fast": {"provider": {"body": {"speed": "fast"}, "headers": {"anthropic-beta": "fast-mode-2026-02-01", "Authorization": "Bearer must-strip"}}}}}
+                    },
+                    "claude-opus-4-5": {
+                        "id": "claude-opus-4-5",
+                        "canonical_model_id": "anthropic/claude-opus-4-5",
+                        "reasoning": true,
+                        "reasoning_options": [{"type": "toggle"}, {"type": "effort", "values": ["low", "medium", "high"]}, {"type": "budget_tokens", "min": 1024}],
+                        "tool_call": true,
+                        "temperature": true,
+                        "modalities": {"input": ["text", "image", "pdf"], "output": ["text"]}
+                    },
+                    "claude-haiku-4-5": {
+                        "id": "claude-haiku-4-5",
+                        "reasoning": true,
+                        "reasoning_options": [{"type": "toggle"}, {"type": "budget_tokens", "min": 1024}],
+                        "tool_call": true,
+                        "temperature": true,
+                        "modalities": {"input": ["text", "image"], "output": ["text"]}
+                    }
+                }
+            },
+            "openai": {
+                "models": {
+                    "gpt-5.4": {
+                        "id": "gpt-5.4",
+                        "reasoning": true,
+                        "reasoning_options": [{"type": "effort", "values": ["none", "low", "medium", "high", "xhigh"]}],
+                        "tool_call": true,
+                        "temperature": true,
+                        "modalities": {"input": ["text", "image", "pdf"], "output": ["text"]},
+                        "experimental": {"modes": {"fast": {"provider": {"body": {"service_tier": "priority"}}}}}
+                    },
+                    "gpt-4o": {
+                        "id": "gpt-4o",
+                        "reasoning": false,
+                        "tool_call": true,
+                        "temperature": true,
+                        "modalities": {"input": ["text", "image"], "output": ["text"]}
+                    }
+                }
+            },
+            "google": {
+                "models": {
+                    "gemini-2.5-flash": {
+                        "id": "gemini-2.5-flash",
+                        "reasoning": true,
+                        "reasoning_options": [{"type": "toggle"}, {"type": "budget_tokens", "min": 0, "max": 24576}],
+                        "tool_call": true,
+                        "temperature": true,
+                        "modalities": {"input": ["text", "image", "audio", "video", "pdf"], "output": ["text"]}
+                    },
+                    "gemini-2.5-pro": {
+                        "id": "gemini-2.5-pro",
+                        "reasoning": true,
+                        "reasoning_options": [{"type": "budget_tokens", "min": 128, "max": 32768}],
+                        "tool_call": true,
+                        "temperature": true,
+                        "modalities": {"input": ["text", "image", "audio", "video", "pdf"], "output": ["text"]}
+                    },
+                    "gemini-3-flash-preview": {
+                        "id": "gemini-3-flash-preview",
+                        "reasoning": true,
+                        "reasoning_options": [{"type": "effort", "values": ["minimal", "low", "medium", "high"]}],
+                        "tool_call": true,
+                        "temperature": true,
+                        "modalities": {"input": ["text", "image", "video", "audio", "pdf"], "output": ["text"]}
+                    }
+                }
+            },
+            "deepseek": {
+                "models": {
+                    "deepseek-v4-flash": {
+                        "id": "deepseek-v4-flash",
+                        "canonical_model_id": "deepseek/deepseek-v4.1-flash-1017",
+                        "reasoning": true,
+                        "reasoning_options": [{"type": "toggle"}, {"type": "effort", "values": ["low", "high", "max"]}],
+                        "tool_call": true,
+                        "temperature": true,
+                        "modalities": {"input": ["text", "image"], "output": ["text"]},
+                        "interleaved": {"field": "reasoning_content"}
+                    }
+                }
+            },
+            "xai": {
+                "models": {
+                    "grok-4.20-0309-non-reasoning": {
+                        "id": "grok-4.20-0309-non-reasoning",
+                        "reasoning": false,
+                        "tool_call": true,
+                        "temperature": true,
+                        "modalities": {"input": ["text", "image"], "output": ["text"]}
+                    },
+                    "grok-4.20-0309-reasoning": {
+                        "id": "grok-4.20-0309-reasoning",
+                        "reasoning": true,
+                        "reasoning_options": [],
+                        "tool_call": true,
+                        "temperature": true,
+                        "modalities": {"input": ["text", "image"], "output": ["text"]}
+                    },
+                    "grok-4.6": {
+                        "id": "grok-4.6",
+                        "reasoning": true,
+                        "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high", "xhigh"]}],
+                        "tool_call": true,
+                        "temperature": true,
+                        "modalities": {"input": ["text", "image", "pdf"], "output": ["text"]}
+                    }
+                }
+            }
+        }"#;
+        let snap = snapshot(doc);
+
+        // Claude Opus 5.5: AlwaysOn, no thinking off, no temperature, fast WITHOUT beta header.
+        let opus55 = snap
+            .facts_any("anthropic", "https://api.anthropic.com", "claude-opus-5-5")
+            .unwrap()
+            .derived_capabilities
+            .as_ref()
+            .unwrap();
+        assert_eq!(opus55.supports_thinking, OverrideField::Set(true));
+        assert_eq!(opus55.thinking_style, OverrideField::Set(ThinkingStyle::AlwaysOn));
+        assert_eq!(opus55.supports_thinking_off, OverrideField::Set(false));
+        assert_eq!(opus55.supports_temperature, OverrideField::Set(false));
+        assert_eq!(opus55.supports_top_p, OverrideField::Set(false));
+        assert_eq!(opus55.supports_fast, OverrideField::Set(true));
+        assert_eq!(opus55.fast_mode_headers, OverrideField::Set(BTreeMap::new()));
+        assert_eq!(
+            opus55.supported_efforts,
+            OverrideField::Set(vec![
+                CapabilityEffort::Low,
+                CapabilityEffort::Medium,
+                CapabilityEffort::High,
+                CapabilityEffort::Xhigh,
+                CapabilityEffort::Max,
+            ])
+        );
+
+        // Claude Opus 5: Adaptive, thinking off allowed, fast WITH safe beta header (auth stripped).
+        let opus5 = snap
+            .facts_any("anthropic", "https://api.anthropic.com", "claude-opus-5")
+            .unwrap()
+            .derived_capabilities
+            .as_ref()
+            .unwrap();
+        assert_eq!(opus5.thinking_style, OverrideField::Set(ThinkingStyle::Adaptive));
+        assert_eq!(opus5.supports_thinking_off, OverrideField::Set(true));
+        assert_eq!(
+            opus5.fast_mode_headers,
+            OverrideField::Set(BTreeMap::from([(
+                "anthropic-beta".to_owned(),
+                "fast-mode-2026-02-01".to_owned()
+            )]))
+        );
+
+        // Claude Opus 4.5 (both budget_tokens & effort): Budget + efforts preserved.
+        let opus45 = snap
+            .facts_any("anthropic", "https://api.anthropic.com", "claude-opus-4-5")
+            .unwrap()
+            .derived_capabilities
+            .as_ref()
+            .unwrap();
+        assert_eq!(opus45.thinking_style, OverrideField::Set(ThinkingStyle::Budget));
+        assert_eq!(opus45.supports_thinking_off, OverrideField::Set(true));
+        assert_eq!(
+            opus45.supported_efforts,
+            OverrideField::Set(vec![
+                CapabilityEffort::Low,
+                CapabilityEffort::Medium,
+                CapabilityEffort::High,
+            ])
+        );
+
+        // Claude Haiku 4.5 (budget only): Budget, empty efforts, image-only (no PDF).
+        let haiku45 = snap
+            .facts_any("anthropic", "https://api.anthropic.com", "claude-haiku-4-5")
+            .unwrap()
+            .derived_capabilities
+            .as_ref()
+            .unwrap();
+        assert_eq!(haiku45.thinking_style, OverrideField::Set(ThinkingStyle::Budget));
+        assert_eq!(haiku45.supported_efforts, OverrideField::Set(vec![]));
+        assert!(
+            !haiku45
+                .readable_mime_types
+                .as_option()
+                .unwrap()
+                .contains(&ReadableMime::ApplicationPdf)
+        );
+
+        // OpenAI GPT-5.4: "none" in effort values => supports_thinking_off=true, filtered out of efforts.
+        let gpt54 = snap
+            .facts_any("openai", "https://api.openai.com", "gpt-5.4")
+            .unwrap()
+            .derived_capabilities
+            .as_ref()
+            .unwrap();
+        assert_eq!(gpt54.thinking_style, OverrideField::Set(ThinkingStyle::EffortOnly));
+        assert_eq!(gpt54.supports_thinking_off, OverrideField::Set(true));
+        assert_eq!(
+            gpt54.supported_efforts,
+            OverrideField::Set(vec![
+                CapabilityEffort::Low,
+                CapabilityEffort::Medium,
+                CapabilityEffort::High,
+                CapabilityEffort::Xhigh,
+            ])
+        );
+        assert_eq!(gpt54.supports_fast, OverrideField::Set(true));
+
+        // OpenAI GPT-4o: non-reasoning.
+        let gpt4o = snap
+            .facts_any("openai", "https://api.openai.com", "gpt-4o")
+            .unwrap()
+            .derived_capabilities
+            .as_ref()
+            .unwrap();
+        assert_eq!(gpt4o.supports_thinking, OverrideField::Set(false));
+        assert_eq!(gpt4o.thinking_style, OverrideField::Set(ThinkingStyle::None));
+
+        // Google Gemini 2.5 Flash vs Pro vs Gemini 3.
+        let g25f = snap
+            .facts_any(
+                "google",
+                "https://generativelanguage.googleapis.com",
+                "gemini-2.5-flash",
+            )
+            .unwrap()
+            .derived_capabilities
+            .as_ref()
+            .unwrap();
+        assert_eq!(g25f.thinking_style, OverrideField::Set(ThinkingStyle::Budget));
+        assert_eq!(g25f.supports_thinking_off, OverrideField::Set(true));
+        assert_eq!(g25f.readable_mime_types, OverrideField::Set(ReadableMime::ALL.to_vec()));
+
+        let g25p = snap
+            .facts_any("google", "https://generativelanguage.googleapis.com", "gemini-2.5-pro")
+            .unwrap()
+            .derived_capabilities
+            .as_ref()
+            .unwrap();
+        assert_eq!(g25p.thinking_style, OverrideField::Set(ThinkingStyle::Budget));
+        assert_eq!(g25p.supports_thinking_off, OverrideField::Set(false));
+
+        let g3f = snap
+            .facts_any(
+                "google",
+                "https://generativelanguage.googleapis.com",
+                "gemini-3-flash-preview",
+            )
+            .unwrap()
+            .derived_capabilities
+            .as_ref()
+            .unwrap();
+        assert_eq!(g3f.thinking_style, OverrideField::Set(ThinkingStyle::EffortOnly));
+        assert_eq!(g3f.supports_thinking_off, OverrideField::Set(false));
+        assert_eq!(
+            g3f.supported_efforts,
+            OverrideField::Set(vec![
+                CapabilityEffort::Minimal,
+                CapabilityEffort::Low,
+                CapabilityEffort::Medium,
+                CapabilityEffort::High,
+            ])
+        );
+
+        // DeepSeek V4 Flash: ToggleOff + interleaved reasoning_content.
+        let ds = snap
+            .facts_any("deepseek", "https://api.deepseek.com", "deepseek-v4-flash")
+            .unwrap()
+            .derived_capabilities
+            .as_ref()
+            .unwrap();
+        assert_eq!(ds.thinking_style, OverrideField::Set(ThinkingStyle::ToggleOff));
+        assert_eq!(ds.supports_thinking_off, OverrideField::Set(true));
+        assert_eq!(
+            ds.interleaved_reasoning_field,
+            OverrideField::Set(Some(InterleavedReasoningField::ReasoningContent))
+        );
+
+        // xAI Grok variants.
+        let grok_nr = snap
+            .facts_any("xai", "https://api.x.ai", "grok-4.20-0309-non-reasoning")
+            .unwrap()
+            .derived_capabilities
+            .as_ref()
+            .unwrap();
+        assert_eq!(grok_nr.supports_thinking, OverrideField::Set(false));
+        assert_eq!(grok_nr.thinking_style, OverrideField::Set(ThinkingStyle::None));
+
+        let grok_r = snap
+            .facts_any("xai", "https://api.x.ai", "grok-4.20-0309-reasoning")
+            .unwrap()
+            .derived_capabilities
+            .as_ref()
+            .unwrap();
+        assert_eq!(grok_r.supports_thinking, OverrideField::Set(true));
+        assert_eq!(grok_r.thinking_style, OverrideField::Set(ThinkingStyle::EffortOnly));
+        assert_eq!(grok_r.supports_thinking_off, OverrideField::Set(false));
+
+        let grok46 = snap
+            .facts_any("xai", "https://api.x.ai", "grok-4.6")
+            .unwrap()
+            .derived_capabilities
+            .as_ref()
+            .unwrap();
+        assert_eq!(grok46.thinking_style, OverrideField::Set(ThinkingStyle::EffortOnly));
+        assert_eq!(grok46.supports_thinking_off, OverrideField::Set(false));
     }
 }

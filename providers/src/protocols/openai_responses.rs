@@ -2201,7 +2201,26 @@ mod tests {
     }
 
     fn body_for(model: &str, mutate: impl FnOnce(&mut ChatParams)) -> serde_json::Value {
-        let caps = crate::capabilities::resolve("openai", Some("responses"), model);
+        let mut caps = crate::capabilities::resolve("openai", Some("responses"), model);
+        if model.starts_with("gpt-5.6") {
+            crate::capabilities::apply_overrides(
+                &mut caps,
+                Some(
+                    r#"{
+                        "supports_thinking": true,
+                        "thinking_style": "effort_only",
+                        "supported_efforts": ["low", "medium", "high", "xhigh", "max"],
+                        "default_effort": "low",
+                        "supports_temperature": true,
+                        "supports_top_p": true,
+                        "supports_fast": true,
+                        "supports_verbosity": true,
+                        "default_verbosity": "low"
+                    }"#,
+                ),
+            )
+            .unwrap();
+        }
         let mut params = ChatParams {
             model: model.into(),
             ..Default::default()

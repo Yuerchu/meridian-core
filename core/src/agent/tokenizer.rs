@@ -273,7 +273,7 @@ const HEADROOM_CAP: usize = 8_000;
 /// there because nothing in that path claims output space; we send `max_tokens`
 /// on every request, and most providers count it against the same window — so
 /// the same 90% leaves a request the provider has to refuse.
-fn safe_threshold(context_limit: usize, max_output: usize) -> usize {
+pub(crate) fn safe_threshold(context_limit: usize, max_output: usize) -> usize {
     let reserve = max_output.min(OUTPUT_RESERVE_CAP);
     let headroom = (context_limit / 20).min(HEADROOM_CAP);
     // Never below half the window. A configuration that would put it there is

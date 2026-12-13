@@ -498,6 +498,14 @@ pub(super) fn statements(name: &str, set: TableSet) -> Result<Vec<String>, DbErr
             ],
             set,
         ),
+        "m0029_model_profile_derived_capabilities" => raw(
+            vec![
+                "ALTER TABLE model_profiles ADD COLUMN derived_capabilities TEXT".into(),
+                "ALTER TABLE model_profiles ADD COLUMN capability_source TEXT CHECK (capability_source IN ('manual', 'models_dev'))"
+                    .into(),
+            ],
+            set,
+        ),
         other => return Err(DbErr::Migration(format!("unknown PostgreSQL migration {other}"))),
     };
     Ok(statements)

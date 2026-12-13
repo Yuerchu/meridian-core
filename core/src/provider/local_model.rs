@@ -4,7 +4,7 @@
 #[cfg(test)]
 use std::path::PathBuf;
 
-use litert_lm::model_info::ModelInfo;
+pub use litert_lm::model_info::ModelInfo;
 pub use meridian_provider_sdk::chat::LocalInferenceBackend;
 pub use meridian_providers::local_model::{
     Backend, FileStamp, LocalModelSnapshot, Modality, ModelKind, NpuBrand, SamplerType, engine_config, inspect,

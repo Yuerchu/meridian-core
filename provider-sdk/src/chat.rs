@@ -1,6 +1,7 @@
 //! Core chat provider trait, normalized messages/events/usage, capabilities,
 //! and wire message rendering shared by every chat protocol implementation.
 
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -848,6 +849,13 @@ pub struct ChatParams {
     pub thinking_budget: Option<i32>,
     pub thinking_effort: Option<String>,
     pub fast: bool,
+    /// Optional wire headers required when `fast` mode is active (e.g.
+    /// `{"anthropic-beta": "fast-mode-2026-02-01"}` for older Anthropic fast
+    /// preview models; empty when only `body.speed = "fast"` is needed).
+    pub fast_mode_headers: BTreeMap<String, String>,
+    /// Optional interleaved reasoning replay field on assistant tool-call turns
+    /// for OpenAI Chat Completions relays (e.g. `reasoning_content`).
+    pub interleaved_reasoning_field: Option<InterleavedReasoningField>,
     pub verbosity: Option<String>,
     pub cache_key: Option<String>,
     pub cache_ttl: Option<PromptCacheTtl>,
@@ -1103,6 +1111,33 @@ pub enum ThinkingStyle {
     ToggleOff,
 }
 
+/// Closed allowlist of interleaved reasoning replay field names on OpenAI Chat
+/// Completions assistant tool-call turns (as declared by `models.dev`'s
+/// `interleaved.field`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterleavedReasoningField {
+    ReasoningContent,
+    ReasoningDetails,
+}
+
+impl InterleavedReasoningField {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReasoningContent => "reasoning_content",
+            Self::ReasoningDetails => "reasoning_details",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "reasoning_content" => Ok(Self::ReasoningContent),
+            "reasoning_details" => Ok(Self::ReasoningDetails),
+            other => Err(format!("unknown interleaved reasoning field `{other}`")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderCapabilities {
@@ -1120,6 +1155,8 @@ pub struct ProviderCapabilities {
     pub supported_efforts: Vec<String>,
     pub default_effort: Option<String>,
     pub supports_fast: bool,
+    pub fast_mode_headers: BTreeMap<String, String>,
+    pub interleaved_reasoning_field: Option<InterleavedReasoningField>,
     pub supports_verbosity: bool,
     pub default_verbosity: Option<String>,
     pub server_tools: Vec<ServerToolKind>,
@@ -1354,7 +1391,9 @@ mod capability_contract_tests {
     fn provider_capabilities_are_a_closed_complete_wire_contract() {
         let value = serde_json::to_value(ProviderCapabilities::default()).unwrap();
         let object = value.as_object().unwrap();
-        assert_eq!(object.len(), 23);
+        assert_eq!(object.len(), 25);
+        assert!(object.get("fast_mode_headers").is_some());
+        assert!(object.get("interleaved_reasoning_field").is_some());
         assert!(object.get("readable_mime_types").is_some());
         assert!(object.get("supports_images").is_none());
         assert!(object.get("supports_pdf").is_none());

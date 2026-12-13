@@ -33,7 +33,12 @@ pub struct EffectiveModelConfig {
     pub context_window: i32,
     pub compact_threshold: i32,
     pub max_output_tokens: Option<i32>,
+    /// L2 `models.dev` derived capability patch stored on the profile.
+    pub derived_capabilities: Option<String>,
+    /// L3 user-authored capability overrides stored on the profile.
     pub capability_overrides: Option<String>,
+    /// L3b deployment-specific capability overrides stored on `model_configs`.
+    pub deployment_capability_overrides: Option<String>,
     pub input_price: Option<Decimal>,
     pub output_price: Option<Decimal>,
     pub cache_read_price: Option<Decimal>,
@@ -87,7 +92,9 @@ pub fn effective(config: &config_entity::Model, profile: &model_profile::Model) 
         context_window: profile.context_window,
         compact_threshold: profile.compact_threshold,
         max_output_tokens: profile.max_output_tokens,
+        derived_capabilities: profile.derived_capabilities.clone(),
         capability_overrides: profile.capability_overrides.clone(),
+        deployment_capability_overrides: config.capability_overrides.clone(),
         input_price,
         output_price,
         cache_read_price,
@@ -159,6 +166,8 @@ mod tests {
             routing_policy: crate::provider::RoutingPolicy::StickyManual,
             is_archived: SqlBool::FALSE,
             pricing_source: None,
+            derived_capabilities: None,
+            capability_source: None,
         }
     }
 

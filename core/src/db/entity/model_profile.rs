@@ -26,6 +26,19 @@ checked_text_enum!(
     }
 );
 
+checked_text_enum!(
+    /// Who manages L2 `derived_capabilities` on a `model_profiles` row.
+    ///
+    /// - `None`: never populated from `models.dev` yet.
+    /// - `ModelsDev`: populated/refreshed from `models.dev`.
+    /// - `Manual`: explicitly cleared or taken over by the user (automatic
+    ///   `models.dev` sync leaves `derived_capabilities` untouched).
+    CapabilitySource {
+        Manual = "manual",
+        ModelsDev = "models_dev",
+    }
+);
+
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "model_profiles")]
 pub struct Model {
@@ -53,6 +66,8 @@ pub struct Model {
     pub routing_policy: RoutingPolicy,
     pub is_archived: SqlBool,
     pub pricing_source: Option<PricingSource>,
+    pub derived_capabilities: Option<String>,
+    pub capability_source: Option<CapabilitySource>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -81,6 +96,8 @@ pub struct ModelProfileChangeset {
     pub cache_ttl: Option<PromptCacheTtl>,
     pub pricing_tiers: Option<String>,
     pub capability_overrides: Option<String>,
+    pub derived_capabilities: Option<String>,
+    pub capability_source: Option<CapabilitySource>,
     pub pricing_source: Option<PricingSource>,
     pub updated_at: EpochMs,
 }
@@ -102,6 +119,8 @@ impl ModelProfileChangeset {
             cache_ttl: Set(self.cache_ttl),
             pricing_tiers: Set(self.pricing_tiers),
             capability_overrides: Set(self.capability_overrides),
+            derived_capabilities: Set(self.derived_capabilities),
+            capability_source: Set(self.capability_source),
             pricing_source: Set(self.pricing_source),
             updated_at: Set(self.updated_at),
             ..Default::default()
