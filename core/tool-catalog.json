@@ -353,7 +353,7 @@
     },
     {
       "bridged": false,
-      "description": "Click at `(x, y)` inside a verified foreground window. Immediately aborts if another window stole focus, the desktop is locked, or the kill switch is active.",
+      "description": "Click at `(x, y)` inside a verified window. If Meridian itself currently holds foreground (for example right after the user clicked Approve), focus is handed back to the verified target automatically; otherwise aborts if another window stole focus, the user is actively moving the mouse, the desktop is locked, or the kill switch is active.",
       "name": "computer_click",
       "parameters": {
         "properties": {
@@ -515,7 +515,7 @@
     },
     {
       "bridged": false,
-      "description": "Press a key or hotkey chord (e.g. `[\"ctrl\", \"k\"]`, `[\"enter\"]`, `[\"esc\"]`) in a verified foreground window.",
+      "description": "Press a key or hotkey chord (e.g. `[\"ctrl\", \"k\"]`, `[\"enter\"]`, `[\"esc\"]`) in a verified window, handing foreground back from Meridian automatically if needed.",
       "name": "computer_press_key",
       "parameters": {
         "properties": {
@@ -560,7 +560,7 @@
     },
     {
       "bridged": false,
-      "description": "Scroll vertically at `(x, y)` in a verified foreground window (`delta_y > 0` scrolls up, `< 0` scrolls down).",
+      "description": "Scroll vertically at `(x, y)` in a verified window (`delta_y > 0` scrolls up, `< 0` scrolls down), handing foreground back from Meridian automatically if needed and yielding if the user is actively moving the mouse.",
       "name": "computer_scroll",
       "parameters": {
         "properties": {
@@ -620,7 +620,7 @@
     },
     {
       "bridged": false,
-      "description": "Enter UTF-8 text (including Chinese, multiline text, and emoji) into the focused control of a verified foreground window using clipboard paste (`Ctrl+V`), optionally pressing Enter to submit. Re-checks the foreground window and process immediately before pasting and before pressing Enter.",
+      "description": "Enter UTF-8 text (including Chinese, multiline text, and emoji) into the focused control of a verified window using clipboard paste (`Ctrl+V`), optionally pressing Enter to submit. Hands foreground back from Meridian automatically if needed, and re-checks the foreground window and process immediately before pasting and before pressing Enter.",
       "name": "computer_type_text",
       "parameters": {
         "properties": {
