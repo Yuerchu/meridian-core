@@ -309,8 +309,10 @@ impl Tool for ComputerClickTool {
     }
 
     fn description(&self) -> &str {
-        "Click at `(x, y)` inside a verified foreground window. Immediately aborts if another window stole focus, \
-         the desktop is locked, or the kill switch is active."
+        "Click at `(x, y)` inside a verified window. If Meridian itself currently holds foreground (for example right \
+         after the user clicked Approve), focus is handed back to the verified target automatically; otherwise aborts \
+         if another window stole focus, the user is actively moving the mouse, the desktop is locked, or the kill \
+         switch is active."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -396,8 +398,9 @@ impl Tool for ComputerTypeTextTool {
 
     fn description(&self) -> &str {
         "Enter UTF-8 text (including Chinese, multiline text, and emoji) into the focused control of a verified \
-         foreground window using clipboard paste (`Ctrl+V`), optionally pressing Enter to submit. Re-checks the \
-         foreground window and process immediately before pasting and before pressing Enter."
+         window using clipboard paste (`Ctrl+V`), optionally pressing Enter to submit. Hands foreground back from \
+         Meridian automatically if needed, and re-checks the foreground window and process immediately before pasting \
+         and before pressing Enter."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -466,7 +469,8 @@ impl Tool for ComputerPressKeyTool {
     }
 
     fn description(&self) -> &str {
-        "Press a key or hotkey chord (e.g. `[\"ctrl\", \"k\"]`, `[\"enter\"]`, `[\"esc\"]`) in a verified foreground window."
+        "Press a key or hotkey chord (e.g. `[\"ctrl\", \"k\"]`, `[\"enter\"]`, `[\"esc\"]`) in a verified window, \
+         handing foreground back from Meridian automatically if needed."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -536,7 +540,8 @@ impl Tool for ComputerScrollTool {
     }
 
     fn description(&self) -> &str {
-        "Scroll vertically at `(x, y)` in a verified foreground window (`delta_y > 0` scrolls up, `< 0` scrolls down)."
+        "Scroll vertically at `(x, y)` in a verified window (`delta_y > 0` scrolls up, `< 0` scrolls down), handing \
+         foreground back from Meridian automatically if needed and yielding if the user is actively moving the mouse."
     }
 
     fn parameters_schema(&self) -> Value {

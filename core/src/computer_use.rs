@@ -13,8 +13,13 @@
 //!   1. Interactive desktop check (`OpenInputDesktop` rejects lock screen /
 //!      Winlogon / UAC desktops loudly instead of clicking blind).
 //!   2. Physical kill switch (cursor in top-left 3x3 corner or Ctrl+Shift+Esc).
-//!   3. Millisecond foreground `HWND` + process-name assertion immediately prior
-//!      to injecting any mouse or keyboard event (prevents focus-steal mis-sends).
+//!   3. User-input yield gate (wait for mouse buttons to release after clicking
+//!      Approve, yield if the user is actively moving the cursor, and restore
+//!      the pointer afterwards).
+//!   4. Foreground `HWND` + process-name guard: if Meridian's own process owns
+//!      foreground (because the user just approved a tool card), atomically
+//!      hand foreground back to the verified target window; if any third-party
+//!      window owns foreground, fail closed immediately.
 
 use serde::{Deserialize, Serialize};
 
@@ -79,6 +84,34 @@ pub enum CoordSpace {
     Screen,
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForegroundPlan {
+    /// Target window is already in the foreground.
+    AlreadyTarget,
+    /// Meridian itself holds foreground (e.g. user just clicked Approve); safe
+    /// to hand focus back to the verified target window.
+    RestoreFromSelf,
+    /// Another third-party window holds foreground — refuse loudly.
+    RefuseThirdParty,
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn classify_foreground(fg_hwnd: i64, fg_pid: u32, target_hwnd: i64, self_pid: u32) -> ForegroundPlan {
+    if fg_hwnd == target_hwnd {
+        ForegroundPlan::AlreadyTarget
+    } else if fg_hwnd != 0 && fg_pid == self_pid {
+        ForegroundPlan::RestoreFromSelf
+    } else {
+        ForegroundPlan::RefuseThirdParty
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn cursor_moved_beyond(a: (i32, i32), b: (i32, i32), threshold_px: i32) -> bool {
+    (a.0 - b.0).abs() > threshold_px || (a.1 - b.1).abs() > threshold_px
+}
+
 #[cfg(target_os = "windows")]
 mod win {
     use std::ffi::OsString;
@@ -109,7 +142,7 @@ mod win {
         CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -117,13 +150,14 @@ mod win {
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
         MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
         MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
-        VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+        VK_LBUTTON, VK_LEFT, VK_MBUTTON, VK_MENU, VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT,
+        VK_SPACE, VK_TAB, VK_UP,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW,
         GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
-        SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow,
-        ShowWindow,
+        SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetCursorPos,
+        SetForegroundWindow, ShowWindow,
     };
 
     #[link(name = "user32")]
@@ -133,10 +167,14 @@ mod win {
 
     const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 
-    use super::{CaptureResult, CoordSpace, MouseButton, UiNode, WindowInfo};
+    use super::{
+        CaptureResult, CoordSpace, ForegroundPlan, MouseButton, UiNode, WindowInfo, classify_foreground,
+        cursor_moved_beyond,
+    };
 
     const CF_UNICODETEXT: u32 = 13;
     const DESKTOP_READOBJECTS: u32 = 0x0001;
+    const MOUSE_IDLE_THRESHOLD_PX: i32 = 4;
 
     /// Fail closed when the interactive desktop is locked (Winlogon) or UAC.
     pub fn check_desktop_interactive() -> Result<(), String> {
@@ -232,6 +270,110 @@ mod win {
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
             pid
+        }
+    }
+
+    /// Wait briefly for mouse buttons to be released (e.g. right after the user
+    /// clicks Approve in Meridian) so injected input never collides with a held
+    /// button and turns a click into an accidental drag.
+    fn wait_mouse_buttons_released() -> Result<(), String> {
+        for _ in 0..27 {
+            check_kill_switch()?;
+            unsafe {
+                let left = (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0;
+                let right = (GetAsyncKeyState(VK_RBUTTON as i32) as u16 & 0x8000) != 0;
+                let middle = (GetAsyncKeyState(VK_MBUTTON as i32) as u16 & 0x8000) != 0;
+                if !left && !right && !middle {
+                    return Ok(());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Err("User mouse button is still held; Computer Use yielded instead of competing for input.".into())
+    }
+
+    fn current_cursor_pos() -> Result<(i32, i32), String> {
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) == 0 {
+                return Err("GetCursorPos failed.".into());
+            }
+            Ok((pt.x, pt.y))
+        }
+    }
+
+    /// Confirm the user is not actively moving the mouse before warping the
+    /// cursor, returning the resting coordinates so we can restore them after
+    /// the synthetic click/scroll.
+    fn wait_cursor_idle_and_capture_pos() -> Result<(i32, i32), String> {
+        let mut prev = current_cursor_pos()?;
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(60));
+            check_kill_switch()?;
+            let now = current_cursor_pos()?;
+            if !cursor_moved_beyond(prev, now, MOUSE_IDLE_THRESHOLD_PX) {
+                return Ok(now);
+            }
+            prev = now;
+        }
+        Err("User is actively moving the mouse; Computer Use yielded control.".into())
+    }
+
+    /// Restore the user's pointer after a synthetic mouse action, unless the
+    /// user already moved it away from the target spot.
+    fn restore_cursor_if_untouched(prev: (i32, i32), injected: (i32, i32)) {
+        std::thread::sleep(Duration::from_millis(25));
+        if let Ok(now) = current_cursor_pos()
+            && !cursor_moved_beyond(now, injected, MOUSE_IDLE_THRESHOLD_PX)
+        {
+            unsafe {
+                let _ = SetCursorPos(prev.0, prev.1);
+            }
+        }
+    }
+
+    fn activate_verified_window(expected_hwnd: i64, expected_process: &str) -> Result<(), String> {
+        let target = expected_hwnd as HWND;
+        unsafe {
+            if IsWindow(target) == 0 {
+                return Err(format!("Window hwnd={expected_hwnd} does not exist."));
+            }
+            let actual_proc = process_name_for_pid(window_pid(target));
+            let expected = expected_process.trim();
+            if !expected.is_empty() && !actual_proc.eq_ignore_ascii_case(expected) {
+                return Err(format!(
+                    "Process mismatch before focus: expected `{expected}`, got `{actual_proc}`."
+                ));
+            }
+            if IsIconic(target) != 0 {
+                ShowWindow(target, SW_RESTORE);
+            }
+            SetForegroundWindow(target);
+        }
+        for _ in 0..15 {
+            check_kill_switch()?;
+            if unsafe { GetForegroundWindow() } == target {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_foreground_target(expected_hwnd, expected_process)
+    }
+
+    /// Ensure the verified target window owns foreground before mutating input.
+    ///
+    /// If Meridian itself holds foreground (typically because the user just
+    /// clicked Approve in the Meridian window), automatically hand focus back
+    /// to the verified target instead of deadlocking. If any unrelated
+    /// third-party window owns foreground, fail closed.
+    pub fn ensure_target_foreground(expected_hwnd: i64, expected_process: &str) -> Result<(), String> {
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_pid = if fg == 0 { 0 } else { window_pid(fg) };
+        let self_pid = unsafe { GetCurrentProcessId() };
+        match classify_foreground(fg as i64, fg_pid, expected_hwnd, self_pid) {
+            ForegroundPlan::AlreadyTarget => assert_foreground_target(expected_hwnd, expected_process),
+            ForegroundPlan::RestoreFromSelf => activate_verified_window(expected_hwnd, expected_process),
+            ForegroundPlan::RefuseThirdParty => assert_foreground_target(expected_hwnd, expected_process),
         }
     }
 
@@ -576,25 +718,11 @@ mod win {
     pub fn focus_window(hwnd: i64, expected_process: &str) -> Result<WindowInfo, String> {
         check_desktop_interactive()?;
         check_kill_switch()?;
+        wait_mouse_buttons_released()?;
+        activate_verified_window(hwnd, expected_process)?;
         let target = hwnd as HWND;
         unsafe {
-            if IsWindow(target) == 0 {
-                return Err(format!("Window hwnd={hwnd} does not exist."));
-            }
             let actual_proc = process_name_for_pid(window_pid(target));
-            let expected = expected_process.trim();
-            if !expected.is_empty() && !actual_proc.eq_ignore_ascii_case(expected) {
-                return Err(format!(
-                    "Process mismatch before focus: expected `{expected}`, got `{actual_proc}`."
-                ));
-            }
-            if IsIconic(target) != 0 {
-                ShowWindow(target, SW_RESTORE);
-            }
-            SetForegroundWindow(target);
-            std::thread::sleep(Duration::from_millis(80));
-            assert_foreground_target(hwnd, expected_process)?;
-
             let mut rect = RECT {
                 left: 0,
                 top: 0,
@@ -690,7 +818,9 @@ mod win {
     ) -> Result<(i32, i32), String> {
         check_desktop_interactive()?;
         check_kill_switch()?;
-        assert_foreground_target(hwnd, expected_process)?;
+        wait_mouse_buttons_released()?;
+        let prev_cursor = wait_cursor_idle_and_capture_pos()?;
+        ensure_target_foreground(hwnd, expected_process)?;
 
         let (sx, sy) = match coord_space {
             CoordSpace::Screen => (x, y),
@@ -725,6 +855,7 @@ mod win {
             seq.push(mouse_input(ax, ay, 0, move_flags | up_flag));
         }
         send_inputs(&seq)?;
+        restore_cursor_if_untouched(prev_cursor, (sx, sy));
         Ok((sx, sy))
     }
 
@@ -794,7 +925,8 @@ mod win {
     ) -> Result<(), String> {
         check_desktop_interactive()?;
         check_kill_switch()?;
-        assert_foreground_target(hwnd, expected_process)?;
+        wait_mouse_buttons_released()?;
+        ensure_target_foreground(hwnd, expected_process)?;
 
         let previous = if restore_clipboard { read_clipboard_text() } else { None };
         write_clipboard_text(text)?;
@@ -860,7 +992,8 @@ mod win {
         }
         check_desktop_interactive()?;
         check_kill_switch()?;
-        assert_foreground_target(hwnd, expected_process)?;
+        wait_mouse_buttons_released()?;
+        ensure_target_foreground(hwnd, expected_process)?;
 
         let vks: Vec<VIRTUAL_KEY> = keys.iter().map(|k| parse_vk(k)).collect::<Result<_, _>>()?;
         let mut seq = Vec::with_capacity(vks.len() * 2);
@@ -883,7 +1016,9 @@ mod win {
     ) -> Result<(), String> {
         check_desktop_interactive()?;
         check_kill_switch()?;
-        assert_foreground_target(hwnd, expected_process)?;
+        wait_mouse_buttons_released()?;
+        let prev_cursor = wait_cursor_idle_and_capture_pos()?;
+        ensure_target_foreground(hwnd, expected_process)?;
 
         let (sx, sy) = match coord_space {
             CoordSpace::Screen => (x, y),
@@ -906,14 +1041,16 @@ mod win {
         send_inputs(&[
             mouse_input(ax, ay, 0, move_flags),
             mouse_input(ax, ay, wheel_delta, MOUSEEVENTF_WHEEL),
-        ])
+        ])?;
+        restore_cursor_if_untouched(prev_cursor, (sx, sy));
+        Ok(())
     }
 }
 
 #[cfg(target_os = "windows")]
 pub use win::{
-    assert_foreground_target, capture_window, check_desktop_interactive, check_kill_switch, click, focus_window,
-    inspect_ui_tree, list_windows, press_keys, scroll, type_text,
+    assert_foreground_target, capture_window, check_desktop_interactive, check_kill_switch, click,
+    ensure_target_foreground, focus_window, inspect_ui_tree, list_windows, press_keys, scroll, type_text,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -975,6 +1112,29 @@ pub fn scroll(
     _delta_y: i32,
 ) -> Result<(), String> {
     Err("Computer Use is currently implemented on Windows only.".into())
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn classify_foreground_distinguishes_target_self_and_third_party() {
+        assert_eq!(classify_foreground(100, 42, 100, 99), ForegroundPlan::AlreadyTarget);
+        // Meridian itself holds foreground after user clicked Approve -> safe to hand back.
+        assert_eq!(classify_foreground(200, 99, 100, 99), ForegroundPlan::RestoreFromSelf);
+        // Unrelated third-party window owns foreground -> refuse loudly.
+        assert_eq!(classify_foreground(300, 777, 100, 99), ForegroundPlan::RefuseThirdParty);
+        // Null foreground handle must never trigger self-restore even if pid matches.
+        assert_eq!(classify_foreground(0, 99, 100, 99), ForegroundPlan::RefuseThirdParty);
+    }
+
+    #[test]
+    fn cursor_motion_threshold_filters_jitter_and_detects_active_movement() {
+        assert!(!cursor_moved_beyond((500, 500), (504, 496), 4));
+        assert!(cursor_moved_beyond((500, 500), (505, 500), 4));
+        assert!(cursor_moved_beyond((500, 500), (500, 495), 4));
+    }
 }
 
 #[cfg(all(test, target_os = "windows"))]
