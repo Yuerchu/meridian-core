@@ -73,18 +73,98 @@ const MAX_CONSECUTIVE_DENIALS: u32 = 3;
 /// this many times is not going to finish.
 const MAX_DENIALS_PER_TURN: u32 = 10;
 
+/// Tool-family scopes that can be configured to pause and ask the user when
+/// the automatic reviewer returns `Outcome::Deny` (instead of refusing outright).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenyAskScope {
+    /// Regular chat / coding / MCP / custom tools.
+    Chat,
+    /// Desktop Computer Use tools (`computer_*`).
+    ComputerUse,
+    /// Mobile Phone Use tools (`phone_*`).
+    PhoneUse,
+}
+
+impl DenyAskScope {
+    pub const ALL: [Self; 3] = [Self::Chat, Self::ComputerUse, Self::PhoneUse];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::ComputerUse => "computer_use",
+            Self::PhoneUse => "phone_use",
+        }
+    }
+
+    pub fn for_tool(tool_name: &str) -> Self {
+        if tool_name.starts_with("computer_") {
+            Self::ComputerUse
+        } else if tool_name.starts_with("phone_") {
+            Self::PhoneUse
+        } else {
+            Self::Chat
+        }
+    }
+}
+
+pub fn parse_deny_ask_scopes(raw: &str) -> Result<Vec<DenyAskScope>, String> {
+    let parsed: Vec<DenyAskScope> = serde_json::from_str(raw)
+        .map_err(|error| format!("preference autoreview.ask_user_on_deny_scopes is invalid JSON array: {error}"))?;
+    Ok(dedupe_scopes(parsed))
+}
+
+pub fn encode_deny_ask_scopes(scopes: &[DenyAskScope]) -> Result<String, String> {
+    let canonical = dedupe_scopes(scopes.iter().copied());
+    serde_json::to_string(&canonical)
+        .map_err(|error| format!("failed to serialize autoreview.ask_user_on_deny_scopes: {error}"))
+}
+
+fn dedupe_scopes(scopes: impl IntoIterator<Item = DenyAskScope>) -> Vec<DenyAskScope> {
+    let mut out = Vec::new();
+    for scope in scopes {
+        if !out.contains(&scope) {
+            out.push(scope);
+        }
+    }
+    out
+}
+
 /// What the user configured. Read once when the turn starts: a setting that
 /// changed mid-turn would mean two halves of one turn judged by different rules.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Settings {
     pub enabled: bool,
     /// `provider:model`, the same shape `hooks.review_model` uses.
     pub model: Option<String>,
     /// Whether a first pass that is unsure may spend a second, tool-using one.
     pub escalate: bool,
+    /// When true and an interactive UI is present (`!unattended`), a reviewer
+    /// `Outcome::Deny` on a tool whose scope is listed in
+    /// `ask_user_on_deny_scopes` hands the decision to the user instead of
+    /// refusing immediately.
+    pub ask_user_on_deny: bool,
+    /// Which tool families pause for human confirmation when `ask_user_on_deny`
+    /// is enabled.
+    pub ask_user_on_deny_scopes: Vec<DenyAskScope>,
     pub allow_rules: String,
     pub deny_rules: String,
     pub environment: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: None,
+            escalate: false,
+            ask_user_on_deny: false,
+            ask_user_on_deny_scopes: DenyAskScope::ALL.to_vec(),
+            allow_rules: String::new(),
+            deny_rules: String::new(),
+            environment: String::new(),
+        }
+    }
 }
 
 impl Settings {
@@ -95,13 +175,27 @@ impl Settings {
                 .await
                 .map_err(|error| format!("failed to read preference {key}: {error}"))
         };
+        let enabled = parse_stored_bool("autoreview.enabled", read("autoreview.enabled").await?, false)?;
+        let model = read("autoreview.model").await?.filter(|m| !m.trim().is_empty());
+        // Defaults on: the escalating pass is what keeps false denials
+        // from making the whole mode unusable, and it only runs when the
+        // cheap pass was not sure.
+        let escalate = parse_stored_bool("autoreview.escalate", read("autoreview.escalate").await?, true)?;
+        let ask_user_on_deny = parse_stored_bool(
+            "autoreview.ask_user_on_deny",
+            read("autoreview.ask_user_on_deny").await?,
+            false,
+        )?;
+        let ask_user_on_deny_scopes = match read("autoreview.ask_user_on_deny_scopes").await? {
+            None => DenyAskScope::ALL.to_vec(),
+            Some(raw) => parse_deny_ask_scopes(&raw)?,
+        };
         Ok(Settings {
-            enabled: parse_stored_bool("autoreview.enabled", read("autoreview.enabled").await?, false)?,
-            model: read("autoreview.model").await?.filter(|m| !m.trim().is_empty()),
-            // Defaults on: the escalating pass is what keeps false positives
-            // from making the whole mode unusable, and it only runs when the
-            // cheap pass was not sure.
-            escalate: parse_stored_bool("autoreview.escalate", read("autoreview.escalate").await?, true)?,
+            enabled,
+            model,
+            escalate,
+            ask_user_on_deny,
+            ask_user_on_deny_scopes,
             allow_rules: read("autoreview.allow_rules").await?.unwrap_or_default(),
             deny_rules: read("autoreview.deny_rules").await?.unwrap_or_default(),
             environment: read("autoreview.environment").await?.unwrap_or_default(),
@@ -189,6 +283,19 @@ pub(crate) fn activate_settings(
 
 pub(crate) fn refuses_on_miss(unattended: bool, fail_closed: &HashSet<String>, name: &str) -> bool {
     unattended || fail_closed.contains(name)
+}
+
+pub(crate) fn should_ask_user_on_deny(
+    settings: &Settings,
+    unattended: bool,
+    fail_closed: &HashSet<String>,
+    tool_name: &str,
+) -> bool {
+    if unattended || fail_closed.contains(tool_name) || !settings.ask_user_on_deny {
+        return false;
+    }
+    let scope = DenyAskScope::for_tool(tool_name);
+    settings.ask_user_on_deny_scopes.contains(&scope)
 }
 
 #[derive(Debug, Default)]
@@ -743,20 +850,30 @@ impl Approvals for AutoReviewed<'_> {
                 Ok(Some(ApprovalDecision::Approved))
             }
             Read::Verdict(a) => {
-                let tripped = active.circuit.lock().map(|mut c| c.denied()).unwrap_or(false);
                 active.announce(assistant_message_id, call, &event_verdict);
+                let ask_user = should_ask_user_on_deny(
+                    &active.settings,
+                    active.context.unattended,
+                    &active.context.fail_closed,
+                    &call.name,
+                );
                 tracing::info!(
                     tool = %call.name,
                     risk = ?a.risk,
                     authorization = ?a.authorization,
                     stage = ?verdict.stage,
+                    ask_user,
                     "auto review denied a tool call"
                 );
-                let mut reason = a.rationale.clone();
-                if tripped {
-                    reason.push_str("\n（本轮拒绝次数已达上限，后续操作将一律拒绝。）");
-                }
-                Ok(Some(ApprovalDecision::Denied(Some(reason))))
+                self.handle_denial(
+                    ask_user,
+                    &active.circuit,
+                    assistant_message_id,
+                    call,
+                    retry,
+                    &a.rationale,
+                )
+                .await
             }
             Read::Unreadable(why) => {
                 // The same reason as the `Err` arm above, and the same event:
@@ -778,6 +895,44 @@ impl Approvals for AutoReviewed<'_> {
 }
 
 impl AutoReviewed<'_> {
+    /// Reviewer returned `Outcome::Deny`. Either refuse outright or pause and
+    /// hand the call to the user when `ask_user` is enabled for this tool's
+    /// scope (keeping the circuit breaker aligned with the final human answer).
+    async fn handle_denial(
+        &self,
+        ask_user: bool,
+        circuit: &Mutex<Circuit>,
+        assistant_message_id: &str,
+        call: &ToolCall,
+        retry: Option<crate::agent::engine::Escalation<'_>>,
+        rationale: &str,
+    ) -> Result<Option<ApprovalDecision>, String> {
+        if !ask_user {
+            let tripped = circuit.lock().map(|mut c| c.denied()).unwrap_or(false);
+            let mut reason = rationale.to_string();
+            if tripped {
+                reason.push_str("\n（本轮拒绝次数已达上限，后续操作将一律拒绝。）");
+            }
+            return Ok(Some(ApprovalDecision::Denied(Some(reason))));
+        }
+
+        let decision = self.inner.ask(assistant_message_id, call, retry).await?;
+        match &decision {
+            Some(ApprovalDecision::Approved) => {
+                if let Ok(mut c) = circuit.lock() {
+                    c.allowed();
+                }
+            }
+            Some(ApprovalDecision::Denied(_)) => {
+                if let Ok(mut c) = circuit.lock() {
+                    c.denied();
+                }
+            }
+            Some(ApprovalDecision::Response(_)) | None => {}
+        }
+        Ok(decision)
+    }
+
     /// No verdict. Fall back to a person if there is one, refuse if there is not.
     ///
     /// Takes the flag rather than the whole `Active`, because this is the one
@@ -845,6 +1000,8 @@ mod tests {
 
         assert!(!settings.enabled);
         assert!(settings.escalate);
+        assert!(!settings.ask_user_on_deny);
+        assert_eq!(settings.ask_user_on_deny_scopes, DenyAskScope::ALL.to_vec());
         assert!(settings.model.is_none());
         assert!(settings.allow_rules.is_empty());
         assert!(settings.deny_rules.is_empty());
@@ -853,7 +1010,11 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_auto_review_boole_are_not_defaulted() {
-        for (key, value) in [("autoreview.enabled", "1"), ("autoreview.escalate", "FALSE")] {
+        for (key, value) in [
+            ("autoreview.enabled", "1"),
+            ("autoreview.escalate", "FALSE"),
+            ("autoreview.ask_user_on_deny", "yes"),
+        ] {
             let db = sea_test_db().await;
             set_preference(&db, key, value).await;
             let error = load(&db)
@@ -861,6 +1022,111 @@ mod tests {
                 .expect_err("malformed stored boolean must fail settings loading");
             assert!(error.contains(key), "{key}: {error}");
         }
+    }
+
+    #[tokio::test]
+    async fn ask_user_on_deny_scopes_roundtrip_and_reject_unknown_values() {
+        let db = sea_test_db().await;
+        set_preference(&db, "autoreview.ask_user_on_deny", "true").await;
+        set_preference(
+            &db,
+            "autoreview.ask_user_on_deny_scopes",
+            r#"["computer_use","phone_use","computer_use"]"#,
+        )
+        .await;
+        let settings = load(&db).await.unwrap();
+        assert!(settings.ask_user_on_deny);
+        assert_eq!(
+            settings.ask_user_on_deny_scopes,
+            vec![DenyAskScope::ComputerUse, DenyAskScope::PhoneUse]
+        );
+
+        let bad_db = sea_test_db().await;
+        set_preference(&bad_db, "autoreview.ask_user_on_deny_scopes", r#"["unknown_scope"]"#).await;
+        let err = load(&bad_db)
+            .await
+            .expect_err("unknown scope value must fail settings loading");
+        assert!(err.contains("autoreview.ask_user_on_deny_scopes"), "{err}");
+    }
+
+    #[test]
+    fn should_ask_user_on_deny_respects_toggle_scopes_unattended_and_fail_closed() {
+        let mut settings = Settings {
+            ask_user_on_deny: true,
+            ask_user_on_deny_scopes: vec![DenyAskScope::ComputerUse, DenyAskScope::PhoneUse],
+            ..Settings::default()
+        };
+        let empty = HashSet::new();
+        let restricted = HashSet::from(["computer_click".to_string()]);
+
+        assert!(should_ask_user_on_deny(&settings, false, &empty, "computer_click"));
+        assert!(should_ask_user_on_deny(&settings, false, &empty, "phone_tap"));
+        assert!(!should_ask_user_on_deny(&settings, false, &empty, "run_command"));
+        assert!(!should_ask_user_on_deny(&settings, true, &empty, "computer_click"));
+        assert!(!should_ask_user_on_deny(
+            &settings,
+            false,
+            &restricted,
+            "computer_click"
+        ));
+
+        settings.ask_user_on_deny = false;
+        assert!(!should_ask_user_on_deny(&settings, false, &empty, "computer_click"));
+    }
+
+    #[tokio::test]
+    async fn denial_handed_to_human_resets_circuit_on_allow_and_counts_on_deny() {
+        struct FixedAsker {
+            calls: AtomicUsize,
+            approve: bool,
+        }
+        #[async_trait::async_trait]
+        impl Approvals for FixedAsker {
+            async fn ask(
+                &self,
+                _assistant_message_id: &str,
+                _call: &ToolCall,
+                _retry: Option<crate::agent::engine::Escalation<'_>>,
+            ) -> Result<Option<ApprovalDecision>, String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.approve {
+                    Ok(Some(ApprovalDecision::Approved))
+                } else {
+                    Ok(Some(ApprovalDecision::Denied(Some("user said no".into()))))
+                }
+            }
+        }
+
+        let approving = FixedAsker {
+            calls: AtomicUsize::new(0),
+            approve: true,
+        };
+        let wrapped = AutoReviewed::inert(&approving);
+        let circuit = Mutex::new(Circuit {
+            consecutive: 2,
+            total: 2,
+            tripped: false,
+        });
+        let decision = wrapped
+            .handle_denial(true, &circuit, "m1", &call("computer_click"), None, "risky")
+            .await
+            .unwrap();
+        assert!(matches!(decision, Some(ApprovalDecision::Approved)));
+        assert_eq!(approving.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(circuit.lock().unwrap().consecutive, 0);
+
+        let denying = FixedAsker {
+            calls: AtomicUsize::new(0),
+            approve: false,
+        };
+        let wrapped_deny = AutoReviewed::inert(&denying);
+        let decision = wrapped_deny
+            .handle_denial(false, &circuit, "m1", &call("run_command"), None, "blocked")
+            .await
+            .unwrap();
+        assert!(matches!(decision, Some(ApprovalDecision::Denied(Some(ref r))) if r.contains("blocked")));
+        assert_eq!(denying.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(circuit.lock().unwrap().consecutive, 1);
     }
 
     #[test]
