@@ -84,6 +84,7 @@ pub enum CoordSpace {
     Screen,
 }
 
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ForegroundPlan {
     /// Target window is already in the foreground.
@@ -95,6 +96,7 @@ pub(crate) enum ForegroundPlan {
     RefuseThirdParty,
 }
 
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn classify_foreground(fg_hwnd: i64, fg_pid: u32, target_hwnd: i64, self_pid: u32) -> ForegroundPlan {
     if fg_hwnd == target_hwnd {
         ForegroundPlan::AlreadyTarget
@@ -105,6 +107,7 @@ pub(crate) fn classify_foreground(fg_hwnd: i64, fg_pid: u32, target_hwnd: i64, s
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn cursor_moved_beyond(a: (i32, i32), b: (i32, i32), threshold_px: i32) -> bool {
     (a.0 - b.0).abs() > threshold_px || (a.1 - b.1).abs() > threshold_px
 }
