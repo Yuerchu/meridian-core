@@ -125,6 +125,8 @@ mod tests {
             "computer_capture",
             "computer_inspect_ui",
         ]);
+        #[cfg(target_os = "android")]
+        plan.extend(["phone_list_apps", "phone_capture", "phone_inspect_ui"]);
         assert_eq!(set(r.builtin_names_where(|s| s.plan_mode)), plan, "plan mode");
         assert_eq!(
             set(r.builtin_names_where(|s| s.explore)),
@@ -165,6 +167,8 @@ mod tests {
             "computer_capture",
             "computer_inspect_ui",
         ]);
+        #[cfg(target_os = "android")]
+        parallel.extend(["phone_list_apps", "phone_capture", "phone_inspect_ui"]);
         assert_eq!(set(r.builtin_names_where(|s| s.parallel)), parallel, "parallel-safe");
         assert_eq!(
             set(r.builtin_names_where(|s| s.loop_handled)),

@@ -324,10 +324,18 @@
     },
     {
       "bridged": false,
-      "description": "Capture a screenshot of a specific window in the background (via PrintWindow, without stealing focus) or the primary screen when `hwnd` is omitted. Returns the PNG image plus exact original vs. scaled dimensions so coordinates map accurately.",
+      "description": "Capture a screenshot of a specific window in the background (via PrintWindow, without stealing focus) or the primary screen when `hwnd` is omitted. Returns the PNG image plus exact original vs. scaled dimensions so coordinates map accurately, with optional Set-of-Marks `[ID]` overlays and coordinate grid.",
       "name": "computer_capture",
       "parameters": {
         "properties": {
+          "annotate": {
+            "description": "Overlay Set-of-Marks `[ID]` bounding boxes from Windows UI Automation when `hwnd` is set (default false).",
+            "type": "boolean"
+          },
+          "draw_grid": {
+            "description": "Overlay a 200px original-coordinate reference grid on the screenshot (default false).",
+            "type": "boolean"
+          },
           "hwnd": {
             "description": "Target window handle from `computer_list_windows`. Omit to capture the full primary screen.",
             "type": "integer"
