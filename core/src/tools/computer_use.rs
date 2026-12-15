@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::computer_use::{self, CoordSpace, MouseButton};
+use crate::som_annotator::{self, SomElement, SomOptions, SomRole};
 
 use super::spec::{Effect, ToolSpec};
 use super::{MediaOut, Permission, Tool, ToolContext, ToolOutput, description_property};
@@ -93,7 +94,7 @@ impl Tool for ComputerCaptureTool {
     fn description(&self) -> &str {
         "Capture a screenshot of a specific window in the background (via PrintWindow, without stealing focus) \
          or the primary screen when `hwnd` is omitted. Returns the PNG image plus exact original vs. scaled dimensions \
-         so coordinates map accurately."
+         so coordinates map accurately, with optional Set-of-Marks `[ID]` overlays and coordinate grid."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -109,6 +110,14 @@ impl Tool for ComputerCaptureTool {
                     "minimum": 320,
                     "maximum": 2560,
                     "description": "Maximum output image width in pixels (default 1280). Scale ratios are returned in metadata."
+                },
+                "annotate": {
+                    "type": "boolean",
+                    "description": "Overlay Set-of-Marks `[ID]` bounding boxes from Windows UI Automation when `hwnd` is set (default false)."
+                },
+                "draw_grid": {
+                    "type": "boolean",
+                    "description": "Overlay a 200px original-coordinate reference grid on the screenshot (default false)."
                 }
             }
         })
@@ -130,14 +139,70 @@ impl Tool for ComputerCaptureTool {
             .and_then(Value::as_u64)
             .unwrap_or(1280)
             .clamp(320, 2560) as u32;
+        let annotate = args.get("annotate").and_then(Value::as_bool).unwrap_or(false);
+        let draw_grid = args.get("draw_grid").and_then(Value::as_bool).unwrap_or(false);
 
         let captured = tokio::task::spawn_blocking(move || computer_use::capture_window(hwnd, max_width))
             .await
             .map_err(|e| format!("computer_capture worker failed: {e}"))??;
 
+        let ui_nodes = if annotate && let Some(target_hwnd) = hwnd {
+            tokio::task::spawn_blocking(move || computer_use::inspect_ui_tree(target_hwnd, 6, 120))
+                .await
+                .map_err(|e| format!("computer_capture UIA worker failed: {e}"))?
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let png_bytes = if annotate || draw_grid {
+            let som_elements: Vec<SomElement> = ui_nodes
+                .iter()
+                .filter(|n| !n.is_offscreen && n.width > 0 && n.height > 0)
+                .map(|n| {
+                    let lower = n.control_type.to_ascii_lowercase();
+                    let role = if lower.contains("edit") || lower.contains("text") {
+                        SomRole::Editable
+                    } else if lower.contains("button")
+                        || lower.contains("link")
+                        || lower.contains("tab")
+                        || lower.contains("menu")
+                        || lower.contains("item")
+                    {
+                        SomRole::Clickable
+                    } else if lower.contains("scroll") || lower.contains("list") {
+                        SomRole::Scrollable
+                    } else {
+                        SomRole::Other
+                    };
+                    SomElement {
+                        id: n.index,
+                        x: n.x - captured.window_x,
+                        y: n.y - captured.window_y,
+                        width: n.width,
+                        height: n.height,
+                        role,
+                    }
+                })
+                .collect();
+            som_annotator::annotate_png(
+                &captured.png_bytes,
+                captured.orig_width,
+                captured.orig_height,
+                &som_elements,
+                SomOptions {
+                    draw_elements: annotate,
+                    draw_grid,
+                    grid_step_px: 200,
+                },
+            )?
+        } else {
+            captured.png_bytes
+        };
+
         let scale_x = captured.orig_width as f64 / captured.image_width.max(1) as f64;
         let scale_y = captured.orig_height as f64 / captured.image_height.max(1) as f64;
-        let meta = json!({
+        let mut meta = json!({
             "hwnd": hwnd,
             "window_x": captured.window_x,
             "window_y": captured.window_y,
@@ -147,13 +212,17 @@ impl Tool for ComputerCaptureTool {
             "image_height": captured.image_height,
             "scale_x": scale_x,
             "scale_y": scale_y,
+            "annotated": annotate,
             "note": "To convert an (img_x, img_y) point on the returned image to window-relative coordinates, multiply by (scale_x, scale_y)."
         });
+        if annotate {
+            meta["elements"] = serde_json::to_value(&ui_nodes).unwrap_or(Value::Array(Vec::new()));
+        }
         Ok(ToolOutput {
             text: meta.to_string(),
             media: vec![MediaOut::Bytes {
                 mime: "image/png".to_owned(),
-                bytes: captured.png_bytes,
+                bytes: png_bytes,
                 name: Some("capture.png".to_owned()),
             }],
         })

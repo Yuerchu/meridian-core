@@ -19,6 +19,7 @@ pub mod list_directory;
 pub mod media_gen;
 pub mod memory;
 pub mod move_file;
+pub mod phone_use;
 pub mod plan;
 pub mod reach;
 pub mod read_conversation;
@@ -723,6 +724,17 @@ impl ToolRegistry {
             Arc::new(computer_use::ComputerTypeTextTool),
             Arc::new(computer_use::ComputerPressKeyTool),
             Arc::new(computer_use::ComputerScrollTool),
+        ]);
+        #[cfg(target_os = "android")]
+        tools.extend([
+            Arc::new(phone_use::PhoneListAppsTool::new()) as Arc<dyn Tool>,
+            Arc::new(phone_use::PhoneCaptureTool::new()),
+            Arc::new(phone_use::PhoneInspectUiTool::new()),
+            Arc::new(phone_use::PhoneLaunchAppTool::new()),
+            Arc::new(phone_use::PhoneTapTool::new()),
+            Arc::new(phone_use::PhoneSwipeTool::new()),
+            Arc::new(phone_use::PhoneTypeTextTool::new()),
+            Arc::new(phone_use::PhonePressKeyTool::new()),
         ]);
         Self {
             builtin: tools,

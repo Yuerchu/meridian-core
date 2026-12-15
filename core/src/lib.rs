@@ -46,6 +46,7 @@ pub mod media;
 /// somebody over a webhook. Not desktop-only: it is an HTTP client, not a
 /// server.
 pub mod notify;
+pub mod phone_use;
 pub mod plan_files;
 pub mod provider;
 pub mod redaction;
@@ -55,6 +56,7 @@ pub mod sandbox;
 pub mod secrets;
 pub mod services;
 pub mod sleep_inhibitor;
+pub mod som_annotator;
 pub mod state;
 pub mod tools;
 pub mod tts;
