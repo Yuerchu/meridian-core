@@ -66,7 +66,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Ported from Codex (Apache-2.0)
 keyring = { version = "3.6", default-features = false, features = ["crypto-rust"] }
+# Retained strictly for one-time migration of legacy `local.age` files into v2 `local.vault`.
 age = "0.13"
+scrypt = { version = "0.12", default-features = false }
+zeroize = "1"
 anyhow = "1"
 base64 = "0.23"
 ring = "0.17"

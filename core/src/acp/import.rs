@@ -182,7 +182,7 @@ pub async fn discover(
     agent_id: Option<&str>,
     cwd: Option<&str>,
 ) -> Result<Vec<DiscoveredSession>, String> {
-    let profile = AcpAgentProfile::resolve(&services.db, agent_id).await?;
+    let profile = AcpAgentProfile::resolve(&services.db, &services.secrets, agent_id).await?;
     let listed = list_sessions(services, &profile, cwd).await?;
 
     let owners = sea_ops::acp_session::owners(&services.db, &profile.id)
@@ -352,7 +352,7 @@ pub async fn import(services: &Services, listed: &ImportRequest) -> Result<Impor
         return Err(format!("`{cwd}` is not a folder any more"));
     }
 
-    let profile = AcpAgentProfile::resolve(&services.db, listed.agent_id.as_deref()).await?;
+    let profile = AcpAgentProfile::resolve(&services.db, &services.secrets, listed.agent_id.as_deref()).await?;
 
     // pool-read-before-write: fail fast before spawning an adapter process (which takes seconds
     // and must not hold a write lock); the UNIQUE (agent_id, acp_session_id) index enforces

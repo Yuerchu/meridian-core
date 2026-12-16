@@ -226,7 +226,10 @@ impl std::ops::Deref for Services {
 #[cfg(any(test, feature = "test-support"))]
 pub async fn bare_services(dir: &std::path::Path) -> Services {
     let sea = crate::db::sea::file_test_db(dir).await;
-    let secrets = Arc::new(crate::secrets::SecretsManager::new(dir.to_path_buf()));
+    let secrets = Arc::new(crate::secrets::SecretsManager::new_with_keyring_store(
+        dir.to_path_buf(),
+        Arc::new(crate::keyring::test_support::MockKeyringStore::new()),
+    ));
     let events = EventBus::new();
     let media_runner = Arc::new(crate::media::MediaRunner::new(
         sea.clone(),

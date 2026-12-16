@@ -1,4 +1,5 @@
 pub mod actor;
+pub mod credentials;
 pub mod policy;
 pub mod protocol;
 pub mod stdio;
