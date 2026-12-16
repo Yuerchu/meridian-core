@@ -203,6 +203,8 @@ fn parse_stored_u32(key: &str, raw: Option<String>, default: u32) -> Result<u32,
 pub async fn migrate_legacy_token(db: &Db, secrets: &SecretsManager) -> Result<(), String> {
     use crate::db::sea::ops::preference;
 
+    // pool-read-before-write: SecretsManager file/keyring I/O must not run under a SQLite write lock;
+    // the follow-up write transaction only deletes hooks.token after the encrypted write succeeds.
     let legacy = preference::get(db, "hooks.token")
         .await
         .map_err(|error| format!("failed to read legacy preference hooks.token: {error}"))?;

@@ -157,6 +157,8 @@ pub async fn hydrate_servers(
 /// Touches neither the secret store nor writes to SQLite when no legacy
 /// plaintext columns remain.
 pub async fn migrate_plaintext_credentials(db: &Db, secrets: &SecretsManager) -> Result<(), String> {
+    // pool-read-before-write: SecretsManager file/keyring I/O must not run under a SQLite write lock;
+    // the follow-up write transaction only clears plaintext columns after the encrypted write succeeds.
     let rows = mcp_server_ops::list(db)
         .await
         .map_err(|error| format!("failed to list MCP servers for credential migration: {error}"))?;

@@ -99,6 +99,8 @@ pub async fn delete_agent_env(secrets: &SecretsManager, agent_id: &str) -> Resul
 pub async fn migrate_plaintext_env(db: &Db, secrets: &SecretsManager) -> Result<(), String> {
     use crate::db::sea::ops::acp_agent::{self as acp_agent_ops, AcpAgentChangeset};
 
+    // pool-read-before-write: SecretsManager file/keyring I/O must not run under a SQLite write lock;
+    // the follow-up write transaction only clears env_json after the encrypted write succeeds.
     let rows = acp_agent_ops::list(db)
         .await
         .map_err(|error| format!("failed to list ACP agents for env migration: {error}"))?;
