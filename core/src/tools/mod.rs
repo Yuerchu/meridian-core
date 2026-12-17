@@ -726,16 +726,7 @@ impl ToolRegistry {
             Arc::new(computer_use::ComputerScrollTool),
         ]);
         #[cfg(target_os = "android")]
-        tools.extend([
-            Arc::new(phone_use::PhoneListAppsTool::new()) as Arc<dyn Tool>,
-            Arc::new(phone_use::PhoneCaptureTool::new()),
-            Arc::new(phone_use::PhoneInspectUiTool::new()),
-            Arc::new(phone_use::PhoneLaunchAppTool::new()),
-            Arc::new(phone_use::PhoneTapTool::new()),
-            Arc::new(phone_use::PhoneSwipeTool::new()),
-            Arc::new(phone_use::PhoneTypeTextTool::new()),
-            Arc::new(phone_use::PhonePressKeyTool::new()),
-        ]);
+        tools.extend(phone_use::all_tools());
         Self {
             builtin: tools,
             custom: std::sync::RwLock::new(Vec::new()),
@@ -743,6 +734,16 @@ impl ToolRegistry {
             #[cfg(not(target_os = "android"))]
             board_coordinator,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_extra_builtins(mut self, extra: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self {
+        for tool in extra {
+            if !self.builtin.iter().any(|existing| existing.name() == tool.name()) {
+                self.builtin.push(tool);
+            }
+        }
+        self
     }
 
     /// Bind the shared [`crate::board_collab::BoardCoordinator`] so built-in

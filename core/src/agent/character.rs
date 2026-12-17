@@ -201,7 +201,9 @@ impl CharacterAssembly {
     /// while stripping [`BuiltinMixin::SubAgent`] (structural recursion
     /// prevention), [`BuiltinMixin::PlanMode`] (sub-agents run in fixed mode),
     /// [`BuiltinMixin::BackgroundJobs`] (background jobs need a foreground
-    /// conversation), and [`BuiltinMixin::InteractiveUi`].
+    /// conversation), [`BuiltinMixin::InteractiveUi`], [`BuiltinMixin::BoardCollab`],
+    /// [`BuiltinMixin::ComputerUse`], and [`BuiltinMixin::PhoneUse`] (physical
+    /// screen automation belongs only to the foreground turn).
     pub fn derive_working_sub_agent(
         &self,
         persona: impl Into<String>,
@@ -219,7 +221,8 @@ impl CharacterAssembly {
                 | BuiltinMixin::BackgroundJobs
                 | BuiltinMixin::InteractiveUi
                 | BuiltinMixin::BoardCollab
-                | BuiltinMixin::ComputerUse => None,
+                | BuiltinMixin::ComputerUse
+                | BuiltinMixin::PhoneUse => None,
                 BuiltinMixin::ShellExec { .. } => Some(BuiltinMixin::ShellExec { shell: command_shell }),
                 other => Some(other.clone()),
             })

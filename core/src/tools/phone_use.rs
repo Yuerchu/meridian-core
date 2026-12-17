@@ -747,6 +747,20 @@ impl Tool for PhonePressKeyTool {
     }
 }
 
+/// All built-in Phone Use tools in canonical registration order.
+pub fn all_tools() -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(PhoneListAppsTool::new()),
+        Arc::new(PhoneCaptureTool::new()),
+        Arc::new(PhoneInspectUiTool::new()),
+        Arc::new(PhoneLaunchAppTool::new()),
+        Arc::new(PhoneTapTool::new()),
+        Arc::new(PhoneSwipeTool::new()),
+        Arc::new(PhoneTypeTextTool::new()),
+        Arc::new(PhonePressKeyTool::new()),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;

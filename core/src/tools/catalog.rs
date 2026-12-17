@@ -35,10 +35,13 @@ fn tool_entry(tool: &dyn Tool, bridged: bool) -> Value {
 
 /// The catalog as JSON. `registry` is the built-in set; the tools the ACP
 /// bridge lends a hosted session are read off the bridge itself, so one that
-/// exists only there (`conversation_usage`) is listed too.
+/// exists only there (`conversation_usage`) is listed too. Android-only Phone
+/// Use tools are included alongside desktop built-ins so the shared frontend
+/// catalog and i18n gates cover every native tool Meridian ships across targets.
 pub fn catalog(registry: &ToolRegistry) -> Value {
     let lent = crate::acp::bridge::tools_for("catalog", Some("catalog"), std::path::PathBuf::from("/nonexistent"));
     let bridged: Vec<&str> = lent.iter().map(|t| t.name()).collect();
+    let phone_tools = super::phone_use::all_tools();
 
     let mut native: BTreeMap<&str, Value> = BTreeMap::new();
     for name in registry.builtin_names_where(|_| true) {
@@ -49,6 +52,11 @@ pub fn catalog(registry: &ToolRegistry) -> Value {
         native
             .entry(tool.name())
             .or_insert_with(|| tool_entry(tool.as_ref(), true));
+    }
+    for tool in &phone_tools {
+        native
+            .entry(tool.name())
+            .or_insert_with(|| tool_entry(tool.as_ref(), false));
     }
 
     json!({
@@ -100,7 +108,9 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(names, sorted, "sorted and without repeats");
-        assert!(names.contains(&"conversation_usage") && names.contains(&"read_file"));
+        assert!(
+            names.contains(&"conversation_usage") && names.contains(&"read_file") && names.contains(&"phone_capture")
+        );
         assert_eq!(catalog["bridge_prefix"], "mcp__meridian__");
     }
 }
