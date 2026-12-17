@@ -1144,6 +1144,306 @@
       }
     },
     {
+      "bridged": false,
+      "description": "Capture a screenshot of the Android phone screen and return it as a PNG image along with the current `foreground_package`, screen dimensions, and optional Set-of-Marks `[ID]` element overlays so you can tap elements accurately by `element_id` or original screen coordinates.",
+      "name": "phone_capture",
+      "parameters": {
+        "properties": {
+          "annotate": {
+            "description": "Overlay Set-of-Marks `[ID]` bounding boxes on the screenshot (default true).",
+            "type": "boolean"
+          },
+          "clickable_only": {
+            "description": "When `annotate` is true, include only interactive elements (default true).",
+            "type": "boolean"
+          },
+          "draw_grid": {
+            "description": "Overlay a 200px original-coordinate reference grid (default false).",
+            "type": "boolean"
+          },
+          "max_width": {
+            "description": "Maximum output image width in pixels (default 1080).",
+            "maximum": 1440,
+            "minimum": 320,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "permission": "always",
+      "spec": {
+        "effect": "read",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": true,
+        "plan_mode": true,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "Inspect the active Android window's accessibility UI hierarchy (element IDs, text, content descriptions, resource IDs, screen bounds, and interactive flags) without taking a screenshot.",
+      "name": "phone_inspect_ui",
+      "parameters": {
+        "properties": {
+          "clickable_only": {
+            "description": "When true, return only clickable/scrollable/editable nodes (default false).",
+            "type": "boolean"
+          },
+          "max_nodes": {
+            "description": "Maximum UI nodes to return (default 120).",
+            "maximum": 300,
+            "minimum": 10,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "permission": "always",
+      "spec": {
+        "effect": "read",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": true,
+        "plan_mode": true,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "Launch an installed Android app by its `package_name` (from `phone_list_apps`). Refuses if the phone is locked or the screen is off.",
+      "name": "phone_launch_app",
+      "parameters": {
+        "properties": {
+          "description": {
+            "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
+            "type": "string"
+          },
+          "package_name": {
+            "description": "Android package identifier (e.g. `com.android.settings`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "package_name"
+        ],
+        "type": "object"
+      },
+      "permission": "ask",
+      "spec": {
+        "effect": "exec",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": false,
+        "plan_mode": false,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "List launchable Android apps installed on this phone (`package_name` and `label`). Call this before `phone_launch_app` when you are unsure of an app's exact package name.",
+      "name": "phone_list_apps",
+      "parameters": {
+        "properties": {
+          "filter": {
+            "description": "Optional case-insensitive substring matched against app label or package_name.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "permission": "always",
+      "spec": {
+        "effect": "read",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": true,
+        "plan_mode": true,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "Press a global Android navigation or system key (`back`, `home`, `recents`, `notifications`, `enter`).",
+      "name": "phone_press_key",
+      "parameters": {
+        "properties": {
+          "description": {
+            "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
+            "type": "string"
+          },
+          "key": {
+            "description": "System key to dispatch.",
+            "enum": [
+              "back",
+              "home",
+              "recents",
+              "notifications",
+              "enter"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
+      "permission": "ask",
+      "spec": {
+        "effect": "exec",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": false,
+        "plan_mode": false,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "Swipe or scroll from `(x1, y1)` to `(x2, y2)` inside `expected_package`.",
+      "name": "phone_swipe",
+      "parameters": {
+        "properties": {
+          "description": {
+            "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
+            "type": "string"
+          },
+          "duration_ms": {
+            "description": "Gesture duration in milliseconds (default 300).",
+            "maximum": 2000,
+            "minimum": 80,
+            "type": "integer"
+          },
+          "expected_package": {
+            "description": "Expected foreground Android package name.",
+            "type": "string"
+          },
+          "x1": {
+            "description": "Start X in original screen pixels.",
+            "type": "integer"
+          },
+          "x2": {
+            "description": "End X in original screen pixels.",
+            "type": "integer"
+          },
+          "y1": {
+            "description": "Start Y in original screen pixels.",
+            "type": "integer"
+          },
+          "y2": {
+            "description": "End Y in original screen pixels.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_package",
+          "x1",
+          "y1",
+          "x2",
+          "y2"
+        ],
+        "type": "object"
+      },
+      "permission": "ask",
+      "spec": {
+        "effect": "exec",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": false,
+        "plan_mode": false,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "Tap (or long-press) an element by `element_id` (from `phone_capture`/`phone_inspect_ui`) or by raw screen coordinates `(x, y)` inside `expected_package`. Automatically hands focus back if Meridian itself is in the foreground; aborts if an unrelated app took focus or the phone is locked.",
+      "name": "phone_tap",
+      "parameters": {
+        "properties": {
+          "description": {
+            "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
+            "type": "string"
+          },
+          "element_id": {
+            "description": "Preferred: element ID from `phone_capture` / `phone_inspect_ui` to tap at its center.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expected_package": {
+            "description": "Expected foreground Android package name.",
+            "type": "string"
+          },
+          "long_press_ms": {
+            "description": "Optional long-press duration in milliseconds (omit for a normal tap).",
+            "maximum": 3000,
+            "minimum": 300,
+            "type": "integer"
+          },
+          "x": {
+            "description": "Original screen X coordinate (required if `element_id` omitted).",
+            "type": "integer"
+          },
+          "y": {
+            "description": "Original screen Y coordinate (required if `element_id` omitted).",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_package"
+        ],
+        "type": "object"
+      },
+      "permission": "ask",
+      "spec": {
+        "effect": "exec",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": false,
+        "plan_mode": false,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
+      "description": "Enter UTF-8 text into the currently focused editable field inside `expected_package` (using Accessibility ACTION_SET_TEXT with clipboard ACTION_PASTE fallback).",
+      "name": "phone_type_text",
+      "parameters": {
+        "properties": {
+          "description": {
+            "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
+            "type": "string"
+          },
+          "expected_package": {
+            "description": "Expected foreground Android package name.",
+            "type": "string"
+          },
+          "submit": {
+            "description": "Submit / press IME action after typing (default false).",
+            "type": "boolean"
+          },
+          "text": {
+            "description": "Text to enter.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_package",
+          "text"
+        ],
+        "type": "object"
+      },
+      "permission": "ask",
+      "spec": {
+        "effect": "exec",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": false,
+        "plan_mode": false,
+        "reviewer": false
+      }
+    },
+    {
       "bridged": true,
       "description": "Read Meridian's own application log to find out why something failed. This is the app's internal runtime log, not the user's files and not the conversation history. Use it for provider and API errors, request timeouts, MCP servers failing to connect, context compaction not running, and tools being denied. Records come back newest first, already filtered and formatted — there is nothing to grep.",
       "name": "read_app_logs",

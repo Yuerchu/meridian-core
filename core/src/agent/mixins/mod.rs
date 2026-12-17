@@ -63,6 +63,10 @@ pub enum BuiltinMixin {
     /// `computer_inspect_ui`, `computer_focus_window`, `computer_click`,
     /// `computer_type_text`, `computer_press_key`, `computer_scroll`).
     ComputerUse,
+    /// Native Android Phone Use (`phone_list_apps`, `phone_capture`,
+    /// `phone_inspect_ui`, `phone_launch_app`, `phone_tap`, `phone_swipe`,
+    /// `phone_type_text`, `phone_press_key`).
+    PhoneUse,
     /// User-defined custom tools registered on [`ToolRegistry`].
     CustomTools,
 }
@@ -139,6 +143,28 @@ You have native Windows desktop tools (`computer_list_windows`, `computer_captur
 - Mutating actions (`computer_focus_window`, `computer_click`, `computer_type_text`, `computer_press_key`, \
 `computer_scroll`) require user approval and strictly verify the foreground window and process.\n\
 - When sending Lark/Feishu messages and `lark-cli` is available, prefer `lark-cli` for reliability when the screen may be locked; use Computer Use for GUI-only desktop operations.";
+
+const PHONE_USE_TOOLS: &[&str] = &[
+    "phone_list_apps",
+    "phone_capture",
+    "phone_inspect_ui",
+    "phone_launch_app",
+    "phone_tap",
+    "phone_swipe",
+    "phone_type_text",
+    "phone_press_key",
+];
+
+const PHONE_USE_PROMPT: &str = "\
+# Mobile Phone Use\n\n\
+You have native Android Phone Use tools (`phone_list_apps`, `phone_capture`, `phone_inspect_ui`, \
+`phone_launch_app`, `phone_tap`, `phone_swipe`, `phone_type_text`, `phone_press_key`).\n\n\
+- Call `phone_list_apps` first when you are unsure of an app's exact `package_name`, then inspect the current \
+screen with `phone_capture` and/or `phone_inspect_ui` before sending any input.\n\
+- Prefer `phone_tap(element_id=...)` using an element ID from `phone_capture` / `phone_inspect_ui` over raw pixel \
+coordinates whenever a matching node is present.\n\
+- Mutating actions (`phone_launch_app`, `phone_tap`, `phone_swipe`, `phone_type_text`, `phone_press_key`) require \
+user approval and strictly verify the foreground `expected_package` and unlocked screen state.";
 
 /// Default prompt-engineered guidance for [`BuiltinMixin::Diagnostics`].
 ///
@@ -221,6 +247,7 @@ impl BuiltinMixin {
             Self::Memory { .. } => "memory",
             Self::BoardCollab => "board_collab",
             Self::ComputerUse => "computer_use",
+            Self::PhoneUse => "phone_use",
             Self::CustomTools => "custom_tools",
         }
     }
@@ -246,6 +273,7 @@ impl BuiltinMixin {
             Self::Memory { writable: false } => READ_ONLY_MEMORY_TOOLS,
             Self::BoardCollab => BOARD_COLLAB_TOOLS,
             Self::ComputerUse => COMPUTER_USE_TOOLS,
+            Self::PhoneUse => PHONE_USE_TOOLS,
             Self::Mcp { .. } | Self::CustomTools => &[],
         }
     }
@@ -305,6 +333,13 @@ impl BuiltinMixin {
                     None
                 }
             }
+            Self::PhoneUse => {
+                if PHONE_USE_TOOLS.iter().any(|name| has(name)) {
+                    Some(PHONE_USE_PROMPT.to_string())
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -348,6 +383,7 @@ impl BuiltinMixin {
             | Self::SubAgent { .. }
             | Self::BoardCollab
             | Self::ComputerUse
+            | Self::PhoneUse
             | Self::CustomTools => None,
         }
     }
@@ -393,4 +429,242 @@ pub(crate) fn deferred_tool_names(declared: &[DeclaredTool]) -> HashSet<String> 
         .filter(|t| t.loading == ToolLoading::Deferred)
         .map(|t| t.definition.name.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::agent::character::CharacterBase;
+    use crate::agent::modes::{self, Modes};
+    use crate::agent::turn_config::{TurnConfigResolveRequest, resolve_on};
+    use crate::db::entity::assistant;
+    use crate::db::sea::sea_test_db;
+    use crate::db::types::{Json, SqlBool};
+    use crate::redaction::RedactionEngine;
+
+    fn all_static_mixins() -> Vec<BuiltinMixin> {
+        vec![
+            BuiltinMixin::workspace_fs(),
+            BuiltinMixin::read_only_workspace_fs(),
+            BuiltinMixin::shell_exec(None),
+            BuiltinMixin::BackgroundJobs,
+            BuiltinMixin::InteractiveUi,
+            BuiltinMixin::PlanMode,
+            BuiltinMixin::Todo,
+            BuiltinMixin::WebSearch,
+            BuiltinMixin::Skills,
+            BuiltinMixin::diagnostics(),
+            BuiltinMixin::MediaGen,
+            BuiltinMixin::RedactionTools,
+            BuiltinMixin::SubAgent {
+                catalog: SubAgentCatalog { models: Vec::new() },
+            },
+            BuiltinMixin::memory(),
+            BuiltinMixin::read_only_memory(),
+            BuiltinMixin::BoardCollab,
+            BuiltinMixin::ComputerUse,
+            BuiltinMixin::PhoneUse,
+        ]
+    }
+
+    /// Gate: every built-in tool registered in `ToolRegistry` (including
+    /// Android-gated `phone_*` tools) must be claimed by at least one
+    /// `BuiltinMixin`, so a tool registered in the registry can never be
+    /// silently orphaned from every turn's `tool_defs` while still appearing
+    /// in the generated `meridian-manual` skill.
+    #[test]
+    fn every_builtin_tool_is_claimed_by_a_mixin() {
+        let registry = ToolRegistry::new(
+            PathBuf::from("/nonexistent"),
+            PathBuf::from("/nonexistent"),
+            Arc::new(RedactionEngine::disabled()),
+        )
+        .with_extra_builtins(crate::tools::phone_use::all_tools());
+
+        let registered: BTreeSet<&str> = registry.builtin_names_where(|_| true).into_iter().collect();
+        let claimed: BTreeSet<&str> = all_static_mixins()
+            .iter()
+            .flat_map(|m| m.static_tool_names().iter().copied())
+            .collect();
+
+        let orphaned: Vec<&str> = registered.difference(&claimed).copied().collect();
+        assert!(
+            orphaned.is_empty(),
+            "built-in tools registered in ToolRegistry but not claimed by any BuiltinMixin: {orphaned:?}"
+        );
+
+        let phone_registered: BTreeSet<&str> = crate::tools::phone_use::all_tools()
+            .into_iter()
+            .map(|t| {
+                // Verify each Phone Use tool name matches PHONE_USE_TOOLS verbatim.
+                PHONE_USE_TOOLS
+                    .iter()
+                    .copied()
+                    .find(|name| *name == t.name())
+                    .unwrap_or_else(|| panic!("Phone Use tool `{}` missing from PHONE_USE_TOOLS", t.name()))
+            })
+            .collect();
+        let phone_claimed: BTreeSet<&str> = BuiltinMixin::PhoneUse.static_tool_names().iter().copied().collect();
+        assert_eq!(phone_registered, phone_claimed);
+    }
+
+    #[tokio::test]
+    async fn phone_use_mixin_resolves_all_tools_prompt_plan_mode_and_sub_agent_isolation() {
+        let db = sea_test_db().await;
+        let registry = ToolRegistry::new(
+            PathBuf::from("/nonexistent"),
+            PathBuf::from("/nonexistent"),
+            Arc::new(RedactionEngine::disabled()),
+        )
+        .with_extra_builtins(crate::tools::phone_use::all_tools());
+
+        let character = CharacterBase::new("Android persona.")
+            .with_mode(Modes::Switchable(modes::resolve(None).unwrap()))
+            .with_supports_tools(true)
+            .with_builtin(BuiltinMixin::workspace_fs())
+            .with_builtin(BuiltinMixin::PlanMode)
+            .with_builtin(BuiltinMixin::PhoneUse)
+            .build();
+
+        // 1. Work mode with "all tools" (enabled_tools = None) exposes all 8 phone_* tools + prompt.
+        let cfg = resolve_on(
+            &db,
+            &registry,
+            TurnConfigResolveRequest {
+                assistant: None,
+                conversation_id: "c-phone-work".into(),
+                project_id: None,
+                character: character.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        for name in PHONE_USE_TOOLS {
+            assert!(cfg.offered.contains(*name), "work mode missing `{name}`");
+        }
+        assert!(cfg.system_prompt.contains("# Mobile Phone Use"));
+
+        // 2. Assistant allow-list excluding phone_* omits both tools and the Mobile Phone Use prompt.
+        let restricted = assistant::Model {
+            id: "a-no-phone".into(),
+            name: "No Phone".into(),
+            description: None,
+            avatar: None,
+            system_prompt: String::new(),
+            provider_id: None,
+            model_id: None,
+            temperature: None,
+            top_p: None,
+            max_tokens: None,
+            is_default: SqlBool::FALSE,
+            sort_order: 0,
+            created_at: 0,
+            updated_at: 0,
+            context_limit: 128_000,
+            enabled_tools: Some(Json(vec!["read_file".into()])),
+            thinking_enabled: SqlBool::FALSE,
+            thinking_budget: None,
+            auto_compact_enabled: SqlBool::FALSE,
+            compact_keep_recent_tokens: 20_000,
+            logical_model_id: None,
+            deployment_id: None,
+            cache_ttl: None,
+            cache_expiry_policy: crate::agent::cache_warmer::CacheExpiryPolicy::Compact,
+            cache_max_warm_count: 3,
+            cache_compact_min_tokens: 40_000,
+        };
+        let restricted_cfg = resolve_on(
+            &db,
+            &registry,
+            TurnConfigResolveRequest {
+                assistant: Some(restricted),
+                conversation_id: "c-phone-restricted".into(),
+                project_id: None,
+                character: character.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        for name in PHONE_USE_TOOLS {
+            assert!(!restricted_cfg.offered.contains(*name));
+        }
+        assert!(!restricted_cfg.system_prompt.contains("# Mobile Phone Use"));
+
+        // 3. Plan mode keeps only the 3 read-only perception tools and drops the 5 mutating tools.
+        let plan_character = CharacterBase::new("Android persona.")
+            .with_mode(Modes::Switchable(modes::resolve(Some("plan")).unwrap()))
+            .with_supports_tools(true)
+            .with_builtin(BuiltinMixin::workspace_fs())
+            .with_builtin(BuiltinMixin::PlanMode)
+            .with_builtin(BuiltinMixin::PhoneUse)
+            .build();
+        let plan_cfg = resolve_on(
+            &db,
+            &registry,
+            TurnConfigResolveRequest {
+                assistant: None,
+                conversation_id: "c-phone-plan".into(),
+                project_id: None,
+                character: plan_character,
+            },
+        )
+        .await
+        .unwrap();
+        for read_tool in ["phone_list_apps", "phone_capture", "phone_inspect_ui"] {
+            assert!(plan_cfg.offered.contains(read_tool), "plan mode missing `{read_tool}`");
+        }
+        for write_tool in [
+            "phone_launch_app",
+            "phone_tap",
+            "phone_swipe",
+            "phone_type_text",
+            "phone_press_key",
+        ] {
+            assert!(
+                !plan_cfg.offered.contains(write_tool),
+                "plan mode must exclude `{write_tool}`"
+            );
+        }
+
+        // 4. Neither Explore nor working sub-agents inherit PhoneUse.
+        let explore = character.derive_explore_readonly("Explore", true, vec![], vec![]);
+        let explore_cfg = resolve_on(
+            &db,
+            &registry,
+            TurnConfigResolveRequest {
+                assistant: None,
+                conversation_id: "c-phone-explore".into(),
+                project_id: None,
+                character: explore,
+            },
+        )
+        .await
+        .unwrap();
+        for name in PHONE_USE_TOOLS {
+            assert!(!explore_cfg.offered.contains(*name));
+        }
+        assert!(!explore_cfg.system_prompt.contains("# Mobile Phone Use"));
+
+        let worker = character.derive_working_sub_agent("Worker", true, vec![], None, vec![]);
+        let worker_cfg = resolve_on(
+            &db,
+            &registry,
+            TurnConfigResolveRequest {
+                assistant: None,
+                conversation_id: "c-phone-worker".into(),
+                project_id: None,
+                character: worker,
+            },
+        )
+        .await
+        .unwrap();
+        for name in PHONE_USE_TOOLS {
+            assert!(!worker_cfg.offered.contains(*name));
+        }
+        assert!(!worker_cfg.system_prompt.contains("# Mobile Phone Use"));
+    }
 }
