@@ -1,45 +1,35 @@
-// Ported from codex-rs/secrets/local.rs (Apache-2.0, OpenAI)
+// Originally ported from codex-rs/secrets/local.rs (Apache-2.0, OpenAI),
+// upgraded to a v2 multi-slot AEAD envelope (`local.vault`) with zeroized
+// on-demand decryption and seamless one-time migration from legacy `local.age`.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
-use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::RwLock;
-use std::sync::atomic::Ordering;
-use std::sync::atomic::compiler_fence;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Mutex};
 
-use age::decrypt;
-use age::encrypt;
-use age::scrypt::Identity as ScryptIdentity;
-use age::scrypt::Recipient as ScryptRecipient;
-use age::secrecy::ExposeSecret;
-use age::secrecy::SecretString;
-use anyhow::Context;
-use anyhow::Result;
+use age::decrypt as age_decrypt;
+use age::scrypt::Identity as AgeScryptIdentity;
+use age::secrecy::SecretString as AgeSecretString;
+use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use rand::TryRng;
 use rand::rngs::SysRng;
-use serde::Deserialize;
-use serde::Serialize;
-use tracing::warn;
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+use zeroize::{Zeroize, Zeroizing};
 
-use super::SecretListEntry;
-use super::SecretName;
-use super::SecretScope;
-use super::SecretsBackend;
-use super::compute_keyring_account;
-use super::keyring_service;
+use super::envelope::{KekCache, KeySlot, SecretKeyBytes, VaultEnvelope, open_vault, reseal_payload, seal_new_vault};
+use super::private_fs::{create_private_dir_all, write_private_atomically};
+use super::{SecretListEntry, SecretName, SecretScope, SecretsBackend, compute_keyring_account, keyring_service};
 use crate::keyring::KeyringStore;
 
-const SECRETS_VERSION: u8 = 1;
-const LOCAL_SECRETS_FILENAME: &str = "local.age";
+const SECRETS_SCHEMA_VERSION: u8 = 1;
+const LOCAL_VAULT_FILENAME: &str = "local.vault";
+const LEGACY_AGE_FILENAME: &str = "local.age";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 struct SecretsFile {
     version: u8,
     secrets: BTreeMap<String, String>,
@@ -48,37 +38,37 @@ struct SecretsFile {
 impl SecretsFile {
     fn new_empty() -> Self {
         Self {
-            version: SECRETS_VERSION,
+            version: SECRETS_SCHEMA_VERSION,
             secrets: BTreeMap::new(),
         }
     }
 }
 
-/// What the cache was built from, so an edit by another process is noticed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp {
-    modified: Option<SystemTime>,
-    len: u64,
+impl Drop for SecretsFile {
+    fn drop(&mut self) {
+        for value in self.secrets.values_mut() {
+            value.zeroize();
+        }
+    }
+}
+
+type VaultKeyState = (Vec<KeySlot>, SecretKeyBytes);
+
+struct LoadedVault {
+    state: Option<VaultKeyState>,
+    file: SecretsFile,
 }
 
 #[derive(Debug, Clone)]
 pub struct LocalSecretsBackend {
     data_dir: PathBuf,
     keyring_store: Arc<dyn KeyringStore>,
-    /// Decrypted contents, kept for the life of the process.
-    ///
-    /// age picks an scrypt work factor calibrated to take **about a second** on
-    /// the machine that wrote the file — deliberately, since that is what makes
-    /// a stolen file expensive to attack. Reading it per lookup made sending one
-    /// message pay that several times over (the provider key, then each tool
-    /// credential), which is most of the wait before an answer starts.
-    ///
-    /// The trade is that decrypted secrets live in process memory rather than
-    /// being re-derived each time. That is a smaller change than it sounds: any
-    /// key actually in use is already in memory, and this process holds no
-    /// secret it would not otherwise have handled. Nothing is written back to
-    /// disk, and it all goes away when the process exits.
-    cache: Arc<RwLock<Option<(FileStamp, SecretsFile)>>>,
+    /// Serializes read-modify-write operations and legacy `local.age` migration
+    /// so concurrent writers cannot lose updates or double-migrate.
+    io_lock: Arc<Mutex<()>>,
+    /// Caches only derived scrypt KEKs (for `SuppliedPassphraseStore`), never
+    /// decrypted secrets plaintext.
+    kek_cache: Arc<KekCache>,
 }
 
 impl LocalSecretsBackend {
@@ -86,93 +76,24 @@ impl LocalSecretsBackend {
         Self {
             data_dir,
             keyring_store,
-            cache: Arc::new(RwLock::new(None)),
+            io_lock: Arc::new(Mutex::new(())),
+            kek_cache: Arc::new(KekCache::new()),
         }
-    }
-
-    fn stamp(path: &Path) -> Option<FileStamp> {
-        let meta = fs::metadata(path).ok()?;
-        Some(FileStamp {
-            modified: meta.modified().ok(),
-            len: meta.len(),
-        })
     }
 
     fn secrets_dir(&self) -> PathBuf {
         self.data_dir.join("secrets")
     }
 
-    fn secrets_path(&self) -> PathBuf {
-        self.secrets_dir().join(LOCAL_SECRETS_FILENAME)
+    fn vault_path(&self) -> PathBuf {
+        self.secrets_dir().join(LOCAL_VAULT_FILENAME)
     }
 
-    fn load_file(&self) -> Result<SecretsFile> {
-        let path = self.secrets_path();
-        if !path.exists() {
-            return Ok(SecretsFile::new_empty());
-        }
-
-        // Stamped before the read: a write landing in between leaves the cache
-        // looking older than the file, which costs one wasted decrypt. Stamping
-        // after would let it look current while holding the previous contents.
-        let stamp = Self::stamp(&path);
-        if let Some(stamp) = &stamp
-            && let Ok(cache) = self.cache.read()
-            && let Some((cached_stamp, file)) = cache.as_ref()
-            && cached_stamp == stamp
-        {
-            return Ok(file.clone());
-        }
-
-        let ciphertext =
-            fs::read(&path).with_context(|| format!("failed to read secrets file at {}", path.display()))?;
-        let passphrase = self.load_or_create_passphrase()?;
-        // On decrypt failure, surface an error instead of silently discarding the
-        // file: the keyring entry may have been lost/rotated, and destroying the
-        // ciphertext would make the secrets unrecoverable once the keyring is fixed.
-        let plaintext = decrypt_with_passphrase(&ciphertext, &passphrase).with_context(|| {
-            format!(
-                "failed to decrypt secrets file at {}: the keyring passphrase does not match. \
-                 The encrypted file is preserved unchanged — restore the keyring entry to recover.",
-                path.display()
-            )
-        })?;
-        let mut parsed: SecretsFile = serde_json::from_slice(&plaintext)
-            .with_context(|| format!("failed to deserialize decrypted secrets file at {}", path.display()))?;
-        if parsed.version == 0 {
-            parsed.version = SECRETS_VERSION;
-        }
-        anyhow::ensure!(
-            parsed.version <= SECRETS_VERSION,
-            "secrets file version {} is newer than supported version {}",
-            parsed.version,
-            SECRETS_VERSION
-        );
-        if let Some(stamp) = stamp
-            && let Ok(mut cache) = self.cache.write()
-        {
-            *cache = Some((stamp, parsed.clone()));
-        }
-        Ok(parsed)
+    fn legacy_age_path(&self) -> PathBuf {
+        self.secrets_dir().join(LEGACY_AGE_FILENAME)
     }
 
-    fn save_file(&self, file: &SecretsFile) -> Result<()> {
-        let dir = self.secrets_dir();
-        fs::create_dir_all(&dir).with_context(|| format!("failed to create secrets dir {}", dir.display()))?;
-
-        let passphrase = self.load_or_create_passphrase()?;
-        let plaintext = serde_json::to_vec(file).context("failed to serialize secrets file")?;
-        let ciphertext = encrypt_with_passphrase(&plaintext, &passphrase)?;
-        let path = self.secrets_path();
-        write_file_atomically(&path, &ciphertext)?;
-        // Restamped from what actually landed, so the next read trusts it.
-        if let Ok(mut cache) = self.cache.write() {
-            *cache = Self::stamp(&path).map(|stamp| (stamp, file.clone()));
-        }
-        Ok(())
-    }
-
-    fn load_or_create_passphrase(&self) -> Result<SecretString> {
+    fn load_existing_passphrase(&self) -> Result<Zeroizing<String>> {
         let account = compute_keyring_account(&self.data_dir);
         let loaded = self
             .keyring_store
@@ -180,45 +101,182 @@ impl LocalSecretsBackend {
             .map_err(|err| anyhow::anyhow!(err.message()))
             .with_context(|| format!("failed to load secrets key from keyring for {account}"))?;
         match loaded {
-            Some(existing) => Ok(SecretString::from(existing)),
+            Some(existing) => Ok(Zeroizing::new(existing)),
+            None => bail!(
+                "secrets vault exists on disk, but the keyring entry `{account}` is missing. \
+                 The encrypted file is preserved unchanged — restore the keyring entry to recover."
+            ),
+        }
+    }
+
+    fn load_or_create_passphrase(&self) -> Result<Zeroizing<String>> {
+        let account = compute_keyring_account(&self.data_dir);
+        let loaded = self
+            .keyring_store
+            .load(keyring_service(), &account)
+            .map_err(|err| anyhow::anyhow!(err.message()))
+            .with_context(|| format!("failed to load secrets key from keyring for {account}"))?;
+        match loaded {
+            Some(existing) => Ok(Zeroizing::new(existing)),
             None => {
                 let generated = generate_passphrase()?;
                 self.keyring_store
-                    .save(keyring_service(), &account, generated.expose_secret())
+                    .save(keyring_service(), &account, &generated)
                     .map_err(|err| anyhow::anyhow!(err.message()))
                     .context("failed to persist secrets key in keyring")?;
                 Ok(generated)
             }
         }
     }
+
+    /// Decrypt legacy `local.age`, write `local.vault` atomically (`0o600`),
+    /// and remove `local.age` only after `local.vault` is durably on disk.
+    ///
+    /// Caller must hold `self.io_lock`.
+    fn migrate_legacy_age_locked(&self) -> Result<()> {
+        let vault_path = self.vault_path();
+        if vault_path.exists() {
+            return Ok(());
+        }
+        let legacy_path = self.legacy_age_path();
+        if !legacy_path.exists() {
+            return Ok(());
+        }
+
+        let ciphertext = fs::read(&legacy_path)
+            .with_context(|| format!("failed to read legacy secrets file at {}", legacy_path.display()))?;
+        let passphrase = self.load_existing_passphrase()?;
+        let age_passphrase = AgeSecretString::from((*passphrase).clone());
+        let plaintext = Zeroizing::new(decrypt_legacy_age(&ciphertext, &age_passphrase).with_context(|| {
+            format!(
+                "failed to decrypt legacy secrets file at {}: the keyring passphrase does not match. \
+                     The encrypted file is preserved unchanged — restore the keyring entry to recover.",
+                legacy_path.display()
+            )
+        })?);
+        let parsed = parse_secrets_file(&plaintext, &legacy_path)?;
+        let normalized = Zeroizing::new(serde_json::to_vec(&parsed).context("failed to serialize migrated secrets")?);
+        let envelope = seal_new_vault(
+            &normalized,
+            passphrase.as_bytes(),
+            self.keyring_store.key_material_kind(),
+            &self.kek_cache,
+        )?;
+        let encoded = serde_json::to_vec(&envelope).context("failed to serialize v2 secrets vault")?;
+
+        create_private_dir_all(&self.secrets_dir())?;
+        write_private_atomically(&vault_path, &encoded)?;
+
+        if let Err(err) = fs::remove_file(&legacy_path) {
+            warn!(
+                path = %legacy_path.display(),
+                error = %err,
+                "migrated secrets to local.vault but could not delete legacy local.age"
+            );
+        }
+        info!("migrated legacy local.age secrets file to v2 local.vault envelope");
+        Ok(())
+    }
+
+    /// Open `local.vault` (migrating legacy `local.age` if needed) without
+    /// caching plaintext secrets in process memory.
+    ///
+    /// Caller must hold `self.io_lock`.
+    fn load_vault_locked(&self) -> Result<LoadedVault> {
+        let vault_path = self.vault_path();
+        if !vault_path.exists() {
+            if self.legacy_age_path().exists() {
+                self.migrate_legacy_age_locked()?;
+            } else {
+                return Ok(LoadedVault {
+                    state: None,
+                    file: SecretsFile::new_empty(),
+                });
+            }
+        }
+
+        let raw = fs::read(&vault_path)
+            .with_context(|| format!("failed to read secrets vault at {}", vault_path.display()))?;
+        let envelope: VaultEnvelope = serde_json::from_slice(&raw)
+            .with_context(|| format!("failed to parse secrets vault at {}", vault_path.display()))?;
+        let passphrase = self.load_existing_passphrase()?;
+        let opened = open_vault(
+            &envelope,
+            passphrase.as_bytes(),
+            self.keyring_store.key_material_kind(),
+            &self.kek_cache,
+        )
+        .with_context(|| {
+            format!(
+                "failed to decrypt secrets vault at {}: the keyring credential does not match. \
+                 The encrypted file is preserved unchanged — restore the keyring entry to recover.",
+                vault_path.display()
+            )
+        })?;
+        let parsed = parse_secrets_file(&opened.plaintext, &vault_path)?;
+        Ok(LoadedVault {
+            state: Some((envelope.slots, opened.dek)),
+            file: parsed,
+        })
+    }
+
+    /// Save `file` to `local.vault`, preserving all existing key slots when
+    /// `existing_state` is present.
+    ///
+    /// Caller must hold `self.io_lock`.
+    fn save_vault_locked(&self, existing_state: Option<VaultKeyState>, file: &SecretsFile) -> Result<()> {
+        let dir = self.secrets_dir();
+        create_private_dir_all(&dir)?;
+
+        let plaintext = Zeroizing::new(serde_json::to_vec(file).context("failed to serialize secrets file")?);
+        let envelope = match existing_state {
+            Some((slots, dek)) => reseal_payload(slots, &dek, &plaintext)?,
+            None => {
+                let passphrase = self.load_or_create_passphrase()?;
+                seal_new_vault(
+                    &plaintext,
+                    passphrase.as_bytes(),
+                    self.keyring_store.key_material_kind(),
+                    &self.kek_cache,
+                )?
+            }
+        };
+        let encoded = serde_json::to_vec(&envelope).context("failed to serialize secrets vault")?;
+        write_private_atomically(&self.vault_path(), &encoded)
+    }
+
     fn set_sync(&self, scope: &SecretScope, name: &SecretName, value: &str) -> Result<()> {
         anyhow::ensure!(!value.is_empty(), "secret value must not be empty");
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let canonical_key = scope.canonical_key(name);
-        let mut file = self.load_file()?;
-        file.secrets.insert(canonical_key, value.to_string());
-        self.save_file(&file)
+        let mut loaded = self.load_vault_locked()?;
+        loaded.file.secrets.insert(canonical_key, value.to_string());
+        self.save_vault_locked(loaded.state, &loaded.file)
     }
 
     fn get_sync(&self, scope: &SecretScope, name: &SecretName) -> Result<Option<String>> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let canonical_key = scope.canonical_key(name);
-        let file = self.load_file()?;
-        Ok(file.secrets.get(&canonical_key).cloned())
+        let loaded = self.load_vault_locked()?;
+        Ok(loaded.file.secrets.get(&canonical_key).cloned())
     }
 
     fn delete_sync(&self, scope: &SecretScope, name: &SecretName) -> Result<bool> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let canonical_key = scope.canonical_key(name);
-        let mut file = self.load_file()?;
-        let removed = file.secrets.remove(&canonical_key).is_some();
+        let mut loaded = self.load_vault_locked()?;
+        let removed = loaded.file.secrets.remove(&canonical_key).is_some();
         if removed {
-            self.save_file(&file)?;
+            self.save_vault_locked(loaded.state, &loaded.file)?;
         }
         Ok(removed)
     }
 
     fn list_sync(&self, scope_filter: Option<&SecretScope>) -> Result<Vec<SecretListEntry>> {
-        let file = self.load_file()?;
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let loaded = self.load_vault_locked()?;
         let mut entries = Vec::new();
-        for canonical_key in file.secrets.keys() {
+        for canonical_key in loaded.file.secrets.keys() {
             let Some(entry) = parse_canonical_key(canonical_key) else {
                 warn!("skipping invalid canonical secret key: {canonical_key}");
                 continue;
@@ -240,7 +298,7 @@ impl SecretsBackend for LocalSecretsBackend {
         let this = self.clone();
         let scope = scope.clone();
         let name = name.clone();
-        let value = value.to_string();
+        let value = Zeroizing::new(value.to_string());
         tokio::task::spawn_blocking(move || this.set_sync(&scope, &name, &value))
             .await
             .context("local secrets set task failed")?
@@ -273,96 +331,35 @@ impl SecretsBackend for LocalSecretsBackend {
     }
 }
 
-fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<()> {
-    let dir = path.parent().with_context(|| {
-        format!(
-            "failed to compute parent directory for secrets file at {}",
-            path.display()
-        )
-    })?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let tmp_path = dir.join(format!(".{LOCAL_SECRETS_FILENAME}.tmp-{}-{nonce}", std::process::id()));
-
-    {
-        let mut tmp_file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)
-            .with_context(|| format!("failed to create temp secrets file at {}", tmp_path.display()))?;
-        tmp_file
-            .write_all(contents)
-            .with_context(|| format!("failed to write temp secrets file at {}", tmp_path.display()))?;
-        tmp_file
-            .sync_all()
-            .with_context(|| format!("failed to sync temp secrets file at {}", tmp_path.display()))?;
+fn parse_secrets_file(plaintext: &[u8], path: &std::path::Path) -> Result<SecretsFile> {
+    let mut parsed: SecretsFile = serde_json::from_slice(plaintext)
+        .with_context(|| format!("failed to deserialize decrypted secrets file at {}", path.display()))?;
+    if parsed.version == 0 {
+        parsed.version = SECRETS_SCHEMA_VERSION;
     }
-
-    match fs::rename(&tmp_path, path) {
-        Ok(()) => Ok(()),
-        Err(initial_error) => {
-            #[cfg(target_os = "windows")]
-            {
-                if path.exists() {
-                    fs::remove_file(path).with_context(|| {
-                        format!(
-                            "failed to remove existing secrets file at {} before replace",
-                            path.display()
-                        )
-                    })?;
-                    fs::rename(&tmp_path, path).with_context(|| {
-                        format!(
-                            "failed to replace secrets file at {} with {}",
-                            path.display(),
-                            tmp_path.display()
-                        )
-                    })?;
-                    return Ok(());
-                }
-            }
-
-            let _ = fs::remove_file(&tmp_path);
-            Err(initial_error).with_context(|| {
-                format!(
-                    "failed to atomically replace secrets file at {} with {}",
-                    path.display(),
-                    tmp_path.display()
-                )
-            })
-        }
-    }
+    anyhow::ensure!(
+        parsed.version <= SECRETS_SCHEMA_VERSION,
+        "secrets file version {} is newer than supported version {}",
+        parsed.version,
+        SECRETS_SCHEMA_VERSION
+    );
+    Ok(parsed)
 }
 
-fn generate_passphrase() -> Result<SecretString> {
-    let mut bytes = [0_u8; 32];
+fn generate_passphrase() -> Result<Zeroizing<String>> {
+    let mut bytes = Zeroizing::new([0_u8; 32]);
     let mut rng = SysRng;
-    rng.try_fill_bytes(&mut bytes)
+    rng.try_fill_bytes(&mut bytes[..])
         .context("failed to generate random secrets key")?;
-    let encoded = BASE64_STANDARD.encode(bytes);
-    wipe_bytes(&mut bytes);
-    Ok(SecretString::from(encoded))
+    Ok(Zeroizing::new(BASE64_STANDARD.encode(&bytes[..])))
 }
 
-fn wipe_bytes(bytes: &mut [u8]) {
-    for byte in bytes {
-        unsafe { std::ptr::write_volatile(byte, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
+fn decrypt_legacy_age(ciphertext: &[u8], passphrase: &AgeSecretString) -> Result<Vec<u8>> {
+    let identity = AgeScryptIdentity::new(passphrase.clone());
+    age_decrypt(&identity, ciphertext).context("failed to decrypt legacy age secrets file")
 }
 
-fn encrypt_with_passphrase(plaintext: &[u8], passphrase: &SecretString) -> Result<Vec<u8>> {
-    let recipient = ScryptRecipient::new(passphrase.clone());
-    encrypt(&recipient, plaintext).context("failed to encrypt secrets file")
-}
-
-fn decrypt_with_passphrase(ciphertext: &[u8], passphrase: &SecretString) -> Result<Vec<u8>> {
-    let identity = ScryptIdentity::new(passphrase.clone());
-    decrypt(&identity, ciphertext).context("failed to decrypt secrets file")
-}
-
-/// Read side of `SecretScope::canonical_key`, used by the unconsumed `list`.
-#[allow(dead_code)]
+/// Read side of `SecretScope::canonical_key`, used by `list`.
 fn parse_canonical_key(canonical_key: &str) -> Option<SecretListEntry> {
     let mut parts = canonical_key.split('/');
     let scope_kind = parts.next()?;
@@ -395,7 +392,9 @@ fn parse_canonical_key(canonical_key: &str) -> Option<SecretListEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keyring::SuppliedPassphraseStore;
     use crate::keyring::test_support::MockKeyringStore;
+    use crate::secrets::envelope::{KeySlotKdf, build_key_slot, open_vault};
     use std::sync::Arc;
 
     fn make_backend(dir: &std::path::Path) -> LocalSecretsBackend {
@@ -403,38 +402,36 @@ mod tests {
         LocalSecretsBackend::new(dir.to_path_buf(), keyring)
     }
 
-    fn make_counting_backend(dir: &std::path::Path) -> (LocalSecretsBackend, Arc<MockKeyringStore>) {
-        let keyring = Arc::new(MockKeyringStore::new());
-        (LocalSecretsBackend::new(dir.to_path_buf(), keyring.clone()), keyring)
+    fn write_legacy_age_file(dir: &std::path::Path, passphrase: &str, payload: &SecretsFile) {
+        let secrets_dir = dir.join("secrets");
+        fs::create_dir_all(&secrets_dir).unwrap();
+        let recipient = age::scrypt::Recipient::new(AgeSecretString::from(passphrase.to_owned()));
+        let plaintext = serde_json::to_vec(payload).unwrap();
+        let ciphertext = age::encrypt(&recipient, &plaintext).unwrap();
+        fs::write(secrets_dir.join(LEGACY_AGE_FILENAME), ciphertext).unwrap();
     }
 
-    /// age calibrates its scrypt work factor to take about a second on the
-    /// machine that wrote the file. Decrypting per lookup made one turn pay it
-    /// several times over — the provider key, then each tool credential.
     #[tokio::test]
-    async fn test_repeat_reads_decrypt_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let (backend, keyring) = make_counting_backend(dir.path());
-        let scope = SecretScope::Global;
-        let name = SecretName::new("API_KEY").unwrap();
-        backend.set(&scope, &name, "value").await.unwrap();
-
-        let after_write = keyring.load_count();
-        for _ in 0..5 {
-            assert_eq!(backend.get(&scope, &name).await.unwrap(), Some("value".into()));
-        }
-        assert_eq!(keyring.load_count(), after_write, "reads went back to disk");
-    }
-
-    /// The cache is stamped with the file it was built from, so a write that
-    /// went around this backend is not served stale.
-    #[tokio::test]
-    async fn test_external_write_invalidates_cache() {
+    async fn empty_store_never_touches_keyring() {
         let dir = tempfile::tempdir().unwrap();
         let keyring = Arc::new(MockKeyringStore::new());
         let backend = LocalSecretsBackend::new(dir.path().to_path_buf(), keyring.clone());
-        // Same directory and same keyring entry, but its own cache — as a second
-        // window would be.
+        let scope = SecretScope::Global;
+        let name = SecretName::new("API_KEY").unwrap();
+
+        assert_eq!(backend.get(&scope, &name).await.unwrap(), None);
+        assert!(backend.list(None).await.unwrap().is_empty());
+        assert!(!backend.delete(&scope, &name).await.unwrap());
+        assert_eq!(keyring.load_count(), 0);
+    }
+
+    /// Reads go straight to disk and zeroize on drop — an edit made by another
+    /// handle is visible immediately without any stale plaintext cache.
+    #[tokio::test]
+    async fn external_write_is_immediately_visible_without_plaintext_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = Arc::new(MockKeyringStore::new());
+        let backend = LocalSecretsBackend::new(dir.path().to_path_buf(), keyring.clone());
         let other = LocalSecretsBackend::new(dir.path().to_path_buf(), keyring);
         let scope = SecretScope::Global;
         let name = SecretName::new("API_KEY").unwrap();
@@ -442,16 +439,8 @@ mod tests {
         backend.set(&scope, &name, "first").await.unwrap();
         assert_eq!(backend.get(&scope, &name).await.unwrap(), Some("first".into()));
 
-        // Long enough that the ciphertext changes length: two writes in the same
-        // filesystem timestamp tick would otherwise be told apart by size alone.
-        other
-            .set(&scope, &name, "second-value-considerably-longer")
-            .await
-            .unwrap();
-        assert_eq!(
-            backend.get(&scope, &name).await.unwrap(),
-            Some("second-value-considerably-longer".into()),
-        );
+        other.set(&scope, &name, "second").await.unwrap();
+        assert_eq!(backend.get(&scope, &name).await.unwrap(), Some("second".into()));
     }
 
     #[tokio::test]
@@ -462,8 +451,176 @@ mod tests {
         let name = SecretName::new("API_KEY").unwrap();
 
         backend.set(&scope, &name, "secret_value_123").await.unwrap();
+        assert!(dir.path().join("secrets").join(LOCAL_VAULT_FILENAME).exists());
+        assert!(!dir.path().join("secrets").join(LEGACY_AGE_FILENAME).exists());
         let got = backend.get(&scope, &name).await.unwrap();
         assert_eq!(got, Some("secret_value_123".to_string()));
+    }
+
+    #[tokio::test]
+    async fn supplied_passphrase_uses_scrypt_slot_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SuppliedPassphraseStore::new("correct horse battery staple", "$TEST").unwrap());
+        let backend = LocalSecretsBackend::new(dir.path().to_path_buf(), store);
+        let scope = SecretScope::Global;
+        let name = SecretName::new("PROVIDER_KEY").unwrap();
+
+        backend.set(&scope, &name, "sk-daemon").await.unwrap();
+        assert_eq!(backend.get(&scope, &name).await.unwrap(), Some("sk-daemon".into()));
+
+        let raw = fs::read(dir.path().join("secrets").join(LOCAL_VAULT_FILENAME)).unwrap();
+        let envelope: VaultEnvelope = serde_json::from_slice(&raw).unwrap();
+        assert!(matches!(envelope.slots[0].kdf, KeySlotKdf::PassphraseScrypt { .. }));
+    }
+
+    #[tokio::test]
+    async fn legacy_age_file_migrates_automatically_and_deletes_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = Arc::new(MockKeyringStore::new());
+        let passphrase = "legacy-random-passphrase-for-migration-test";
+        let account = compute_keyring_account(dir.path());
+        keyring.save(keyring_service(), &account, passphrase).unwrap();
+
+        let mut legacy = SecretsFile::new_empty();
+        legacy
+            .secrets
+            .insert("global/PROVIDER_DEMO_KEY".into(), "sk-legacy-migrated".into());
+        write_legacy_age_file(dir.path(), passphrase, &legacy);
+
+        let backend = LocalSecretsBackend::new(dir.path().to_path_buf(), keyring);
+        let val = backend
+            .get(&SecretScope::Global, &SecretName::new("PROVIDER_DEMO_KEY").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(val.as_deref(), Some("sk-legacy-migrated"));
+        assert!(dir.path().join("secrets").join(LOCAL_VAULT_FILENAME).exists());
+        assert!(
+            !dir.path().join("secrets").join(LEGACY_AGE_FILENAME).exists(),
+            "legacy local.age should be deleted after local.vault is written"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_or_wrong_keyring_entry_preserves_legacy_age_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut legacy = SecretsFile::new_empty();
+        legacy.secrets.insert("global/API_KEY".into(), "sk-precious".into());
+        write_legacy_age_file(dir.path(), "real-passphrase-that-is-lost", &legacy);
+
+        // Missing keyring entry must fail AND must not generate/save a bogus replacement key.
+        let empty_keyring = Arc::new(MockKeyringStore::new());
+        let backend = LocalSecretsBackend::new(dir.path().to_path_buf(), empty_keyring.clone());
+        assert!(
+            backend
+                .get(&SecretScope::Global, &SecretName::new("API_KEY").unwrap())
+                .await
+                .is_err()
+        );
+        assert!(dir.path().join("secrets").join(LEGACY_AGE_FILENAME).exists());
+        assert!(!dir.path().join("secrets").join(LOCAL_VAULT_FILENAME).exists());
+        assert_eq!(
+            empty_keyring
+                .load(keyring_service(), &compute_keyring_account(dir.path()))
+                .unwrap(),
+            None
+        );
+
+        // Wrong keyring entry must also fail and preserve legacy file.
+        let wrong_keyring = Arc::new(MockKeyringStore::new());
+        wrong_keyring
+            .save(keyring_service(), &compute_keyring_account(dir.path()), "wrong-key")
+            .unwrap();
+        let backend_wrong = LocalSecretsBackend::new(dir.path().to_path_buf(), wrong_keyring);
+        assert!(
+            backend_wrong
+                .get(&SecretScope::Global, &SecretName::new("API_KEY").unwrap())
+                .await
+                .is_err()
+        );
+        assert!(dir.path().join("secrets").join(LEGACY_AGE_FILENAME).exists());
+        assert!(!dir.path().join("secrets").join(LOCAL_VAULT_FILENAME).exists());
+    }
+
+    #[tokio::test]
+    async fn set_and_delete_preserve_additional_key_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = Arc::new(MockKeyringStore::new());
+        let backend = LocalSecretsBackend::new(dir.path().to_path_buf(), keyring.clone());
+        let scope = SecretScope::Global;
+
+        backend
+            .set(&scope, &SecretName::new("KEY_ONE").unwrap(), "v1")
+            .await
+            .unwrap();
+
+        // Simulate #57 adding a second recovery slot to the vault file.
+        let vault_path = dir.path().join("secrets").join(LOCAL_VAULT_FILENAME);
+        let mut envelope: VaultEnvelope = serde_json::from_slice(&fs::read(&vault_path).unwrap()).unwrap();
+        let primary = keyring
+            .load(keyring_service(), &compute_keyring_account(dir.path()))
+            .unwrap()
+            .unwrap();
+        let cache = KekCache::new();
+        let opened = open_vault(
+            &envelope,
+            primary.as_bytes(),
+            crate::keyring::KeyMaterialKind::HighEntropyKeyring,
+            &cache,
+        )
+        .unwrap();
+        let recovery_secret = b"recovery-slot-key-material-32bytes!!";
+        let recovery_slot = build_key_slot(
+            &opened.dek,
+            "recovery",
+            recovery_secret,
+            crate::keyring::KeyMaterialKind::HighEntropyKeyring,
+            &cache,
+        )
+        .unwrap();
+        envelope.slots.push(recovery_slot);
+        fs::write(&vault_path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+
+        // Mutate vault through primary keyring slot; recovery slot must stay valid.
+        backend
+            .set(&scope, &SecretName::new("KEY_TWO").unwrap(), "v2")
+            .await
+            .unwrap();
+        let updated: VaultEnvelope = serde_json::from_slice(&fs::read(&vault_path).unwrap()).unwrap();
+        assert_eq!(updated.slots.len(), 2);
+        let reopened = open_vault(
+            &updated,
+            recovery_secret,
+            crate::keyring::KeyMaterialKind::HighEntropyKeyring,
+            &cache,
+        )
+        .unwrap();
+        let parsed: SecretsFile = serde_json::from_slice(&reopened.plaintext).unwrap();
+        assert_eq!(parsed.secrets.get("global/KEY_ONE").map(String::as_str), Some("v1"));
+        assert_eq!(parsed.secrets.get("global/KEY_TWO").map(String::as_str), Some("v2"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_sets_do_not_drop_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = make_backend(dir.path());
+        let mut handles = Vec::new();
+        for i in 0..12 {
+            let b = backend.clone();
+            handles.push(tokio::spawn(async move {
+                let name = SecretName::new(&format!("KEY_{i}")).unwrap();
+                b.set(&SecretScope::Global, &name, &format!("val-{i}")).await.unwrap();
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        for i in 0..12 {
+            let name = SecretName::new(&format!("KEY_{i}")).unwrap();
+            assert_eq!(
+                backend.get(&SecretScope::Global, &name).await.unwrap().as_deref(),
+                Some(format!("val-{i}").as_str())
+            );
+        }
     }
 
     #[tokio::test]
@@ -492,7 +649,29 @@ mod tests {
         let secrets_dir = dir.path().join("secrets");
         let entries: Vec<_> = fs::read_dir(&secrets_dir).unwrap().filter_map(|e| e.ok()).collect();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].file_name().to_str().unwrap(), LOCAL_SECRETS_FILENAME);
+        assert_eq!(entries[0].file_name().to_str().unwrap(), LOCAL_VAULT_FILENAME);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_vault_file_and_dir_have_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = make_backend(dir.path());
+        backend
+            .set(&SecretScope::Global, &SecretName::new("KEY_A").unwrap(), "v")
+            .await
+            .unwrap();
+
+        let dir_mode = fs::metadata(dir.path().join("secrets")).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(dir.path().join("secrets").join(LOCAL_VAULT_FILENAME))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
     }
 
     #[tokio::test]

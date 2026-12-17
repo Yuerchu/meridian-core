@@ -300,6 +300,13 @@ pub async fn bootstrap_with_secrets(
         }
     }
 
+    crate::mcp::credentials::migrate_plaintext_credentials(&sea, &mgr).await?;
+    #[cfg(not(target_os = "android"))]
+    {
+        crate::hooks::migrate_legacy_token(&sea, &mgr).await?;
+        crate::acp::migrate_plaintext_env(&sea, &mgr).await?;
+    }
+
     let redaction = Arc::new(crate::redaction::RedactionEngine::new());
     redaction.reload(&sea).await?;
 
@@ -534,9 +541,21 @@ pub async fn reconnect_mcp(services: Services) {
         return;
     }
     let registry = services.mcp.clone();
+    let secrets = services.secrets.clone();
     let attempts = servers.into_iter().map(|server| {
         let registry = registry.clone();
+        let secrets = secrets.clone();
         async move {
+            let server = match crate::mcp::credentials::hydrate_server(&secrets, server).await {
+                Ok(server) => server,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "MCP server skipped auto-connect because credentials could not be loaded"
+                    );
+                    return;
+                }
+            };
             // Logged rather than surfaced: nobody is looking at
             // the settings page yet, and one broken server must
             // not stop the others from coming up.
@@ -661,5 +680,155 @@ mod tests {
 
         let again = start().await;
         assert_eq!(crate::db::sea::ops::provider::list(&again.db).await.unwrap().len(), 1);
+    }
+
+    /// Startup migrates legacy plaintext `hooks.token`, `mcp_servers.{env,headers}`,
+    /// and `acp_agents.env_json` into the encrypted v2 vault and clears every
+    /// plaintext SQLite column; a second startup is idempotent.
+    #[tokio::test]
+    async fn startup_migrates_legacy_plaintext_credentials_and_clears_sqlite() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use crate::db::entity::mcp_server::{self, McpTransport};
+        use crate::db::types::{Json, SqlBool};
+        use crate::keyring::test_support::MockKeyringStore;
+        use crate::secrets::SecretsManager;
+
+        crate::logging::init_early();
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = Arc::new(MockKeyringStore::new());
+
+        // Seed a migrated DB with legacy plaintext credentials before first boot.
+        let db_path = dir.path().join("meridian.db");
+        crate::db::sea::bridge::migrate_file(&db_path).await.unwrap();
+        let db = crate::db::sea::open(&db_path).await.unwrap();
+        db.write(async |tx| {
+            crate::db::sea::ops::preference::set(tx, "hooks.token", "legacy-boot-hook-token-1234", 1).await?;
+            crate::db::sea::ops::mcp_server::create(
+                tx,
+                mcp_server::Model {
+                    id: "legacy-mcp".into(),
+                    name: "Legacy MCP".into(),
+                    transport_type: McpTransport::StreamableHttp,
+                    command: None,
+                    args: None,
+                    env: Some(Json(BTreeMap::from([("MCP_ENV".into(), "env-secret".into())]))),
+                    url: Some("http://127.0.0.1:9999/mcp".into()),
+                    headers: Some(Json(BTreeMap::from([(
+                        "Authorization".into(),
+                        "Bearer hdr-secret".into(),
+                    )]))),
+                    is_enabled: SqlBool::FALSE,
+                    disabled_tools: Json(Vec::new()),
+                    default_policy_json: None,
+                    tool_policies_json: None,
+                    approved_always_tools_json: None,
+                    sort_order: 0,
+                    created_at: 1,
+                    updated_at: 1,
+                },
+            )
+            .await?;
+            #[cfg(not(target_os = "android"))]
+            crate::db::sea::ops::acp_agent::insert(
+                tx,
+                crate::db::sea::ops::acp_agent::AcpAgentInsert {
+                    id: "legacy-acp",
+                    name: "Legacy ACP",
+                    builtin_kind: None,
+                    command: "demo-acp",
+                    args: vec![],
+                    env: BTreeMap::from([("ACP_TOKEN".into(), "acp-secret".into())]),
+                    registry_id: None,
+                    enabled: true,
+                    is_default: false,
+                    now: 1,
+                },
+            )
+            .await?;
+            Ok::<(), crate::db::sea::DbErr>(())
+        })
+        .await
+        .unwrap();
+        drop(db);
+
+        // First boot migrates everything into local.vault and scrubs SQLite.
+        let secrets = Arc::new(SecretsManager::new_with_keyring_store(
+            dir.path().to_path_buf(),
+            keyring.clone(),
+        ));
+        let services = super::bootstrap_with_secrets(dir.path().to_path_buf(), crate::events::EventBus::new(), secrets)
+            .await
+            .unwrap();
+
+        assert!(dir.path().join("secrets").join("local.vault").exists());
+
+        #[cfg(not(target_os = "android"))]
+        {
+            assert_eq!(
+                crate::db::sea::ops::preference::get(&services.db, "hooks.token")
+                    .await
+                    .unwrap(),
+                None
+            );
+            let hooks_cfg = crate::hooks::load_config(&services.db, &services.secrets)
+                .await
+                .unwrap();
+            assert_eq!(hooks_cfg.token.as_deref(), Some("legacy-boot-hook-token-1234"));
+
+            let raw_acp = crate::db::sea::ops::acp_agent::get(&services.db, "legacy-acp")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(raw_acp.env_json.0.is_empty());
+            let hydrated_acp = crate::acp::AcpAgentProfile::load_by_id(&services.db, &services.secrets, "legacy-acp")
+                .await
+                .unwrap();
+            assert_eq!(
+                hydrated_acp.env,
+                BTreeMap::from([("ACP_TOKEN".into(), "acp-secret".into())])
+            );
+        }
+
+        let raw_mcp = crate::db::sea::ops::mcp_server::get(&services.db, "legacy-mcp")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw_mcp.env, None);
+        assert_eq!(raw_mcp.headers, None);
+        let hydrated_mcp = crate::mcp::credentials::hydrate_server(&services.secrets, raw_mcp)
+            .await
+            .unwrap();
+        assert_eq!(
+            hydrated_mcp.env.map(Json::into_inner),
+            Some(BTreeMap::from([("MCP_ENV".into(), "env-secret".into())]))
+        );
+        assert_eq!(
+            hydrated_mcp.headers.map(Json::into_inner),
+            Some(BTreeMap::from([("Authorization".into(), "Bearer hdr-secret".into())]))
+        );
+        drop(services);
+
+        // Second boot is idempotent and keeps all hydrated secrets intact.
+        let secrets2 = Arc::new(SecretsManager::new_with_keyring_store(
+            dir.path().to_path_buf(),
+            keyring,
+        ));
+        let services2 =
+            super::bootstrap_with_secrets(dir.path().to_path_buf(), crate::events::EventBus::new(), secrets2)
+                .await
+                .unwrap();
+        let raw_mcp2 = crate::db::sea::ops::mcp_server::get(&services2.db, "legacy-mcp")
+            .await
+            .unwrap()
+            .unwrap();
+        let hydrated_mcp2 = crate::mcp::credentials::hydrate_server(&services2.secrets, raw_mcp2)
+            .await
+            .unwrap();
+        assert_eq!(
+            hydrated_mcp2.env.map(Json::into_inner),
+            Some(BTreeMap::from([("MCP_ENV".into(), "env-secret".into())]))
+        );
     }
 }

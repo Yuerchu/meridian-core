@@ -48,12 +48,27 @@ impl fmt::Display for CredentialStoreError {
 
 impl Error for CredentialStoreError {}
 
+/// Whether the secret returned by a [`KeyringStore`] is machine-generated
+/// high-entropy key material or a human-supplied passphrase.
+///
+/// The v2 vault derives slot wrapping keys with HKDF-SHA256 for high-entropy
+/// OS-keychain secrets (sub-millisecond, no security loss for 256-bit uniform
+/// random bytes) and with scrypt for human-supplied passphrases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyMaterialKind {
+    HighEntropyKeyring,
+    UserPassphrase,
+}
+
 pub trait KeyringStore: Debug + Send + Sync {
     fn load(&self, service: &str, account: &str) -> Result<Option<String>, CredentialStoreError>;
     fn save(&self, service: &str, account: &str, value: &str) -> Result<(), CredentialStoreError>;
     /// Nothing deletes the passphrase today; part of the ported store contract.
     #[allow(dead_code)]
     fn delete(&self, service: &str, account: &str) -> Result<bool, CredentialStoreError>;
+    fn key_material_kind(&self) -> KeyMaterialKind {
+        KeyMaterialKind::HighEntropyKeyring
+    }
 }
 
 #[derive(Debug)]
@@ -192,6 +207,10 @@ impl KeyringStore for SuppliedPassphraseStore {
             self.source
         )))
     }
+
+    fn key_material_kind(&self) -> KeyMaterialKind {
+        KeyMaterialKind::UserPassphrase
+    }
 }
 
 #[cfg(test)]
@@ -245,8 +264,8 @@ mod supplied_tests {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Mutex;

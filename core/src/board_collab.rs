@@ -336,7 +336,12 @@ impl BoardCoordinator {
                 conv_id
             }
             BoardAgentKind::Acp => {
-                let profile = AcpAgentProfile::resolve(&self.services.db, runner.acp_agent_id.as_deref()).await?;
+                let profile = AcpAgentProfile::resolve(
+                    &self.services.db,
+                    &self.services.secrets,
+                    runner.acp_agent_id.as_deref(),
+                )
+                .await?;
                 let opening = SessionOpening {
                     cwd: &worktree_path,
                     agent_id: Some(&profile.id),

@@ -30,8 +30,16 @@ use tokio::sync::{Mutex, watch};
 
 use crate::db::sea::cap::Db;
 use crate::listen_guard::validate_listen_config;
+use crate::secrets::{SecretName, SecretScope, SecretsManager};
 use crate::services::Services;
 use crate::util::now_ms;
+
+/// Global secret name holding the loopback hook server bearer token.
+pub const HOOKS_TOKEN_SECRET: &str = "HOOKS_SERVER_TOKEN";
+
+fn hooks_token_secret_name() -> SecretName {
+    SecretName::new(HOOKS_TOKEN_SECRET).expect("static HOOKS_SERVER_TOKEN is a valid SecretName")
+}
 
 /// Which incarnation of the server wrote the handshake file.
 ///
@@ -185,18 +193,69 @@ fn parse_stored_u32(key: &str, raw: Option<String>, default: u32) -> Result<u32,
     Ok(value)
 }
 
-pub async fn load_config(db: &Db) -> Result<HookConfig, String> {
+/// One-time idempotent migration from plaintext `preferences["hooks.token"]`
+/// into [`SecretsManager`] (`HOOKS_SERVER_TOKEN`).
+///
+/// Writes to the secret store first and deletes the SQLite row only after the
+/// secret write is confirmed, so a failure leaves the legacy value intact for
+/// the next startup. Does not touch the secret store at all when no legacy
+/// plaintext token is present.
+pub async fn migrate_legacy_token(db: &Db, secrets: &SecretsManager) -> Result<(), String> {
+    use crate::db::sea::ops::preference;
+
+    // pool-read-before-write: SecretsManager file/keyring I/O must not run under a SQLite write lock;
+    // the follow-up write transaction only deletes hooks.token after the encrypted write succeeds.
+    let legacy = preference::get(db, "hooks.token")
+        .await
+        .map_err(|error| format!("failed to read legacy preference hooks.token: {error}"))?;
+    let Some(raw) = legacy else {
+        return Ok(());
+    };
+
+    if !raw.is_empty() {
+        let name = hooks_token_secret_name();
+        let existing = secrets
+            .get(&SecretScope::Global, &name)
+            .await
+            .map_err(|error| format!("failed to inspect {HOOKS_TOKEN_SECRET} during migration: {error}"))?;
+        if existing.as_deref().is_none_or(str::is_empty) {
+            secrets
+                .set(&SecretScope::Global, &name, &raw)
+                .await
+                .map_err(|error| format!("failed to migrate hooks.token into {HOOKS_TOKEN_SECRET}: {error}"))?;
+        }
+    }
+
+    db.write(async |tx| preference::delete(tx, "hooks.token").await)
+        .await
+        .map_err(|error| format!("failed to clear legacy preference hooks.token: {error}"))?;
+    if !raw.is_empty() {
+        tracing::info!("migrated legacy hooks.token preference into encrypted secrets vault");
+    }
+    Ok(())
+}
+
+pub async fn load_config(db: &Db, secrets: &SecretsManager) -> Result<HookConfig, String> {
     let get = async |key: &str| -> Result<Option<String>, String> {
         crate::db::sea::ops::preference::get(db, key)
             .await
             .map_err(|error| format!("failed to read preference {key}: {error}"))
     };
 
+    let enabled = parse_stored_bool("hooks.enabled", get("hooks.enabled").await?, false)?;
+    let host = get("hooks.host").await?.unwrap_or_else(|| "127.0.0.1".into());
+    let port = parse_stored_u16("hooks.port", get("hooks.port").await?, DEFAULT_PORT)?;
+    let token = secrets
+        .get(&SecretScope::Global, &hooks_token_secret_name())
+        .await
+        .map_err(|error| format!("failed to read {HOOKS_TOKEN_SECRET}: {error}"))?
+        .filter(|s| !s.is_empty());
+
     Ok(HookConfig {
-        enabled: parse_stored_bool("hooks.enabled", get("hooks.enabled").await?, false)?,
-        host: get("hooks.host").await?.unwrap_or_else(|| "127.0.0.1".into()),
-        port: parse_stored_u16("hooks.port", get("hooks.port").await?, DEFAULT_PORT)?,
-        token: get("hooks.token").await?.filter(|s| !s.is_empty()),
+        enabled,
+        host,
+        port,
+        token,
         review_model: get("hooks.plan_review.model").await?.filter(|s| !s.is_empty()),
         assistant_id: get("hooks.plan_review.assistant_id").await?.filter(|s| !s.is_empty()),
         // Clamped on the way in as well as on the way out, so a value stored
@@ -215,17 +274,35 @@ pub async fn load_config(db: &Db) -> Result<HookConfig, String> {
     })
 }
 
-/// One transaction for the whole block, so a failure part-way leaves the
-/// previous configuration rather than half of each.
-pub async fn save_config(db: &Db, config: &HookConfig) -> Result<(), String> {
+/// Persists the bearer token in [`SecretsManager`] first, then writes the
+/// remaining settings in one transaction (and removes any legacy
+/// `preferences["hooks.token"]` row) so a failure part-way never leaves a
+/// listener enabled without a token or plaintext in SQLite.
+pub async fn save_config(db: &Db, secrets: &SecretsManager, config: &HookConfig) -> Result<(), String> {
     use crate::db::sea::ops::preference;
+
+    let token_name = hooks_token_secret_name();
+    match config.token.as_deref().filter(|s| !s.is_empty()) {
+        Some(token) => {
+            secrets
+                .set(&SecretScope::Global, &token_name, token)
+                .await
+                .map_err(|error| format!("failed to save {HOOKS_TOKEN_SECRET}: {error}"))?;
+        }
+        None => {
+            secrets
+                .delete(&SecretScope::Global, &token_name)
+                .await
+                .map_err(|error| format!("failed to delete {HOOKS_TOKEN_SECRET}: {error}"))?;
+        }
+    }
 
     let now = now_ms();
     db.write(async |tx| {
         preference::set(tx, "hooks.enabled", if config.enabled { "true" } else { "false" }, now).await?;
         preference::set(tx, "hooks.host", &config.host, now).await?;
         preference::set(tx, "hooks.port", &config.port.to_string(), now).await?;
-        preference::set(tx, "hooks.token", config.token.as_deref().unwrap_or(""), now).await?;
+        preference::delete(tx, "hooks.token").await?;
         preference::set(
             tx,
             "hooks.plan_review.model",
@@ -409,17 +486,13 @@ fn write_handshake(path: &std::path::Path, config: &HookConfig, generation: u64)
         let _ = std::fs::create_dir_all(parent);
     }
 
-    // Written to a sibling and renamed over the target, for the same reason the
-    // plugin writes its own state that way: two generations overlapping would
-    // otherwise leave a half-written file, and a reader that cannot parse it
-    // concludes the service is not running.
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let staged = std::fs::write(&tmp, body.to_string()).and_then(|()| std::fs::rename(&tmp, path));
-    match staged {
+    // Written to a sibling created with owner-only permissions (`0o600` on Unix),
+    // synced and renamed over the target: two generations overlapping would
+    // otherwise leave a half-written file, and the file carries the bearer token.
+    match crate::secrets::private_fs::write_private_atomically(path, body.to_string().as_bytes()) {
         // The token is in this file, so say where it is and nothing else.
         Ok(()) => tracing::info!(path = %path.display(), generation, "hook handshake written"),
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
             tracing::error!(error = %e, path = %path.display(), "failed to write hook handshake");
         }
     }
@@ -478,6 +551,13 @@ pub struct AppHooks(pub Arc<Mutex<HookServer>>);
 mod tests {
     use super::*;
     use crate::db::sea::sea_test_db;
+    use crate::keyring::test_support::MockKeyringStore;
+
+    fn test_secrets() -> (tempfile::TempDir, SecretsManager) {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SecretsManager::new_with_keyring_store(dir.path().to_path_buf(), Arc::new(MockKeyringStore::new()));
+        (dir, mgr)
+    }
 
     async fn set_preference(db: &Db, key: &str, value: &str) {
         db.write(async |tx| crate::db::sea::ops::preference::set(tx, key, value, 1).await)
@@ -487,18 +567,21 @@ mod tests {
 
     #[tokio::test]
     async fn absent_hook_preferences_keep_the_documented_defaults() {
-        let config = load_config(&sea_test_db().await).await.unwrap();
+        let (_dir, secrets) = test_secrets();
+        let config = load_config(&sea_test_db().await, &secrets).await.unwrap();
         let expected = HookConfig::default();
 
         assert_eq!(config.enabled, expected.enabled);
         assert_eq!(config.host, expected.host);
         assert_eq!(config.port, expected.port);
+        assert_eq!(config.token, expected.token);
         assert_eq!(config.timeout_secs, expected.timeout_secs);
         assert_eq!(config.max_rounds, expected.max_rounds);
     }
 
     #[tokio::test]
     async fn malformed_hook_preferences_are_not_defaulted() {
+        let (_dir, secrets) = test_secrets();
         for (key, value) in [
             ("hooks.enabled", "yes"),
             ("hooks.port", "08765"),
@@ -507,7 +590,7 @@ mod tests {
         ] {
             let db = sea_test_db().await;
             set_preference(&db, key, value).await;
-            let error = load_config(&db)
+            let error = load_config(&db, &secrets)
                 .await
                 .expect_err("malformed stored preference must fail");
             assert!(error.contains(key), "{key}: {error}");
@@ -516,15 +599,67 @@ mod tests {
 
     #[tokio::test]
     async fn hook_preference_read_errors_are_not_defaulted() {
+        let (_dir, secrets) = test_secrets();
         let db = sea_test_db().await;
         crate::db::sea::execute_for_tests(&db, "DROP TABLE preferences")
             .await
             .unwrap();
 
-        let error = load_config(&db)
+        let error = load_config(&db, &secrets)
             .await
             .expect_err("database errors must fail config loading");
         assert!(error.contains("hooks.enabled"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn legacy_hooks_token_migrates_to_secrets_and_clears_sqlite() {
+        let (_dir, secrets) = test_secrets();
+        let db = sea_test_db().await;
+        set_preference(&db, "hooks.token", "legacy-hook-token-1234567890").await;
+
+        migrate_legacy_token(&db, &secrets).await.unwrap();
+
+        assert_eq!(
+            crate::db::sea::ops::preference::get(&db, "hooks.token").await.unwrap(),
+            None,
+            "legacy plaintext preference must be deleted after migration"
+        );
+        let config = load_config(&db, &secrets).await.unwrap();
+        assert_eq!(config.token.as_deref(), Some("legacy-hook-token-1234567890"));
+        assert_eq!(
+            secrets
+                .get(&SecretScope::Global, &hooks_token_secret_name())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("legacy-hook-token-1234567890")
+        );
+
+        // Saving updates the secret and never re-creates the plaintext preference row.
+        let updated = HookConfig {
+            token: Some("rotated-hook-token-9876543210".into()),
+            ..config
+        };
+        save_config(&db, &secrets, &updated).await.unwrap();
+        assert_eq!(
+            crate::db::sea::ops::preference::get(&db, "hooks.token").await.unwrap(),
+            None
+        );
+        assert_eq!(
+            load_config(&db, &secrets).await.unwrap().token.as_deref(),
+            Some("rotated-hook-token-9876543210")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handshake_file_is_written_owner_only_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = handshake_with(dir.path(), 1);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     fn handshake_with(dir: &std::path::Path, generation: u64) -> std::path::PathBuf {

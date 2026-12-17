@@ -3085,6 +3085,7 @@ dependencies = [
  "reqwest",
  "ring",
  "sandbox-windows",
+ "scrypt",
  "sea-orm",
  "sea-orm-migration",
  "serde",
@@ -3106,6 +3107,7 @@ dependencies = [
  "uuid",
  "windows 0.54.0",
  "windows-sys 0.52.0",
+ "zeroize",
 ]
 
 [[package]]

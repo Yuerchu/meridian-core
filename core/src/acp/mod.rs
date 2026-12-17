@@ -32,9 +32,123 @@ use std::sync::{Arc, Mutex};
 
 use crate::db::entity::acp_agent::{self, AcpBuiltinKind};
 use crate::db::sea::cap::Db;
+use crate::secrets::{SecretName, SecretScope, SecretsManager, derived_id_secret_name};
 
 pub use plan_review::AcpPlanReviewResolution;
 pub use session::AcpSession;
+
+/// Deterministic secret name holding an ACP agent's JSON-encoded environment map.
+pub fn agent_env_secret_name(agent_id: &str) -> SecretName {
+    derived_id_secret_name("ACP_AGENT", agent_id, "ENV")
+}
+
+/// Read an ACP agent's environment map from [`SecretsManager`].
+///
+/// Fails loudly if the secret store cannot be read or contains malformed JSON;
+/// never silently falls back to an empty map on error.
+pub async fn load_agent_env(secrets: &SecretsManager, agent_id: &str) -> Result<BTreeMap<String, String>, String> {
+    let raw = secrets
+        .get(&SecretScope::Global, &agent_env_secret_name(agent_id))
+        .await
+        .map_err(|error| format!("failed to read ACP agent `{agent_id}` env secret: {error}"))?;
+    let Some(raw) = raw else {
+        return Ok(BTreeMap::new());
+    };
+    serde_json::from_str::<BTreeMap<String, String>>(&raw)
+        .map_err(|error| format!("corrupted ACP agent `{agent_id}` env secret JSON: {error}"))
+}
+
+/// Persist an ACP agent's environment map into [`SecretsManager`].
+/// An empty map removes the secret entry.
+pub async fn save_agent_env(
+    secrets: &SecretsManager,
+    agent_id: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let name = agent_env_secret_name(agent_id);
+    if env.is_empty() {
+        secrets
+            .delete(&SecretScope::Global, &name)
+            .await
+            .map_err(|error| format!("failed to delete ACP agent `{agent_id}` env secret: {error}"))?;
+        return Ok(());
+    }
+    let encoded =
+        serde_json::to_string(env).map_err(|error| format!("failed to encode ACP agent `{agent_id}` env: {error}"))?;
+    secrets
+        .set(&SecretScope::Global, &name, &encoded)
+        .await
+        .map_err(|error| format!("failed to save ACP agent `{agent_id}` env secret: {error}"))
+}
+
+/// Delete an ACP agent's environment map from [`SecretsManager`].
+pub async fn delete_agent_env(secrets: &SecretsManager, agent_id: &str) -> Result<(), String> {
+    secrets
+        .delete(&SecretScope::Global, &agent_env_secret_name(agent_id))
+        .await
+        .map_err(|error| format!("failed to delete ACP agent `{agent_id}` env secret: {error}"))?;
+    Ok(())
+}
+
+/// One-time idempotent migration from plaintext `acp_agents.env_json` in SQLite
+/// into [`SecretsManager`].
+///
+/// Writes to the secret store first and resets `env_json` to `{}` only after
+/// the secret write succeeds. Touches neither the secret store nor writes to
+/// SQLite when all rows already have an empty `env_json`.
+pub async fn migrate_plaintext_env(db: &Db, secrets: &SecretsManager) -> Result<(), String> {
+    use crate::db::sea::ops::acp_agent::{self as acp_agent_ops, AcpAgentChangeset};
+
+    // pool-read-before-write: SecretsManager file/keyring I/O must not run under a SQLite write lock;
+    // the follow-up write transaction only clears env_json after the encrypted write succeeds.
+    let rows = acp_agent_ops::list(db)
+        .await
+        .map_err(|error| format!("failed to list ACP agents for env migration: {error}"))?;
+
+    let mut migrated = 0usize;
+    for row in rows {
+        if row.env_json.0.is_empty() {
+            continue;
+        }
+        let name = agent_env_secret_name(&row.id);
+        let existing = secrets
+            .get(&SecretScope::Global, &name)
+            .await
+            .map_err(|error| format!("failed to inspect ACP agent `{}` env secret: {error}", row.id))?;
+        if existing.is_none() {
+            save_agent_env(secrets, &row.id, &row.env_json.0).await?;
+        }
+
+        let agent_id = row.id.clone();
+        let updated_at = row.updated_at;
+        db.write(async |tx| {
+            acp_agent_ops::update(
+                tx,
+                &agent_id,
+                AcpAgentChangeset {
+                    name: None,
+                    command: None,
+                    args: None,
+                    env: Some(BTreeMap::new()),
+                    registry_id: None,
+                    enabled: None,
+                    is_default: None,
+                    sort_order: None,
+                    now: updated_at,
+                },
+            )
+            .await
+        })
+        .await
+        .map_err(|error| format!("failed to clear plaintext ACP env for `{}`: {error}", row.id))?;
+        migrated += 1;
+    }
+
+    if migrated > 0 {
+        tracing::info!(migrated, "migrated legacy ACP agent env into encrypted secrets vault");
+    }
+    Ok(())
+}
 
 /// The sessions running right now.
 ///
@@ -318,33 +432,44 @@ impl AcpAgentProfile {
         }
     }
 
-    pub async fn load_all(db: &Db) -> Result<Vec<Self>, String> {
-        crate::db::sea::ops::acp_agent::list(db)
-            .await
-            .map(|rows| rows.into_iter().map(Self::from).collect())
-            .map_err(|e| format!("failed to list ACP agents: {e}"))
+    async fn hydrate_row(secrets: &SecretsManager, row: acp_agent::Model) -> Result<Self, String> {
+        let env = load_agent_env(secrets, &row.id).await?;
+        let mut profile = Self::from(row);
+        profile.env = env;
+        Ok(profile)
     }
 
-    pub async fn load_by_id(db: &Db, id: &str) -> Result<Self, String> {
-        crate::db::sea::ops::acp_agent::get(db, id)
+    pub async fn load_all(db: &Db, secrets: &SecretsManager) -> Result<Vec<Self>, String> {
+        let rows = crate::db::sea::ops::acp_agent::list(db)
+            .await
+            .map_err(|e| format!("failed to list ACP agents: {e}"))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(Self::hydrate_row(secrets, row).await?);
+        }
+        Ok(out)
+    }
+
+    pub async fn load_by_id(db: &Db, secrets: &SecretsManager, id: &str) -> Result<Self, String> {
+        let row = crate::db::sea::ops::acp_agent::get(db, id)
             .await
             .map_err(|e| format!("failed to read ACP agent `{id}`: {e}"))?
-            .map(Self::from)
-            .ok_or_else(|| format!("ACP agent `{id}` does not exist"))
+            .ok_or_else(|| format!("ACP agent `{id}` does not exist"))?;
+        Self::hydrate_row(secrets, row).await
     }
 
-    pub async fn load_default(db: &Db) -> Result<Self, String> {
-        crate::db::sea::ops::acp_agent::get_default(db)
+    pub async fn load_default(db: &Db, secrets: &SecretsManager) -> Result<Self, String> {
+        let row = crate::db::sea::ops::acp_agent::get_default(db)
             .await
             .map_err(|e| format!("failed to read default ACP agent: {e}"))?
-            .map(Self::from)
-            .ok_or_else(|| "no ACP agent is configured".to_string())
+            .ok_or_else(|| "no ACP agent is configured".to_string())?;
+        Self::hydrate_row(secrets, row).await
     }
 
-    pub async fn resolve(db: &Db, agent_id: Option<&str>) -> Result<Self, String> {
+    pub async fn resolve(db: &Db, secrets: &SecretsManager, agent_id: Option<&str>) -> Result<Self, String> {
         match agent_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(id) => Self::load_by_id(db, id).await,
-            None => Self::load_default(db).await,
+            Some(id) => Self::load_by_id(db, secrets, id).await,
+            None => Self::load_default(db, secrets).await,
         }
     }
 }
@@ -422,7 +547,7 @@ pub async fn open_session_as(
         project,
         title,
     } = opening;
-    let profile = AcpAgentProfile::resolve(&services.db, agent_id).await?;
+    let profile = AcpAgentProfile::resolve(&services.db, &services.secrets, agent_id).await?;
     if !profile.enabled {
         return Err(format!("ACP agent `{}` is disabled", profile.name));
     }
@@ -494,7 +619,7 @@ pub async fn reopen_session(
         .await
         .map_err(|e| e.to_string())??;
 
-    let profile = AcpAgentProfile::load_by_id(&services.db, &agent_id).await?;
+    let profile = AcpAgentProfile::load_by_id(&services.db, &services.secrets, &agent_id).await?;
     let session = AcpSession::reopen(
         services.clone(),
         &profile,
@@ -672,12 +797,73 @@ mod tests {
 
     #[tokio::test]
     async fn seeded_profiles_include_claude_code_and_antigravity() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = SecretsManager::new_with_keyring_store(
+            dir.path().to_path_buf(),
+            Arc::new(crate::keyring::test_support::MockKeyringStore::new()),
+        );
         let db = crate::db::sea::sea_test_db().await;
-        let all = AcpAgentProfile::load_all(&db).await.unwrap();
+        let all = AcpAgentProfile::load_all(&db, &secrets).await.unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].id, "claude_code");
         assert_eq!(all[1].id, "antigravity");
         assert_eq!(all[1].command, "agy");
         assert_eq!(all[1].args, vec!["acp", "--process-per-session"]);
+    }
+
+    #[tokio::test]
+    async fn legacy_plaintext_acp_env_migrates_to_secrets_and_corrupted_json_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = SecretsManager::new_with_keyring_store(
+            dir.path().to_path_buf(),
+            Arc::new(crate::keyring::test_support::MockKeyringStore::new()),
+        );
+        let db = crate::db::sea::sea_test_db().await;
+        let legacy_env = BTreeMap::from([("ANTHROPIC_API_KEY".into(), "sk-ant-legacy".into())]);
+        db.write(async |tx| {
+            crate::db::sea::ops::acp_agent::insert(
+                tx,
+                crate::db::sea::ops::acp_agent::AcpAgentInsert {
+                    id: "custom-acp",
+                    name: "Custom ACP",
+                    builtin_kind: None,
+                    command: "demo",
+                    args: vec![],
+                    env: legacy_env.clone(),
+                    registry_id: None,
+                    enabled: true,
+                    is_default: false,
+                    now: 42,
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+
+        migrate_plaintext_env(&db, &secrets).await.unwrap();
+
+        let raw = crate::db::sea::ops::acp_agent::get(&db, "custom-acp")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            raw.env_json.0.is_empty(),
+            "SQLite env_json must be cleared after migration"
+        );
+        assert_eq!(raw.updated_at, 42, "migration must preserve updated_at");
+
+        let hydrated = AcpAgentProfile::load_by_id(&db, &secrets, "custom-acp").await.unwrap();
+        assert_eq!(hydrated.env, legacy_env);
+
+        // Corrupted JSON in secrets must fail loudly rather than defaulting to {}.
+        secrets
+            .set(&SecretScope::Global, &agent_env_secret_name("custom-acp"), "{not-json")
+            .await
+            .unwrap();
+        let err = AcpAgentProfile::load_by_id(&db, &secrets, "custom-acp")
+            .await
+            .expect_err("corrupted ACP env JSON must fail");
+        assert!(err.contains("custom-acp"), "{err}");
     }
 }

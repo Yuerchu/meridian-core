@@ -11,7 +11,9 @@ use anyhow::Result;
 use sha2::Digest;
 use sha2::Sha256;
 
+pub(crate) mod envelope;
 mod local;
+pub(crate) mod private_fs;
 /// Also the last line of defence for the log file, which is why it is reachable
 /// outside this module (`logging::redact`).
 pub(crate) mod sanitizer;
@@ -154,6 +156,21 @@ pub fn environment_id_from_path(path: &Path) -> String {
     });
     let short = hex.get(..12).unwrap_or(hex.as_str());
     format!("env-{short}")
+}
+
+/// Derive a total, collision-free [`SecretName`] for an arbitrary entity ID.
+///
+/// Uses the first 16 bytes (128 bits, 32 uppercase hex chars) of `SHA-256(id)`
+/// so any valid UTF-8 SQLite primary key (UUID, slug, mixed-case, punctuation)
+/// maps deterministically onto `[A-Z0-9_]` without collision or panics.
+pub fn derived_id_secret_name(prefix: &str, id: &str, suffix: &str) -> SecretName {
+    let digest = Sha256::digest(id.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write;
+        let _ = write!(hex, "{byte:02X}");
+    }
+    SecretName::new(&format!("{prefix}_{hex}_{suffix}")).expect("derived secret name uses only A-Z, 0-9, and _")
 }
 
 pub(crate) fn compute_keyring_account(_data_dir: &Path) -> String {
