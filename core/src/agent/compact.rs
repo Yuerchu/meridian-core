@@ -842,7 +842,11 @@ pub(crate) async fn mid_turn_compact(
 
     // Injected background (the memory block) is held aside for the whole pass.
     // Summarising it would both lose the memories and paraphrase <owner_notes>
-    // out of the wrapper that forbids quoting them.
+    // out of the wrapper that forbids quoting them. Every way out short of a
+    // finished summary puts the history back exactly as it was — the rows in
+    // their places, not appended — since a fallback trim may leave it alone
+    // and the next request would otherwise reorder a prefix the cache holds.
+    let original = messages.clone();
     let injected = super::context::take_injected_context(messages);
 
     let has_system = messages.first().is_some_and(|m| m.role == "system");
@@ -861,15 +865,14 @@ pub(crate) async fn mid_turn_compact(
     }
 
     if boundary <= system_offset + 1 {
-        // Bail out without swallowing what was lifted aside.
-        messages.extend(injected);
+        *messages = original;
         return Err(CompactError::NotEnoughMessages);
     }
 
     let compact_sections = match prepare_chat_compact_input(&messages[system_offset..boundary]) {
         Ok(sections) => sections,
         Err(e) => {
-            messages.extend(injected);
+            *messages = original;
             return Err(CompactError::Input(e));
         }
     };
@@ -881,15 +884,14 @@ pub(crate) async fn mid_turn_compact(
     // Mid-turn compaction happens inside a running turn and has no row of its
     // own to hang a cost on. What it spent is dropped here and recorded by the
     // standalone path only — a known gap, narrower than the one it replaced.
-    // Every other way out of here puts the lifted context back; this one did
-    // not, so a failed summary left the fallback trim working on a history
-    // with the memory, checklist and catalogs missing — blocks the database
-    // records as delivered, absent from the next request.
+    // This exit once returned without restoring anything, so a failed summary
+    // left the fallback trim working on a history with the memory, checklist
+    // and catalogs missing — blocks the database records as delivered.
     let (summary, _usage) =
         match compact_with_retry(provider, COMPACT_PROMPT, &compact_sections, &compact_params, budget).await {
             Ok(done) => done,
             Err(e) => {
-                messages.extend(injected);
+                *messages = original;
                 return Err(CompactError::Provider(e));
             }
         };
@@ -1248,18 +1250,23 @@ mod tests {
         let mut messages = vec![system];
         for i in 0..12 {
             messages.push(ChatMessage::user(&format!("question {i} {}", "word ".repeat(200))));
+            if i == 6 {
+                messages.push(ChatMessage::system_context(
+                    "<available_skills>\n- a: b\n</available_skills>",
+                ));
+            }
             messages.push(ChatMessage::assistant(&format!("answer {i} {}", "word ".repeat(200))));
         }
-        messages.push(ChatMessage::system_context(
-            "<available_skills>\n- a: b\n</available_skills>",
-        ));
+        let shape = |messages: &[ChatMessage]| -> Vec<(String, String)> {
+            messages.iter().map(|m| (m.role.clone(), m.content.clone())).collect()
+        };
+        let before = shape(&messages);
         let result = mid_turn_compact(&mut messages, &budget(), &prov, &provider::ChatParams::default(), 10).await;
         assert!(matches!(result, Err(CompactError::Provider(_))), "{result:?}");
-        assert!(
-            messages
-                .iter()
-                .any(|m| m.origin.is_system_context() && m.content.contains("<available_skills>")),
-            "the catalog was dropped with the failed summary"
+        assert_eq!(
+            shape(&messages),
+            before,
+            "a failed summary leaves the history as it was, the catalog in its place"
         );
     }
 

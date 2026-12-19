@@ -411,8 +411,18 @@ async fn freeze_catalogs(
         })
         .await
         .map_err(|e| format!("could not read the conversation to place its catalogs: {e}"))?;
-    let head = parent.or(stored_head);
-    let context = crate::db::sea::ops::message::active_context(&rows, head.as_deref());
+    if let Some(cursor) = parent.as_deref()
+        && !rows.iter().any(|row| row.id == cursor)
+    {
+        return Err(format!(
+            "the turn's cursor {cursor} is not a message of this conversation"
+        ));
+    }
+    let context = crate::db::sea::ops::message::active_context(&rows, parent.as_deref().or(stored_head.as_deref()));
+    // The rows hang off the leaf the comparison read: the cursor when there is
+    // one, otherwise the head `active_context` resolved — which, for a stored
+    // head that is missing or stale, is not the stored value itself.
+    let head = parent.or_else(|| context.head_id.clone());
     let planned = crate::agent::catalog_context::plan(context.live(), catalogs)?;
     if planned.is_empty() {
         return Ok(head);
@@ -3557,6 +3567,47 @@ mod tests {
         assert_eq!(requests[1].1, ["read_file"], "the new tool set, one request later");
         assert_eq!(requests[1].0[0].content, "# Plan mode\n\nyou are planning");
         assert_eq!(requests[0].0[0].content, "you are helpful", "and the old one before it");
+    }
+
+    /// With no cursor and no stored head, the rows still continue the path the
+    /// comparison read, rather than starting a second tree.
+    #[tokio::test]
+    async fn catalogs_without_a_cursor_continue_the_resolved_path() {
+        use crate::agent::catalog_context::{Catalog, Catalogs};
+        let db = crate::db::sea::sea_test_db().await;
+        db.write(async |tx| {
+            crate::db::sea::ops::conversation::create(tx, "c1", Some("t"), None, None, 1).await?;
+            crate::db::sea::ops::turn::begin(tx, "t1", "c1", crate::turn::TurnOrigin::Desktop, None, 1).await
+        })
+        .await
+        .unwrap();
+        crate::db::sea::execute_for_tests(
+            &db,
+            "INSERT INTO messages (id, conversation_id, role, content, created_at, sort_order) \
+             VALUES ('u1', 'c1', 'user', 'hi', 1, 1); \
+             UPDATE conversations SET head_message_id = NULL WHERE id = 'c1';",
+        )
+        .await
+        .unwrap();
+        let catalogs = Catalogs {
+            skills: Catalog::Block("<s>a</s>".into()),
+            ..Default::default()
+        };
+        let mut sent = Vec::new();
+        let cursor = freeze_catalogs(&db, "c1", "t1", None, &catalogs, &mut sent)
+            .await
+            .unwrap()
+            .unwrap();
+        let rows = db
+            .read(async |tx| crate::db::sea::ops::message::list(tx, "c1").await)
+            .await
+            .unwrap();
+        let row = rows.iter().find(|m| m.id == cursor).unwrap();
+        assert_eq!(row.parent_id.as_deref(), Some("u1"), "hung off the resolved leaf");
+
+        let mut none = Vec::new();
+        let stale = freeze_catalogs(&db, "c1", "t1", Some("nope".into()), &catalogs, &mut none).await;
+        assert!(stale.is_err(), "a cursor that is not in the conversation is refused");
     }
 
     /// A switch re-resolves the catalogs along with the tools: the roster a
