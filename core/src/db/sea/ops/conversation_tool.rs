@@ -16,7 +16,7 @@
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 
-use crate::agent::tool_names::is_valid_wire_name;
+use crate::agent::tool_names::{RESERVED, is_valid_wire_name};
 use crate::db::entity::conversation_tool_set::ToolProjection;
 use crate::db::entity::{conversation_tool, conversation_tool_set};
 use crate::db::sea::cap::sealed::Access;
@@ -135,6 +135,14 @@ async fn insert_tools(
 ) -> Result<Vec<conversation_tool::Model>, DbErr> {
     let mut written = Vec::with_capacity(rows.len());
     for (seq, (tool, is_initial, is_deferred)) in (after + 1..).zip(rows) {
+        // A helper's name is only ever the helper itself: anything else
+        // declared as `call_tool` would be routed to the gateway, for ever.
+        if RESERVED.contains(&tool.wire_name.as_str()) && tool.wire_name != tool.definition.name {
+            return Err(DbErr::Custom(format!(
+                "tool wire name `{}` is reserved for the disclosure helper of that name",
+                tool.wire_name
+            )));
+        }
         if !is_valid_wire_name(&tool.wire_name) {
             return Err(DbErr::Custom(format!("invalid tool wire name `{}`", tool.wire_name)));
         }
@@ -335,6 +343,75 @@ mod tests {
             get_latest_set(&db, "c1").await.unwrap(),
             None,
             "the whole write rolled back"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_helper_name_cannot_carry_another_tool() {
+        let db = conversation().await;
+        let disguised = ConversationToolInsert {
+            wire_name: "call_tool".into(),
+            definition: definition("read_file", "d"),
+        };
+        let bad = db
+            .write(async |tx| {
+                insert_set(
+                    tx,
+                    "c1",
+                    ToolProjection::ClientGateway,
+                    vec![InitialToolInsert {
+                        tool: disguised,
+                        is_deferred: false,
+                    }],
+                    1,
+                )
+                .await
+            })
+            .await;
+        assert!(bad.is_err());
+        assert_eq!(
+            get_latest_set(&db, "c1").await.unwrap(),
+            None,
+            "the whole write rolled back"
+        );
+        db.write(async |tx| {
+            insert_set(
+                tx,
+                "c1",
+                ToolProjection::ClientGateway,
+                vec![initial("call_tool", false)],
+                1,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_later_version_keeps_its_logical_name() {
+        let db = conversation().await;
+        let written = db
+            .write(async |tx| {
+                insert_set(
+                    tx,
+                    "c1",
+                    ToolProjection::ClientGateway,
+                    vec![initial("read_file", false)],
+                    1,
+                )
+                .await?;
+                let v2 = ConversationToolInsert {
+                    wire_name: "read_file_v2".into(),
+                    definition: definition("read_file", "changed"),
+                };
+                append_tools(tx, "c1", 1, vec![v2], 2).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (written[0].wire_name.as_str(), written[0].tool_name.as_str()),
+            ("read_file_v2", "read_file")
         );
     }
 

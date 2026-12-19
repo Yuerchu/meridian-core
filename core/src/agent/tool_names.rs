@@ -12,12 +12,15 @@ use std::collections::HashSet;
 
 use sha2::{Digest, Sha256};
 
+use crate::provider::TOOL_SEARCH_CALL_SENTINEL;
+
 /// The longest wire name any provider accepts.
 pub const MAX_WIRE_NAME: usize = 64;
 
 /// Names the disclosure helpers own. Another tool may not take one, even as
-/// its first version: a call to `call_tool` has to mean the gateway.
-pub const RESERVED: &[&str] = &["search_tools", "call_tool"];
+/// its first version: a call to `call_tool` has to mean the gateway, and
+/// `__tool_search__` is what Responses native search replays as.
+pub const RESERVED: &[&str] = &["search_tools", "call_tool", TOOL_SEARCH_CALL_SENTINEL];
 
 /// Hex digits of the digest kept when a name has to be shortened.
 const DIGEST_CHARS: usize = 8;
@@ -202,6 +205,10 @@ mod tests {
         assert_eq!(
             allocate("call_tool", 1, &none()),
             Err(ToolNameError::Reserved("call_tool".into()))
+        );
+        assert_eq!(
+            allocate(TOOL_SEARCH_CALL_SENTINEL, 1, &none()),
+            Err(ToolNameError::Reserved(TOOL_SEARCH_CALL_SENTINEL.into()))
         );
         assert_eq!(allocate("", 1, &none()), Err(ToolNameError::Empty));
     }
