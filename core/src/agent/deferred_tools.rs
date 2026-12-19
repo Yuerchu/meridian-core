@@ -13,6 +13,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::db::entity::conversation_tool_set::ToolProjection;
+
 use crate::provider::{
     AnthropicToolSearchStrategy, ChatParams, DeferredToolMode, FrozenToolSearchResult, TOOL_SEARCH_CALL_SENTINEL,
     ToolDefinition,
@@ -231,88 +233,99 @@ impl DeferredToolSession {
         self.mode
     }
 
-    /// Configure `tool_defs` and `params` for this turn's deferred tool set.
-    ///
-    /// - When `deferred_tools` is empty (or none exist in `tool_defs`), leaves
-    ///   everything untouched (`DisclosureMode::None`).
-    /// - Mutates `params.deferred_tool_names` and `params.client_tool_search_description`
-    ///   deterministically so the prompt cache prefix stays byte-stable.
+    /// Configure `tool_defs` and `params` for a deferred tool set that has
+    /// not been frozen: the helpers the projection needs are appended, as a
+    /// fresh epoch would declare them. The turn loop uses [`Self::from_frozen`]
+    /// on the ledger's declarations instead; this is the same projection for
+    /// callers with no conversation to freeze into.
     pub fn configure(
         tool_defs: &mut Vec<ToolDefinition>,
         deferred_tools: &HashSet<String>,
         params: &mut ChatParams,
     ) -> Self {
-        params.deferred_tool_names.clear();
-        params.client_tool_search_description = None;
-
-        if deferred_tools.is_empty() {
-            return Self::disabled();
-        }
-
-        let deferred_defs: Vec<ToolDefinition> = tool_defs
+        let deferred: HashSet<String> = tool_defs
             .iter()
             .filter(|t| deferred_tools.contains(&t.name))
+            .map(|t| t.name.clone())
+            .collect();
+        let projection = if deferred.is_empty() {
+            ToolProjection::None
+        } else {
+            search_projection(params)
+        };
+        tool_defs.extend(helpers(projection));
+        let searchable = tool_defs
+            .iter()
+            .filter(|t| deferred.contains(&t.name))
             .cloned()
             .collect();
-        if deferred_defs.is_empty() {
-            return Self::disabled();
-        }
+        Self::project(tool_defs, projection, &deferred, searchable, params)
+    }
 
-        let deferred_names: HashSet<String> = deferred_defs.iter().map(|t| t.name.clone()).collect();
-        let mut sorted_deferred: Vec<String> = deferred_names.iter().cloned().collect();
-        sorted_deferred.sort();
+    /// Lay a frozen declaration list out for the wire. The helpers are already
+    /// declarations, so nothing is inserted: a later deferred declaration
+    /// lands after them and every earlier byte stays where it was.
+    pub fn from_frozen(
+        tool_defs: &mut Vec<ToolDefinition>,
+        frozen: &crate::agent::tool_set::Frozen,
+        params: &mut ChatParams,
+    ) -> Self {
+        Self::project(
+            tool_defs,
+            frozen.projection,
+            &frozen.deferred,
+            frozen.searchable.clone(),
+            params,
+        )
+    }
 
-        let index = Bm25ToolIndex::build(deferred_defs);
-
-        let mode = match params.deferred_tool_mode {
-            DeferredToolMode::AnthropicDeferred => {
-                let is_deepseek = params.model.to_ascii_lowercase().starts_with("deepseek");
-                if is_deepseek
-                    || params.anthropic_tool_search_strategy == AnthropicToolSearchStrategy::ClientToolReference
-                {
-                    DisclosureMode::AnthropicClientReference
-                } else {
-                    DisclosureMode::AnthropicServerSearch
-                }
-            }
-            DeferredToolMode::ResponsesClientSearch => DisclosureMode::ResponsesClientSearch,
-            DeferredToolMode::GeminiServerSearch => DisclosureMode::GeminiServerSearch,
-            DeferredToolMode::None => DisclosureMode::ClientGateway,
+    fn project(
+        tool_defs: &mut Vec<ToolDefinition>,
+        projection: ToolProjection,
+        deferred: &HashSet<String>,
+        searchable: Vec<ToolDefinition>,
+        params: &mut ChatParams,
+    ) -> Self {
+        params.deferred_tool_names.clear();
+        params.client_tool_search_description = None;
+        let mode = match projection {
+            ToolProjection::None => return Self::disabled(),
+            ToolProjection::AnthropicServerSearch => DisclosureMode::AnthropicServerSearch,
+            ToolProjection::AnthropicClientReference => DisclosureMode::AnthropicClientReference,
+            ToolProjection::ResponsesClientSearch => DisclosureMode::ResponsesClientSearch,
+            ToolProjection::GeminiServerSearch => DisclosureMode::GeminiServerSearch,
+            ToolProjection::ClientGateway => DisclosureMode::ClientGateway,
         };
-
+        // Every deferred declaration, available or not: what the adapters mark
+        // `defer_loading` must not move with availability.
+        let mut sorted_deferred: Vec<String> = deferred.iter().cloned().collect();
+        sorted_deferred.sort();
         match mode {
-            DisclosureMode::AnthropicServerSearch | DisclosureMode::GeminiServerSearch => {
-                // Keep all tools in `tool_defs`; protocol adapter tags
-                // deferred tools with `defer_loading: true` and injects native
-                // server search tool.
+            DisclosureMode::AnthropicServerSearch
+            | DisclosureMode::GeminiServerSearch
+            | DisclosureMode::AnthropicClientReference => {
+                // Deferred tools stay in `tool_defs`; the adapter tags them
+                // `defer_loading: true` (and injects the native search tool
+                // for the server-side modes).
                 params.deferred_tool_names = sorted_deferred;
-            }
-            DisclosureMode::AnthropicClientReference => {
-                // Keep deferred tools in `tool_defs` (tagged `defer_loading: true`
-                // by `anthropic_messages.rs`) and add eager client `search_tools`.
-                params.deferred_tool_names = sorted_deferred;
-                tool_defs.push(search_tools_definition(false));
             }
             DisclosureMode::ResponsesClientSearch => {
-                // Adapter omits deferred tools from top-level `tools` and emits
-                // `{"type":"tool_search","execution":"client"}`.
+                // The adapter omits deferred tools from top-level `tools` and
+                // emits `{"type":"tool_search","execution":"client"}`.
                 params.deferred_tool_names = sorted_deferred;
                 params.client_tool_search_description = Some(RESPONSES_SEARCH_DESCRIPTION.to_string());
             }
             DisclosureMode::ClientGateway => {
-                // Strip deferred tools from top-level `tools` and inject eager
-                // `search_tools` + `call_tool` gateway.
-                tool_defs.retain(|t| !deferred_names.contains(&t.name));
-                tool_defs.push(search_tools_definition(true));
-                tool_defs.push(call_tool_definition());
+                // Deferred tools leave the top-level list; `search_tools` and
+                // `call_tool` reach them.
+                tool_defs.retain(|t| !deferred.contains(&t.name));
             }
             DisclosureMode::None => {}
         }
-
         Self {
             mode,
-            index,
-            deferred_names,
+            index: Bm25ToolIndex::build(searchable),
+            deferred_names: deferred.clone(),
         }
     }
 
@@ -430,6 +443,37 @@ pub fn parse_gateway_call(arguments: &str) -> Result<(String, String), String> {
     }
     let encoded = serde_json::to_string(&args_val).map_err(|e| format!("could not encode target arguments: {e}"))?;
     Ok((parsed.name, encoded))
+}
+
+/// The projection a conversation with deferred tools uses on this provider.
+/// Never [`ToolProjection::None`].
+pub fn search_projection(params: &ChatParams) -> ToolProjection {
+    match params.deferred_tool_mode {
+        DeferredToolMode::AnthropicDeferred => {
+            let is_deepseek = params.model.to_ascii_lowercase().starts_with("deepseek");
+            if is_deepseek || params.anthropic_tool_search_strategy == AnthropicToolSearchStrategy::ClientToolReference
+            {
+                ToolProjection::AnthropicClientReference
+            } else {
+                ToolProjection::AnthropicServerSearch
+            }
+        }
+        DeferredToolMode::ResponsesClientSearch => ToolProjection::ResponsesClientSearch,
+        DeferredToolMode::GeminiServerSearch => ToolProjection::GeminiServerSearch,
+        DeferredToolMode::None => ToolProjection::ClientGateway,
+    }
+}
+
+/// The helper tools a projection declares, in declaration order.
+pub fn helpers(projection: ToolProjection) -> Vec<ToolDefinition> {
+    match projection {
+        ToolProjection::AnthropicClientReference => vec![search_tools_definition(false)],
+        ToolProjection::ClientGateway => vec![search_tools_definition(true), call_tool_definition()],
+        ToolProjection::None
+        | ToolProjection::AnthropicServerSearch
+        | ToolProjection::ResponsesClientSearch
+        | ToolProjection::GeminiServerSearch => Vec::new(),
+    }
 }
 
 /// The description of Responses' native client search. Static, like the

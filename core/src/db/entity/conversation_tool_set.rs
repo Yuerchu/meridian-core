@@ -13,6 +13,10 @@ checked_text_enum!(
     /// Changing it changes the bytes of every declaration, so a different
     /// projection opens a new epoch instead of reinterpreting the old one.
     ToolProjection {
+        /// No tool search and no helpers: every declaration is eager. A tool
+        /// that appears later has no way to be found, so it opens a new epoch
+        /// with one of the search projections instead.
+        None = "none",
         AnthropicServerSearch = "anthropic_server_search",
         AnthropicClientReference = "anthropic_client_reference",
         ResponsesClientSearch = "responses_client_search",
@@ -29,6 +33,10 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub epoch: i32,
     pub projection: ToolProjection,
+    /// The mode (`work`, `plan`, …) the epoch was declared for. A mode
+    /// switch changes which tools exist wholesale, so it opens a new epoch
+    /// rather than streaming a dozen additions and removals.
+    pub mode: String,
     pub initialized_at: EpochMs,
 }
 

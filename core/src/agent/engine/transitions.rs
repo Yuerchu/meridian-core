@@ -27,7 +27,7 @@ use crate::agent::hooks::ToolApprovalPolicy;
 use crate::agent::modes::ModeSpec;
 use crate::agent::turn_config::TurnConfig;
 
-use crate::provider::{ChatMessage, ToolDefinition};
+use crate::provider::ChatMessage;
 use crate::util::now_ms;
 
 use super::{ApprovalDecision, Emit};
@@ -211,23 +211,13 @@ impl TransitionEffect {
         self,
         mode: &mut &'static ModeSpec,
         chat_messages: &mut [ChatMessage],
-        tool_defs: &mut Vec<ToolDefinition>,
         offered: &mut HashSet<String>,
-        deferred_tools: &mut HashSet<String>,
         approval_policies: &mut HashMap<String, ToolApprovalPolicy>,
-        pending_catalogs: &mut Option<crate::agent::catalog_context::Catalogs>,
+        pending: &mut Option<TurnConfig>,
     ) -> (String, &'static str) {
         if let Some(next) = self.next {
             *mode = next.mode;
-            *pending_catalogs = Some(next.config.catalogs.clone());
-            apply_turn_config(
-                chat_messages,
-                tool_defs,
-                offered,
-                deferred_tools,
-                approval_policies,
-                next.config,
-            );
+            apply_turn_config(chat_messages, offered, approval_policies, pending, next.config);
         }
         (self.result, self.outcome)
     }
@@ -239,21 +229,26 @@ impl TransitionEffect {
     }
 }
 
-/// Put a re-resolved turn into effect: prompt, definitions, authorisation,
-/// deferred tool names, and per-tool approval policies together.
+/// Put a re-resolved turn into effect.
+///
+/// What can change now does: the prompt (a known violation of the frozen
+/// prefix, removed with item 4.2), the per-tool approval policies, and
+/// authorisation — but only downwards: a tool the new mode does not offer is
+/// refused from this call on, and one it newly offers waits. The definitions
+/// themselves are declared (`tool_set::reconcile`) and the catalogs frozen at
+/// the next round boundary, from `pending`, never between a call and its
+/// result.
 pub(crate) fn apply_turn_config(
     chat_messages: &mut [ChatMessage],
-    tool_defs: &mut Vec<ToolDefinition>,
     offered: &mut HashSet<String>,
-    deferred_tools: &mut HashSet<String>,
     approval_policies: &mut HashMap<String, ToolApprovalPolicy>,
+    pending: &mut Option<TurnConfig>,
     config: TurnConfig,
 ) {
     replace_system_prompt(chat_messages, &config.system_prompt);
-    *tool_defs = config.tool_defs;
-    *offered = config.offered;
-    *deferred_tools = config.deferred_tools;
-    *approval_policies = config.approval_policies;
+    offered.retain(|name| config.offered.contains(name));
+    *approval_policies = config.approval_policies.clone();
+    *pending = Some(config);
 }
 
 /// Swap the system prompt, and only that.
@@ -472,6 +467,7 @@ mod tests {
     use super::*;
     use crate::agent::modes::{PLAN_MODE, WORK_MODE};
     use crate::provider::ChatMessage;
+    use crate::provider::ToolDefinition;
     use std::sync::Mutex;
 
     fn plan_mode() -> &'static ModeSpec {
@@ -586,9 +582,8 @@ mod tests {
         messages: Vec<ChatMessage>,
         tool_defs: Vec<ToolDefinition>,
         offered: HashSet<String>,
-        deferred_tools: HashSet<String>,
         approval_policies: HashMap<String, ToolApprovalPolicy>,
-        pending_catalogs: Option<crate::agent::catalog_context::Catalogs>,
+        pending: Option<TurnConfig>,
     }
 
     impl Loop {
@@ -600,24 +595,27 @@ mod tests {
                 messages: vec![first, ChatMessage::user("do the thing")],
                 tool_defs: vec![def("write_file")],
                 offered: ["write_file".to_string()].into_iter().collect(),
-                deferred_tools: HashSet::new(),
                 approval_policies: HashMap::new(),
-                pending_catalogs: None,
+                pending: None,
             }
         }
         fn apply(&mut self, effect: TransitionEffect) -> (String, &'static str) {
             effect.apply(
                 &mut self.mode,
                 &mut self.messages,
-                &mut self.tool_defs,
                 &mut self.offered,
-                &mut self.deferred_tools,
                 &mut self.approval_policies,
-                &mut self.pending_catalogs,
+                &mut self.pending,
             )
         }
         fn names(&self) -> Vec<&str> {
             self.tool_defs.iter().map(|d| d.name.as_str()).collect()
+        }
+        fn pending_names(&self) -> Vec<&str> {
+            self.pending
+                .iter()
+                .flat_map(|config| config.tool_defs.iter().map(|d| d.name.as_str()))
+                .collect()
         }
     }
 
@@ -644,8 +642,12 @@ mod tests {
 
         assert_eq!(outcome, "success");
         assert_eq!(state.mode.id, PLAN_MODE);
-        assert_eq!(state.names(), ["read_file"]);
-        assert!(state.offered.contains("read_file") && !state.offered.contains("write_file"));
+        assert_eq!(state.names(), ["write_file"], "declarations move at the round boundary");
+        assert_eq!(state.pending_names(), ["read_file"]);
+        assert!(
+            !state.offered.contains("write_file") && !state.offered.contains("read_file"),
+            "revoked now, granted once declared"
+        );
         assert_eq!(state.messages[0].content, "# Plan mode\n\nyou are planning");
         assert_eq!(
             state.messages[1].content, "do the thing",
@@ -678,9 +680,8 @@ mod tests {
         .unwrap();
         state.apply(effect);
 
-        // What the loop would send and what it would authorise, one iteration
-        // later, with nothing in between.
-        assert_eq!(state.names(), ["read_file", "run_command"]);
+        // What the loop declares at the next boundary, with nothing in between.
+        assert_eq!(state.pending_names(), ["read_file", "run_command"]);
         assert!(
             !state.offered.contains("write_file"),
             "the withheld tool is refused too"
@@ -719,6 +720,7 @@ mod tests {
         assert_eq!(state.mode.id, WORK_MODE, "still where it was");
         assert_eq!(state.names(), ["write_file"]);
         assert!(state.offered.contains("write_file"));
+        assert!(state.pending.is_none());
         assert_eq!(state.messages[0].content, "you are helpful");
         assert!(emit.0.lock().unwrap().is_empty(), "nothing to tell the window about");
         // The row did move, which is the whole reason this case exists.

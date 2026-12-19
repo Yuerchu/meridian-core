@@ -43,6 +43,7 @@ pub(crate) mod tool_calls;
 pub(crate) mod tool_defs;
 pub mod tool_media;
 pub mod tool_names;
+pub mod tool_set;
 mod truncate;
 pub mod turn_config;
 pub mod turn_record;

@@ -58,6 +58,7 @@ pub async fn insert_set(
     tx: &WriteTx,
     conversation_id: &str,
     projection: ToolProjection,
+    mode: &str,
     initial: Vec<InitialToolInsert>,
     now: EpochMs,
 ) -> Result<(conversation_tool_set::Model, Vec<conversation_tool::Model>), DbErr> {
@@ -68,12 +69,14 @@ pub async fn insert_set(
         conversation_id: conversation_id.to_owned(),
         epoch,
         projection,
+        mode: mode.to_owned(),
         initialized_at: now,
     };
     conversation_tool_set::Entity::insert(conversation_tool_set::ActiveModel {
         conversation_id: Set(set.conversation_id.clone()),
         epoch: Set(set.epoch),
         projection: Set(set.projection),
+        mode: Set(set.mode.clone()),
         initialized_at: Set(set.initialized_at),
     })
     .exec_without_returning(tx.conn()?)
@@ -218,7 +221,7 @@ mod tests {
         let db = conversation().await;
         assert_eq!(get_latest_set(&db, "c1").await.unwrap(), None);
         let (set, tools) = db
-            .write(async |tx| insert_set(tx, "c1", ToolProjection::ClientGateway, vec![], 5).await)
+            .write(async |tx| insert_set(tx, "c1", ToolProjection::ClientGateway, "work", vec![], 5).await)
             .await
             .unwrap();
         assert_eq!(set.epoch, 1);
@@ -235,6 +238,7 @@ mod tests {
                 tx,
                 "c1",
                 ToolProjection::ClientGateway,
+                "work",
                 vec![initial("a", false), initial("b", true)],
                 1,
             )
@@ -244,6 +248,7 @@ mod tests {
                 tx,
                 "c1",
                 ToolProjection::ResponsesClientSearch,
+                "work",
                 vec![initial("a", false)],
                 3,
             )
@@ -271,7 +276,7 @@ mod tests {
         let db = conversation().await;
         let written = db
             .write(async |tx| {
-                insert_set(tx, "c1", ToolProjection::ClientGateway, vec![], 1).await?;
+                insert_set(tx, "c1", ToolProjection::ClientGateway, "work", vec![], 1).await?;
                 append_tools(tx, "c1", 1, vec![tool("late")], 2).await
             })
             .await
@@ -300,7 +305,7 @@ mod tests {
             },
             is_deferred: false,
         };
-        db.write(async |tx| insert_set(tx, "c1", ToolProjection::ClientGateway, vec![entry], 1).await)
+        db.write(async |tx| insert_set(tx, "c1", ToolProjection::ClientGateway, "work", vec![entry], 1).await)
             .await
             .unwrap();
         let reloaded = list_tools(&db, "c1", 1).await.unwrap().remove(0).definition.0;
@@ -313,7 +318,7 @@ mod tests {
     #[tokio::test]
     async fn a_stored_definition_with_an_unknown_field_fails_to_load() {
         let db = conversation().await;
-        db.write(async |tx| insert_set(tx, "c1", ToolProjection::ClientGateway, vec![], 1).await)
+        db.write(async |tx| insert_set(tx, "c1", ToolProjection::ClientGateway, "work", vec![], 1).await)
             .await
             .unwrap();
         execute_for_tests(
@@ -335,7 +340,15 @@ mod tests {
         let db = conversation().await;
         let bad = db
             .write(async |tx| {
-                insert_set(tx, "c1", ToolProjection::ClientGateway, vec![initial("1bad", false)], 1).await
+                insert_set(
+                    tx,
+                    "c1",
+                    ToolProjection::ClientGateway,
+                    "work",
+                    vec![initial("1bad", false)],
+                    1,
+                )
+                .await
             })
             .await;
         assert!(bad.is_err());
@@ -359,6 +372,7 @@ mod tests {
                     tx,
                     "c1",
                     ToolProjection::ClientGateway,
+                    "work",
                     vec![InitialToolInsert {
                         tool: disguised,
                         is_deferred: false,
@@ -379,6 +393,7 @@ mod tests {
                 tx,
                 "c1",
                 ToolProjection::ClientGateway,
+                "work",
                 vec![initial("call_tool", false)],
                 1,
             )
@@ -397,6 +412,7 @@ mod tests {
                     tx,
                     "c1",
                     ToolProjection::ClientGateway,
+                    "work",
                     vec![initial("read_file", false)],
                     1,
                 )
@@ -418,9 +434,19 @@ mod tests {
     #[tokio::test]
     async fn the_database_refuses_to_rewrite_a_declaration() {
         let db = conversation().await;
-        db.write(async |tx| insert_set(tx, "c1", ToolProjection::ClientGateway, vec![initial("a", false)], 1).await)
+        db.write(async |tx| {
+            insert_set(
+                tx,
+                "c1",
+                ToolProjection::ClientGateway,
+                "work",
+                vec![initial("a", false)],
+                1,
+            )
             .await
-            .unwrap();
+        })
+        .await
+        .unwrap();
         let rewrite = execute_for_tests(
             &db,
             "UPDATE conversation_tools SET definition = '{\"name\":\"a\",\"description\":\"changed\",\"parameters\":{}}';",
@@ -438,7 +464,7 @@ mod tests {
     #[tokio::test]
     async fn the_database_refuses_a_later_eager_declaration() {
         let db = conversation().await;
-        db.write(async |tx| insert_set(tx, "c1", ToolProjection::ClientGateway, vec![], 1).await)
+        db.write(async |tx| insert_set(tx, "c1", ToolProjection::ClientGateway, "work", vec![], 1).await)
             .await
             .unwrap();
         let late_eager = execute_for_tests(
@@ -455,7 +481,15 @@ mod tests {
     async fn declarations_go_with_their_conversation() {
         let db = conversation().await;
         db.write(async |tx| {
-            insert_set(tx, "c1", ToolProjection::ClientGateway, vec![initial("a", false)], 1).await?;
+            insert_set(
+                tx,
+                "c1",
+                ToolProjection::ClientGateway,
+                "work",
+                vec![initial("a", false)],
+                1,
+            )
+            .await?;
             crate::db::sea::ops::conversation::delete(tx, "c1").await
         })
         .await
