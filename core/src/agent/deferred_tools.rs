@@ -114,28 +114,6 @@ impl Bm25ToolIndex {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
-
-    /// Compact summary of deferred tool names / server groups for the search
-    /// tool's description (stays small and deterministic for Prompt Caching).
-    pub fn catalog_hint(&self) -> String {
-        if self.entries.is_empty() {
-            return String::new();
-        }
-        let mut groups: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-        for entry in &self.entries {
-            let group = if let Some(rest) = entry.def.name.strip_prefix("mcp__") {
-                rest.split("__").next().unwrap_or("mcp").to_string()
-            } else {
-                "other".to_string()
-            };
-            *groups.entry(group).or_insert(0) += 1;
-        }
-        let summary: Vec<String> = groups
-            .into_iter()
-            .map(|(group, count)| format!("{group} ({count})"))
-            .collect();
-        format!("Available deferred tool groups: {}.", summary.join(", "))
-    }
 }
 
 impl DeferredToolIndex for Bm25ToolIndex {
@@ -285,7 +263,6 @@ impl DeferredToolSession {
         sorted_deferred.sort();
 
         let index = Bm25ToolIndex::build(deferred_defs);
-        let hint = index.catalog_hint();
 
         let mode = match params.deferred_tool_mode {
             DeferredToolMode::AnthropicDeferred => {
@@ -314,21 +291,19 @@ impl DeferredToolSession {
                 // Keep deferred tools in `tool_defs` (tagged `defer_loading: true`
                 // by `anthropic_messages.rs`) and add eager client `search_tools`.
                 params.deferred_tool_names = sorted_deferred;
-                tool_defs.push(search_tools_definition(&hint, false));
+                tool_defs.push(search_tools_definition(false));
             }
             DisclosureMode::ResponsesClientSearch => {
                 // Adapter omits deferred tools from top-level `tools` and emits
                 // `{"type":"tool_search","execution":"client"}`.
                 params.deferred_tool_names = sorted_deferred;
-                params.client_tool_search_description = Some(format!(
-                    "Search deferred external tools by keyword to load their schemas on demand. {hint}"
-                ));
+                params.client_tool_search_description = Some(RESPONSES_SEARCH_DESCRIPTION.to_string());
             }
             DisclosureMode::ClientGateway => {
                 // Strip deferred tools from top-level `tools` and inject eager
                 // `search_tools` + `call_tool` gateway.
                 tool_defs.retain(|t| !deferred_names.contains(&t.name));
-                tool_defs.push(search_tools_definition(&hint, true));
+                tool_defs.push(search_tools_definition(true));
                 tool_defs.push(call_tool_definition());
             }
             DisclosureMode::None => {}
@@ -457,16 +432,23 @@ pub fn parse_gateway_call(arguments: &str) -> Result<(String, String), String> {
     Ok((parsed.name, encoded))
 }
 
-fn search_tools_definition(hint: &str, with_gateway: bool) -> ToolDefinition {
-    let mut description = if with_gateway {
-        "Search deferred external tools (such as MCP integrations) by keyword to discover their names and parameter schemas, then execute them via `call_tool`.".to_string()
+/// The description of Responses' native client search. Static, like the
+/// helpers below: it used to end with a count of the deferred tools in each
+/// group, so connecting an MCP server rewrote a declaration the model had
+/// already been sent. An empty query lists what there is.
+const RESPONSES_SEARCH_DESCRIPTION: &str =
+    "Search deferred external tools by keyword to load their schemas on demand. Leave the query empty to list them.";
+
+/// `search_tools`, the same bytes in every conversation and every turn: the
+/// declaration is frozen once sent (`conversation_tools`), so nothing about
+/// the current set of deferred tools may appear in it.
+fn search_tools_definition(with_gateway: bool) -> ToolDefinition {
+    let description = if with_gateway {
+        "Search deferred external tools (such as MCP integrations) by keyword to discover their names and parameter schemas, then execute them via `call_tool`."
     } else {
-        "Search deferred external tools (such as MCP integrations) by keyword to load their full definitions into this conversation so you can call them directly.".to_string()
-    };
-    if !hint.is_empty() {
-        description.push(' ');
-        description.push_str(hint);
+        "Search deferred external tools (such as MCP integrations) by keyword to load their full definitions into this conversation so you can call them directly."
     }
+    .to_string();
     ToolDefinition {
         name: SEARCH_TOOLS_NAME.to_string(),
         description,
@@ -524,6 +506,48 @@ pub async fn read_anthropic_search_strategy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The helpers are declared once and frozen (`conversation_tools`), so
+    /// what they say cannot depend on which tools happen to be deferred — in
+    /// any disclosure mode that adds one.
+    #[test]
+    fn the_helpers_say_the_same_thing_whatever_is_deferred() {
+        let modes = [
+            (DeferredToolMode::None, AnthropicToolSearchStrategy::default(), 2),
+            (
+                DeferredToolMode::AnthropicDeferred,
+                AnthropicToolSearchStrategy::ClientToolReference,
+                1,
+            ),
+            (
+                DeferredToolMode::ResponsesClientSearch,
+                AnthropicToolSearchStrategy::default(),
+                0,
+            ),
+        ];
+        for (mode, strategy, helpers) in modes {
+            let configure = |names: &[&str]| {
+                let mut defs: Vec<ToolDefinition> = names.iter().map(|n| def(n, "d")).collect();
+                let deferred: HashSet<String> = names.iter().map(|n| (*n).to_string()).collect();
+                let mut params = ChatParams {
+                    deferred_tool_mode: mode,
+                    anthropic_tool_search_strategy: strategy,
+                    ..Default::default()
+                };
+                DeferredToolSession::configure(&mut defs, &deferred, &mut params);
+                let added: Vec<String> = defs
+                    .into_iter()
+                    .filter(|d| d.name == SEARCH_TOOLS_NAME || d.name == CALL_TOOL_NAME)
+                    .map(|d| serde_json::to_string(&d).unwrap())
+                    .collect();
+                (added, params.client_tool_search_description)
+            };
+            let few = configure(&["mcp__a__one"]);
+            let many = configure(&["mcp__a__one", "mcp__a__two", "mcp__b__three"]);
+            assert_eq!(few.0.len(), helpers, "{mode:?}");
+            assert_eq!(few, many, "{mode:?}");
+        }
+    }
 
     fn def(name: &str, desc: &str) -> ToolDefinition {
         ToolDefinition {

@@ -329,12 +329,27 @@ impl CoreSubAgentRunner {
             .ok()
             .flatten();
 
-        let chosen = spec.model.clone().or(configured).filter(|s| !s.trim().is_empty());
+        // `run_agent`'s schema no longer carries the roster as an `enum` (a
+        // price change would have rewritten a definition already sent), so a
+        // name the model chose is checked against the same catalog the
+        // `<sub_agent_models>` block was rendered from. Read only when one was
+        // named: the configured default is the user's choice, not the model's.
+        let catalog = match spec.model {
+            Some(_) => Some(
+                self.services
+                    .db
+                    .read(async |tx| Ok::<_, db::sea::DbErr>(crate::agent::sub_agents::catalog(tx).await))
+                    .await
+                    .map_err(|e| e.to_string())??,
+            ),
+            None => None,
+        };
+        let chosen = chosen_model(spec.model.as_deref(), configured, catalog.as_ref())?;
         let (provider_id, model_id) = match chosen.as_deref() {
             Some(q) => {
-                let (p, m) = q
-                    .split_once(':')
-                    .ok_or_else(|| format!("`{q}` is not a model name. Use one of the values listed on `model`."))?;
+                let (p, m) = q.split_once(':').ok_or_else(|| {
+                    format!("`{q}` is not a model name. Use one of the names listed in `<sub_agent_models>`.")
+                })?;
                 (Some(p.to_string()), Some(m.to_string()))
             }
             None => (base.provider_id.clone(), base.model_id.clone()),
@@ -540,6 +555,7 @@ impl CoreSubAgentRunner {
                 offered: config.offered,
                 deferred_tools: config.deferred_tools,
                 approval_policies: config.approval_policies,
+                catalogs: config.catalogs,
                 mode: crate::agent::modes::Modes::Fixed.spec(),
                 tool_context,
                 budget,
@@ -749,6 +765,36 @@ impl Drop for ChildTurnGuard {
     }
 }
 
+/// Which model a sub-agent runs on: the one the model named, which has to be
+/// in the catalog, or else the configured default, or else (`None`) the
+/// parent's own. A name that is present but blank is refused rather than
+/// read as "omitted": quietly falling through to the default could put an
+/// errand the model meant for a cheap model on an expensive one.
+fn chosen_model(
+    asked: Option<&str>,
+    configured: Option<String>,
+    catalog: Option<&crate::agent::sub_agents::SubAgentCatalog>,
+) -> Result<Option<String>, String> {
+    let Some(asked) = asked else {
+        return Ok(configured.filter(|s| !s.trim().is_empty()));
+    };
+    if asked.trim().is_empty() {
+        return Err("`model` is empty. Name one listed in `<sub_agent_models>`, or omit it for the default.".into());
+    }
+    let names = catalog.map(|c| c.names()).unwrap_or_default();
+    if names.iter().any(|name| name == asked) {
+        return Ok(Some(asked.to_owned()));
+    }
+    Err(if names.is_empty() {
+        format!("`{asked}` is not available to sub-agents; none are configured. Omit `model` to use the default.")
+    } else {
+        format!(
+            "`{asked}` is not available to sub-agents. Use one of: {}, or omit `model` for the default.",
+            names.join(", ")
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -945,6 +991,45 @@ mod tests {
         assert_eq!(child.provider_id.as_deref(), Some("p2"));
         assert_eq!(child.temperature, Some(0.7));
         assert_eq!(child.compact_keep_recent_tokens, 20_000);
+    }
+
+    #[test]
+    fn the_model_is_the_named_one_from_the_catalog_or_the_configured_default() {
+        let model = |id: &str| crate::agent::sub_agents::AgentModel {
+            provider_id: "p".into(),
+            provider_name: "P".into(),
+            model_id: id.into(),
+            display_name: None,
+            context_window: None,
+            input_price: None,
+            output_price: None,
+            supports_thinking: false,
+        };
+        let catalog = crate::agent::sub_agents::SubAgentCatalog {
+            models: vec![model("cheap"), model("dear")],
+        };
+        let configured = || Some("p:cheap".to_owned());
+
+        assert_eq!(chosen_model(None, configured(), None), Ok(Some("p:cheap".into())));
+        assert_eq!(
+            chosen_model(None, Some("  ".into()), None),
+            Ok(None),
+            "no default: the parent's"
+        );
+        assert_eq!(
+            chosen_model(Some("p:dear"), configured(), Some(&catalog)),
+            Ok(Some("p:dear".into()))
+        );
+        let blank = chosen_model(Some(" "), configured(), Some(&catalog)).unwrap_err();
+        assert!(blank.contains("`model` is empty"), "{blank}");
+        let refused = chosen_model(Some("p:invented"), configured(), Some(&catalog)).unwrap_err();
+        assert!(refused.contains("p:cheap, p:dear"), "{refused}");
+        let none = crate::agent::sub_agents::SubAgentCatalog { models: Vec::new() };
+        assert!(
+            chosen_model(Some("p:cheap"), None, Some(&none))
+                .unwrap_err()
+                .contains("none are configured")
+        );
     }
 
     #[test]
@@ -1374,6 +1459,7 @@ mod tests {
             },
             engine::TurnSetup {
                 trigger: crate::turn::TurnTrigger::User,
+                catalogs: Default::default(),
                 provider: &provider,
                 params: ChatParams {
                     model: "test-model".into(),

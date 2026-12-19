@@ -372,6 +372,88 @@ pub struct TurnSetup<'a> {
     /// What set this turn going, announced with every round it opens so the
     /// transcript can tell a turn nobody asked for from the one before it.
     pub trigger: crate::turn::TurnTrigger,
+    /// The skill and sub-agent catalogs this turn's configuration rendered.
+    /// Frozen as context rows before the first request, when they differ from
+    /// what the live path already carries (`catalog_context`).
+    pub catalogs: crate::agent::catalog_context::Catalogs,
+}
+
+/// Write the catalogs that differ from what the live path already carries, as
+/// context rows hanging off `parent`, and send them with this turn: the same
+/// text the rows hold, so the next turn replays exactly these bytes. Answers
+/// with the cursor the next row should hang off.
+///
+/// All of it is one write, and a failure fails the turn before any request:
+/// a block sent but not stored would sit in this turn's prefix and be missing
+/// from every replay after it, which no later row can repair. A live path that
+/// cannot be read, or a frozen catalog row that cannot be parsed, fails it the
+/// same way: guessing would either resend a block the model has or tell it a
+/// catalog is gone. With no `parent`, the rows hang off the stored head — the
+/// same head the comparison read — never off nothing.
+async fn freeze_catalogs(
+    db: &crate::db::sea::cap::Db,
+    conversation_id: &str,
+    turn_id: &str,
+    parent: Option<String>,
+    catalogs: &crate::agent::catalog_context::Catalogs,
+    chat_messages: &mut Vec<ChatMessage>,
+) -> Result<Option<String>, String> {
+    let (rows, stored_head) = db
+        .read(async |tx| {
+            let stored_head = match parent.as_deref() {
+                Some(_) => None,
+                None => crate::db::sea::ops::conversation::get(tx, conversation_id)
+                    .await?
+                    .and_then(|c| c.head_message_id),
+            };
+            let rows = crate::db::sea::ops::message::list(tx, conversation_id).await?;
+            Ok::<_, crate::db::sea::DbErr>((rows, stored_head))
+        })
+        .await
+        .map_err(|e| format!("could not read the conversation to place its catalogs: {e}"))?;
+    if let Some(cursor) = parent.as_deref()
+        && !rows.iter().any(|row| row.id == cursor)
+    {
+        return Err(format!(
+            "the turn's cursor {cursor} is not a message of this conversation"
+        ));
+    }
+    let context = crate::db::sea::ops::message::active_context(&rows, parent.as_deref().or(stored_head.as_deref()));
+    // The rows hang off the leaf the comparison read: the cursor when there is
+    // one, otherwise the head `active_context` resolved — which, for a stored
+    // head that is missing or stale, is not the stored value itself.
+    let head = parent.or_else(|| context.head_id.clone());
+    let planned = crate::agent::catalog_context::plan(context.live(), catalogs)?;
+    if planned.is_empty() {
+        return Ok(head);
+    }
+    let now = crate::util::now_ms();
+    let written: Vec<(String, String)> = planned
+        .iter()
+        .map(|injection| (uuid::Uuid::new_v4().to_string(), injection.source()))
+        .collect();
+    db.write(async |tx| {
+        let mut cursor = head.clone();
+        for (injection, (id, source)) in planned.iter().zip(&written) {
+            let row = crate::db::sea::ops::message::ContextRowInsert {
+                id,
+                conversation_id,
+                content: &injection.text,
+                source,
+                turn_id: Some(turn_id),
+                created_at: now,
+            };
+            crate::db::sea::ops::message::append_context(tx, &row, cursor.as_deref()).await?;
+            cursor = Some(id.clone());
+        }
+        Ok::<_, crate::db::sea::DbErr>(())
+    })
+    .await
+    .map_err(|e| format!("could not record this turn's catalogs: {e}"))?;
+    for injection in &planned {
+        chat_messages.push(ChatMessage::system_context(&injection.text));
+    }
+    Ok(written.last().map(|(id, _)| id.clone()))
 }
 
 /// What one reply reported, in the shape a row stores.
@@ -579,11 +661,24 @@ async fn run(
         compaction,
         pricing,
         trigger,
+        catalogs,
     } = setup;
     let pool = services.db;
     let emit = ports.emit;
     let mut deferred_session =
         crate::agent::deferred_tools::DeferredToolSession::configure(&mut tool_defs, &deferred_tools, &mut params);
+    parent_cursor = freeze_catalogs(
+        pool,
+        &conversation_id,
+        &turn_id,
+        parent_cursor,
+        &catalogs,
+        &mut chat_messages,
+    )
+    .await?;
+    // A mode switch re-resolves the catalogs with everything else; they go out
+    // at the next round boundary, never between a call and its result.
+    let mut pending_catalogs: Option<crate::agent::catalog_context::Catalogs> = None;
     // The rates the warmer's arithmetic needs are the same ones this turn
     // prices its rounds with; taking them from here keeps one answer. A caller
     // that already set them keeps its own.
@@ -1717,6 +1812,7 @@ async fn run(
                     &mut offered,
                     &mut deferred_tools,
                     &mut approval_policies,
+                    &mut pending_catalogs,
                 );
                 deferred_session = crate::agent::deferred_tools::DeferredToolSession::configure(
                     &mut tool_defs,
@@ -1769,6 +1865,7 @@ async fn run(
                                 &mut offered,
                                 &mut deferred_tools,
                                 &mut approval_policies,
+                                &mut pending_catalogs,
                             );
                             deferred_session = crate::agent::deferred_tools::DeferredToolSession::configure(
                                 &mut tool_defs,
@@ -2052,6 +2149,18 @@ async fn run(
             }
         }
 
+        if let Some(next) = pending_catalogs.take() {
+            parent_cursor = freeze_catalogs(
+                pool,
+                &conversation_id,
+                &turn_id,
+                parent_cursor,
+                &next,
+                &mut chat_messages,
+            )
+            .await?;
+        }
+
         scrub_upstream(
             services.redaction,
             &mut chat_messages,
@@ -2258,6 +2367,87 @@ mod tests {
     use super::*;
     use crate::agent::turn_config::TurnConfig;
     use crate::db::sea::cap::Db;
+
+    /// The catalogs are frozen once and then only when they change, and the
+    /// row is what is sent: the next turn replays exactly these bytes.
+    #[tokio::test]
+    async fn catalogs_are_frozen_when_they_change_and_only_then() {
+        use crate::agent::catalog_context::{Catalog, Catalogs};
+        let db = crate::db::sea::sea_test_db().await;
+        db.write(async |tx| {
+            crate::db::sea::ops::conversation::create(tx, "c1", Some("t"), None, None, 1).await?;
+            crate::db::sea::ops::turn::begin(tx, "t1", "c1", crate::turn::TurnOrigin::Desktop, None, 1).await
+        })
+        .await
+        .unwrap();
+        let skills = |text: &str| Catalogs {
+            skills: Catalog::Block(text.to_owned()),
+            sub_agents: Catalog::Empty,
+            deferred_tools: Catalog::Empty,
+        };
+        let context_rows = async || {
+            db.read(async |tx| crate::db::sea::ops::message::list(tx, "c1").await)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|m| m.role == "context")
+                .map(|m| (m.source.unwrap_or_default(), m.content))
+                .collect::<Vec<_>>()
+        };
+
+        let mut sent = Vec::new();
+        let first = freeze_catalogs(&db, "c1", "t1", None, &skills("<s>a</s>"), &mut sent)
+            .await
+            .unwrap();
+        assert!(first.is_some());
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            context_rows().await,
+            [("catalog|skills".to_owned(), "<s>a</s>".to_owned())]
+        );
+        assert_eq!(sent[0].content, "<s>a</s>", "what is sent is what the row holds");
+        assert!(sent[0].origin.is_system_context());
+
+        let replayed = {
+            let rows = db
+                .read(async |tx| crate::db::sea::ops::message::list(tx, "c1").await)
+                .await
+                .unwrap();
+            let context = crate::db::sea::ops::message::active_context(&rows, first.as_deref());
+            crate::agent::build_messages_with_senders("sys", &context, Vec::new(), &Default::default()).unwrap()
+        };
+        let last = replayed.last().unwrap();
+        assert_eq!(
+            (
+                last.content.as_str(),
+                last.role.as_str(),
+                last.origin.is_system_context()
+            ),
+            (sent[0].content.as_str(), sent[0].role.as_str(), true),
+            "the next turn replays the bytes this one sent"
+        );
+
+        let mut again = Vec::new();
+        let same = freeze_catalogs(&db, "c1", "t1", first.clone(), &skills("<s>a</s>"), &mut again)
+            .await
+            .unwrap();
+        assert_eq!(same, first, "nothing new hangs off the cursor");
+        assert!(again.is_empty());
+        assert_eq!(context_rows().await.len(), 1);
+
+        let mut changed = Vec::new();
+        let next = freeze_catalogs(&db, "c1", "t1", same, &skills("<s>a, b</s>"), &mut changed)
+            .await
+            .unwrap();
+        assert_eq!(changed.len(), 1);
+        let mut emptied = Vec::new();
+        freeze_catalogs(&db, "c1", "t1", next, &Catalogs::default(), &mut emptied)
+            .await
+            .unwrap();
+        let rows = context_rows().await;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].0, "catalog|skills|none");
+    }
 
     /// `unasked` exempts exactly the names on it: every other `Ask` tool still
     /// stops for a person.
@@ -2741,6 +2931,7 @@ mod tests {
     fn setup<'a>(provider: &'a Scripted, pool: &Db, cancel: &CancellationToken, offered: &[&str]) -> TurnSetup<'a> {
         TurnSetup {
             trigger: crate::turn::TurnTrigger::User,
+            catalogs: Default::default(),
             provider,
             params: ChatParams {
                 model: "m".into(),
@@ -3376,6 +3567,108 @@ mod tests {
         assert_eq!(requests[1].1, ["read_file"], "the new tool set, one request later");
         assert_eq!(requests[1].0[0].content, "# Plan mode\n\nyou are planning");
         assert_eq!(requests[0].0[0].content, "you are helpful", "and the old one before it");
+    }
+
+    /// With no cursor and no stored head, the rows still continue the path the
+    /// comparison read, rather than starting a second tree.
+    #[tokio::test]
+    async fn catalogs_without_a_cursor_continue_the_resolved_path() {
+        use crate::agent::catalog_context::{Catalog, Catalogs};
+        let db = crate::db::sea::sea_test_db().await;
+        db.write(async |tx| {
+            crate::db::sea::ops::conversation::create(tx, "c1", Some("t"), None, None, 1).await?;
+            crate::db::sea::ops::turn::begin(tx, "t1", "c1", crate::turn::TurnOrigin::Desktop, None, 1).await
+        })
+        .await
+        .unwrap();
+        crate::db::sea::execute_for_tests(
+            &db,
+            "INSERT INTO messages (id, conversation_id, role, content, created_at, sort_order) \
+             VALUES ('u1', 'c1', 'user', 'hi', 1, 1); \
+             UPDATE conversations SET head_message_id = NULL WHERE id = 'c1';",
+        )
+        .await
+        .unwrap();
+        let catalogs = Catalogs {
+            skills: Catalog::Block("<s>a</s>".into()),
+            ..Default::default()
+        };
+        let mut sent = Vec::new();
+        let cursor = freeze_catalogs(&db, "c1", "t1", None, &catalogs, &mut sent)
+            .await
+            .unwrap()
+            .unwrap();
+        let rows = db
+            .read(async |tx| crate::db::sea::ops::message::list(tx, "c1").await)
+            .await
+            .unwrap();
+        let row = rows.iter().find(|m| m.id == cursor).unwrap();
+        assert_eq!(row.parent_id.as_deref(), Some("u1"), "hung off the resolved leaf");
+
+        let mut none = Vec::new();
+        let stale = freeze_catalogs(&db, "c1", "t1", Some("nope".into()), &catalogs, &mut none).await;
+        assert!(stale.is_err(), "a cursor that is not in the conversation is refused");
+    }
+
+    /// A switch re-resolves the catalogs along with the tools: the roster a
+    /// rebuilt `run_agent` needs goes out at the next round boundary, after
+    /// the call's result, and is recorded for the next turn.
+    #[tokio::test]
+    async fn a_mode_switch_sends_its_catalogs_at_the_next_boundary() {
+        use crate::agent::catalog_context::{Catalog, Catalogs};
+        let pool = crate::db::sea::sea_test_db().await;
+        conversation(&pool).await;
+        let (tools, mcp, cancel) = (registry(), McpRegistry::new(), CancellationToken::new());
+        let provider = Scripted::of(vec![
+            calls("call-1", crate::agent::modes::ENTER_PLAN_TOOL, "{}"),
+            says("planning now"),
+        ]);
+        let approvals = Answers::saying(Some(ApprovalDecision::Approved));
+        let block = "<sub_agent_models>\nValues for `run_agent`'s `model`.\n- p:m\n</sub_agent_models>";
+        let rebuilt = Rebuilt(TurnConfig {
+            tool_defs: vec![def("read_file")],
+            system_prompt: "# Plan mode\n\nyou are planning".into(),
+            offered: ["read_file".to_string()].into_iter().collect(),
+            catalogs: Catalogs {
+                sub_agents: Catalog::Block(block.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let outcome = run_turn(
+            &services(&pool, &tools, &mcp),
+            setup(
+                &provider,
+                &pool,
+                &cancel,
+                &[crate::agent::modes::ENTER_PLAN_TOOL, "write_file"],
+            ),
+            TurnPorts {
+                transitions: Some(&rebuilt),
+                ..ports(&approvals, None)
+            },
+        )
+        .await;
+
+        assert_eq!(outcome.reply.as_deref(), Ok("planning now"));
+        let requests = provider.requests();
+        assert!(
+            !requests[0].0.iter().any(|m| m.content == block),
+            "nothing to send before the switch"
+        );
+        let second = &requests[1].0;
+        assert_eq!(second.last().unwrap().content, block, "after the call's result");
+        assert!(second[second.len() - 2].role == "tool");
+        let stored = pool
+            .read(async |tx| crate::db::sea::ops::message::list(tx, "c1").await)
+            .await
+            .unwrap();
+        assert!(
+            stored
+                .iter()
+                .any(|m| m.source.as_deref() == Some("catalog|sub_agents") && m.content == block)
+        );
     }
 
     #[tokio::test]
