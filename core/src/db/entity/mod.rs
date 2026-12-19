@@ -23,6 +23,8 @@ pub mod board_task_review;
 pub mod cached_model;
 pub mod composer_draft;
 pub mod conversation;
+pub mod conversation_tool;
+pub mod conversation_tool_set;
 pub mod custom_tool;
 pub mod dream_run;
 pub mod dream_watermark;
@@ -134,6 +136,8 @@ pub fn registered() -> Vec<EntityShape> {
         shape_of::<cached_model::Entity>(),
         shape_of::<composer_draft::Entity>(),
         shape_of::<conversation::Entity>(),
+        shape_of::<conversation_tool::Entity>(),
+        shape_of::<conversation_tool_set::Entity>(),
         shape_of::<custom_tool::Entity>(),
         shape_of::<dream_run::Entity>(),
         shape_of::<dream_watermark::Entity>(),

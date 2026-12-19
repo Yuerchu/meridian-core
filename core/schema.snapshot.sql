@@ -451,3 +451,13 @@ CREATE INDEX "idx_board_tasks_stage" ON "board_tasks" ("stage" ASC, "position" A
 
 CREATE UNIQUE INDEX "idx_board_tasks_conversation" ON "board_tasks" ("conversation_id" ASC);
 
+CREATE TABLE "conversation_tool_sets" ( "conversation_id" text NOT NULL, "epoch" integer NOT NULL, "projection" text NOT NULL, "initialized_at" integer NOT NULL, PRIMARY KEY ("conversation_id", "epoch"), FOREIGN KEY ("conversation_id") REFERENCES "conversations" ("id") ON DELETE CASCADE, CHECK (epoch >= 1), CHECK (projection IN ('anthropic_server_search', 'anthropic_client_reference', 'responses_client_search', 'gemini_server_search', 'client_gateway')) );
+
+CREATE TABLE "conversation_tools" ( "conversation_id" text NOT NULL, "epoch" integer NOT NULL, "seq" integer NOT NULL, "wire_name" text NOT NULL, "tool_name" text NOT NULL, "definition" text NOT NULL, "is_initial" integer NOT NULL, "is_deferred" integer NOT NULL, "declared_at" integer NOT NULL, PRIMARY KEY ("conversation_id", "epoch", "seq"), FOREIGN KEY ("conversation_id", "epoch") REFERENCES "conversation_tool_sets" ("conversation_id", "epoch") ON DELETE CASCADE, CHECK (seq >= 1), CHECK (length(wire_name) BETWEEN 1 AND 64), CHECK (length(tool_name) >= 1), CHECK (json_valid(definition)), CHECK (is_initial IN (0, 1)), CHECK (is_deferred IN (0, 1)), CHECK (is_initial = 1 OR is_deferred = 1) );
+
+CREATE UNIQUE INDEX "idx_conversation_tools_wire_name" ON "conversation_tools" ("conversation_id" ASC, "epoch" ASC, "wire_name" ASC);
+
+CREATE TRIGGER trg_conversation_tool_sets_append_only BEFORE UPDATE ON conversation_tool_sets BEGIN SELECT RAISE(ABORT, 'conversation_tool_sets is append-only'); END;
+
+CREATE TRIGGER trg_conversation_tools_append_only BEFORE UPDATE ON conversation_tools BEGIN SELECT RAISE(ABORT, 'conversation_tools is append-only'); END;
+

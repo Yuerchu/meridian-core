@@ -14,7 +14,7 @@ use super::{
     m0007_compact_keep_recent_tokens, m0008_mcp_disabled_tools, m0009_readable_mime_overrides,
     m0011_custom_tool_execution, m0012_many_to_many_models, m0013_media_generations, m0014_emoji_embeddings,
     m0015_cache_ttl_and_lifecycle, m0016_generalize_channel_sources, m0017_mcp_tool_policies,
-    m0022_remote_agent_sessions, m0024_board_task_reviews,
+    m0022_remote_agent_sessions, m0024_board_task_reviews, m0030_conversation_tools,
 };
 
 /// The SQLite money checks allow zero or an unsigned canonical decimal with
@@ -314,9 +314,18 @@ END IF; RETURN NULL; END $$ LANGUAGE plpgsql"
                 );
             }
             Object::Sqlite(sql) => {
-                return Err(DbErr::Migration(format!(
-                    "no PostgreSQL rendering for SQLite object: {sql}"
-                )));
+                let Some(table) = append_only_table(sql) else {
+                    return Err(DbErr::Migration(format!(
+                        "no PostgreSQL rendering for SQLite object: {sql}"
+                    )));
+                };
+                out.push(format!(
+                    "CREATE FUNCTION trg_{table}_append_only() RETURNS trigger AS $$ BEGIN
+RAISE EXCEPTION '{table} is append-only'; END $$ LANGUAGE plpgsql"
+                ));
+                out.push(format!(
+                    "CREATE TRIGGER trg_{table}_append_only BEFORE UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION trg_{table}_append_only()"
+                ));
             }
         }
     }
@@ -331,6 +340,16 @@ END IF; RETURN NULL; END $$ LANGUAGE plpgsql"
         ));
     }
     Ok(filter(out, set))
+}
+
+/// The table an append-only guard trigger protects, when `sql` is exactly the
+/// SQLite form those triggers are written in (`m0030`). Anything else is not
+/// recognised, so an unfamiliar trigger still fails migration loudly.
+fn append_only_table(sql: &str) -> Option<&str> {
+    let rest = sql.strip_prefix("CREATE TRIGGER trg_")?;
+    let (table, tail) = rest.split_once("_append_only BEFORE UPDATE ON ")?;
+    let body = format!("{table} BEGIN SELECT RAISE(ABORT, '{table} is append-only'); END");
+    (tail == body).then_some(table)
 }
 
 fn raw(statements: Vec<String>, set: TableSet) -> Vec<String> {
@@ -498,6 +517,7 @@ pub(super) fn statements(name: &str, set: TableSet) -> Result<Vec<String>, DbErr
             ],
             set,
         ),
+        "m0030_conversation_tools" => render(&m0030_conversation_tools::objects(), set)?,
         "m0029_model_profile_derived_capabilities" => raw(
             vec![
                 "ALTER TABLE model_profiles ADD COLUMN derived_capabilities TEXT".into(),
@@ -528,6 +548,24 @@ mod tests {
                 assert!(!validation.contains(token), "{token} survived in {sql}");
             }
         }
+    }
+
+    #[test]
+    fn the_tool_ledger_guards_render_as_plpgsql_triggers() {
+        let stmts = statements("m0030_conversation_tools", TableSet::Server).unwrap();
+        for table in ["conversation_tool_sets", "conversation_tools"] {
+            assert!(
+                stmts.iter().any(|sql| sql
+                    == &format!(
+                        "CREATE TRIGGER trg_{table}_append_only BEFORE UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION trg_{table}_append_only()"
+                    )),
+                "no append-only trigger for {table}: {stmts:#?}"
+            );
+        }
+        assert_eq!(
+            append_only_table("CREATE TRIGGER trg_x_append_only BEFORE UPDATE ON x BEGIN SELECT 1; END"),
+            None
+        );
     }
 
     #[test]
