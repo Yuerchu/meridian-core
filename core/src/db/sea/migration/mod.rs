@@ -44,6 +44,7 @@ pub mod m0026_clear_remote_agent_message_source;
 pub mod m0027_fix_remote_agent_tool_calls;
 pub mod m0028_model_profile_pricing_source;
 pub mod m0029_model_profile_derived_capabilities;
+pub mod m0030_conversation_tools;
 #[cfg(feature = "postgres")]
 pub mod pg;
 #[cfg(feature = "postgres")]
@@ -91,6 +92,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0027FixRemoteAgentToolCalls),
             Box::new(M0028ModelProfilePricingSource),
             Box::new(M0029ModelProfileDerivedCapabilities),
+            Box::new(M0030ConversationTools),
         ]
     }
 }
@@ -1150,6 +1152,34 @@ impl MigrationTrait for M0029ModelProfileDerivedCapabilities {
             ));
         }
         for statement in m0029_model_profile_derived_capabilities::sqlite_statements() {
+            conn.execute_unprepared(&statement).await?;
+        }
+        Ok(())
+    }
+}
+
+pub struct M0030ConversationTools;
+
+impl MigrationName for M0030ConversationTools {
+    fn name(&self) -> &str {
+        "m0030_conversation_tools"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0030ConversationTools {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        if conn.get_database_backend() != DbBackend::Sqlite {
+            return Err(DbErr::Migration(
+                "m0030_conversation_tools is rendered for SQLite only".into(),
+            ));
+        }
+        for statement in m0030_conversation_tools::sqlite_statements() {
             conn.execute_unprepared(&statement).await?;
         }
         Ok(())

@@ -16,6 +16,7 @@ pub mod board_task_review;
 pub mod cached_model;
 pub mod composer_draft;
 pub mod conversation;
+pub mod conversation_tool;
 pub mod custom_tool;
 pub mod dream;
 pub mod journal;

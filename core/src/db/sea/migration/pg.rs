@@ -30,6 +30,8 @@ const SERVER_TABLES: &[&str] = &[
     "audit_messages",
     "cached_models",
     "composer_drafts",
+    "conversation_tool_sets",
+    "conversation_tools",
     "conversations",
     "dream_runs",
     "dream_watermarks",
@@ -99,6 +101,7 @@ pub(super) const MIGRATION_NAMES: &[&str] = &[
     "m0027_fix_remote_agent_tool_calls",
     "m0028_model_profile_pricing_source",
     "m0029_model_profile_derived_capabilities",
+    "m0030_conversation_tools",
 ];
 
 struct PgMigration {
