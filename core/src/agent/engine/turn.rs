@@ -383,10 +383,13 @@ pub struct TurnSetup<'a> {
 /// text the rows hold, so the next turn replays exactly these bytes. Answers
 /// with the cursor the next row should hang off.
 ///
-/// A live path that cannot be read, or a frozen catalog row that cannot be
-/// parsed, fails the turn: guessing would either resend a block the model has
-/// or tell it a catalog is gone. A row that cannot be written is the memory
-/// row's policy — a warning, and the next turn sends it again.
+/// All of it is one write, and a failure fails the turn before any request:
+/// a block sent but not stored would sit in this turn's prefix and be missing
+/// from every replay after it, which no later row can repair. A live path that
+/// cannot be read, or a frozen catalog row that cannot be parsed, fails it the
+/// same way: guessing would either resend a block the model has or tell it a
+/// catalog is gone. With no `parent`, the rows hang off the stored head — the
+/// same head the comparison read — never off nothing.
 async fn freeze_catalogs(
     db: &crate::db::sea::cap::Db,
     conversation_id: &str,
@@ -395,7 +398,7 @@ async fn freeze_catalogs(
     catalogs: &crate::agent::catalog_context::Catalogs,
     chat_messages: &mut Vec<ChatMessage>,
 ) -> Result<Option<String>, String> {
-    let history = db
+    let (rows, stored_head) = db
         .read(async |tx| {
             let stored_head = match parent.as_deref() {
                 Some(_) => None,
@@ -408,26 +411,39 @@ async fn freeze_catalogs(
         })
         .await
         .map_err(|e| format!("could not read the conversation to place its catalogs: {e}"))?;
-    let (rows, stored_head) = history;
-    let head = parent.as_deref().or(stored_head.as_deref());
-    let context = crate::db::sea::ops::message::active_context(&rows, head);
+    let head = parent.or(stored_head);
+    let context = crate::db::sea::ops::message::active_context(&rows, head.as_deref());
     let planned = crate::agent::catalog_context::plan(context.live(), catalogs)?;
-    let mut cursor = parent;
-    for injection in planned {
-        cursor = crate::agent::memory_context::persist_context_row(
-            db,
-            injection.text.clone(),
-            injection.source(),
-            "catalog",
-            conversation_id,
-            turn_id,
-            cursor,
-            crate::util::now_ms(),
-        )
-        .await;
+    if planned.is_empty() {
+        return Ok(head);
+    }
+    let now = crate::util::now_ms();
+    let written: Vec<(String, String)> = planned
+        .iter()
+        .map(|injection| (uuid::Uuid::new_v4().to_string(), injection.source()))
+        .collect();
+    db.write(async |tx| {
+        let mut cursor = head.clone();
+        for (injection, (id, source)) in planned.iter().zip(&written) {
+            let row = crate::db::sea::ops::message::ContextRowInsert {
+                id,
+                conversation_id,
+                content: &injection.text,
+                source,
+                turn_id: Some(turn_id),
+                created_at: now,
+            };
+            crate::db::sea::ops::message::append_context(tx, &row, cursor.as_deref()).await?;
+            cursor = Some(id.clone());
+        }
+        Ok::<_, crate::db::sea::DbErr>(())
+    })
+    .await
+    .map_err(|e| format!("could not record this turn's catalogs: {e}"))?;
+    for injection in &planned {
         chat_messages.push(ChatMessage::system_context(&injection.text));
     }
-    Ok(cursor)
+    Ok(written.last().map(|(id, _)| id.clone()))
 }
 
 /// What one reply reported, in the shape a row stores.
@@ -650,6 +666,9 @@ async fn run(
         &mut chat_messages,
     )
     .await?;
+    // A mode switch re-resolves the catalogs with everything else; they go out
+    // at the next round boundary, never between a call and its result.
+    let mut pending_catalogs: Option<crate::agent::catalog_context::Catalogs> = None;
     // The rates the warmer's arithmetic needs are the same ones this turn
     // prices its rounds with; taking them from here keeps one answer. A caller
     // that already set them keeps its own.
@@ -1783,6 +1802,7 @@ async fn run(
                     &mut offered,
                     &mut deferred_tools,
                     &mut approval_policies,
+                    &mut pending_catalogs,
                 );
                 deferred_session = crate::agent::deferred_tools::DeferredToolSession::configure(
                     &mut tool_defs,
@@ -1835,6 +1855,7 @@ async fn run(
                                 &mut offered,
                                 &mut deferred_tools,
                                 &mut approval_policies,
+                                &mut pending_catalogs,
                             );
                             deferred_session = crate::agent::deferred_tools::DeferredToolSession::configure(
                                 &mut tool_defs,
@@ -2118,6 +2139,18 @@ async fn run(
             }
         }
 
+        if let Some(next) = pending_catalogs.take() {
+            parent_cursor = freeze_catalogs(
+                pool,
+                &conversation_id,
+                &turn_id,
+                parent_cursor,
+                &next,
+                &mut chat_messages,
+            )
+            .await?;
+        }
+
         scrub_upstream(
             services.redaction,
             &mut chat_messages,
@@ -2340,6 +2373,7 @@ mod tests {
         let skills = |text: &str| Catalogs {
             skills: Catalog::Block(text.to_owned()),
             sub_agents: Catalog::Empty,
+            deferred_tools: Catalog::Empty,
         };
         let context_rows = async || {
             db.read(async |tx| crate::db::sea::ops::message::list(tx, "c1").await)
@@ -2363,6 +2397,25 @@ mod tests {
         );
         assert_eq!(sent[0].content, "<s>a</s>", "what is sent is what the row holds");
         assert!(sent[0].origin.is_system_context());
+
+        let replayed = {
+            let rows = db
+                .read(async |tx| crate::db::sea::ops::message::list(tx, "c1").await)
+                .await
+                .unwrap();
+            let context = crate::db::sea::ops::message::active_context(&rows, first.as_deref());
+            crate::agent::build_messages_with_senders("sys", &context, Vec::new(), &Default::default()).unwrap()
+        };
+        let last = replayed.last().unwrap();
+        assert_eq!(
+            (
+                last.content.as_str(),
+                last.role.as_str(),
+                last.origin.is_system_context()
+            ),
+            (sent[0].content.as_str(), sent[0].role.as_str(), true),
+            "the next turn replays the bytes this one sent"
+        );
 
         let mut again = Vec::new();
         let same = freeze_catalogs(&db, "c1", "t1", first.clone(), &skills("<s>a</s>"), &mut again)
@@ -3504,6 +3557,67 @@ mod tests {
         assert_eq!(requests[1].1, ["read_file"], "the new tool set, one request later");
         assert_eq!(requests[1].0[0].content, "# Plan mode\n\nyou are planning");
         assert_eq!(requests[0].0[0].content, "you are helpful", "and the old one before it");
+    }
+
+    /// A switch re-resolves the catalogs along with the tools: the roster a
+    /// rebuilt `run_agent` needs goes out at the next round boundary, after
+    /// the call's result, and is recorded for the next turn.
+    #[tokio::test]
+    async fn a_mode_switch_sends_its_catalogs_at_the_next_boundary() {
+        use crate::agent::catalog_context::{Catalog, Catalogs};
+        let pool = crate::db::sea::sea_test_db().await;
+        conversation(&pool).await;
+        let (tools, mcp, cancel) = (registry(), McpRegistry::new(), CancellationToken::new());
+        let provider = Scripted::of(vec![
+            calls("call-1", crate::agent::modes::ENTER_PLAN_TOOL, "{}"),
+            says("planning now"),
+        ]);
+        let approvals = Answers::saying(Some(ApprovalDecision::Approved));
+        let block = "<sub_agent_models>\nValues for `run_agent`'s `model`.\n- p:m\n</sub_agent_models>";
+        let rebuilt = Rebuilt(TurnConfig {
+            tool_defs: vec![def("read_file")],
+            system_prompt: "# Plan mode\n\nyou are planning".into(),
+            offered: ["read_file".to_string()].into_iter().collect(),
+            catalogs: Catalogs {
+                sub_agents: Catalog::Block(block.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let outcome = run_turn(
+            &services(&pool, &tools, &mcp),
+            setup(
+                &provider,
+                &pool,
+                &cancel,
+                &[crate::agent::modes::ENTER_PLAN_TOOL, "write_file"],
+            ),
+            TurnPorts {
+                transitions: Some(&rebuilt),
+                ..ports(&approvals, None)
+            },
+        )
+        .await;
+
+        assert_eq!(outcome.reply.as_deref(), Ok("planning now"));
+        let requests = provider.requests();
+        assert!(
+            !requests[0].0.iter().any(|m| m.content == block),
+            "nothing to send before the switch"
+        );
+        let second = &requests[1].0;
+        assert_eq!(second.last().unwrap().content, block, "after the call's result");
+        assert!(second[second.len() - 2].role == "tool");
+        let stored = pool
+            .read(async |tx| crate::db::sea::ops::message::list(tx, "c1").await)
+            .await
+            .unwrap();
+        assert!(
+            stored
+                .iter()
+                .any(|m| m.source.as_deref() == Some("catalog|sub_agents") && m.content == block)
+        );
     }
 
     #[tokio::test]

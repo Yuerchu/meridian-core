@@ -508,24 +508,45 @@ mod tests {
     use super::*;
 
     /// The helpers are declared once and frozen (`conversation_tools`), so
-    /// what they say cannot depend on which tools happen to be deferred.
+    /// what they say cannot depend on which tools happen to be deferred — in
+    /// any disclosure mode that adds one.
     #[test]
     fn the_helpers_say_the_same_thing_whatever_is_deferred() {
-        let configure = |names: &[&str]| {
-            let mut defs: Vec<ToolDefinition> = names.iter().map(|n| def(n, "d")).collect();
-            let deferred: HashSet<String> = names.iter().map(|n| (*n).to_string()).collect();
-            let mut params = ChatParams::default();
-            DeferredToolSession::configure(&mut defs, &deferred, &mut params);
-            let helpers: Vec<ToolDefinition> = defs
-                .into_iter()
-                .filter(|d| d.name == SEARCH_TOOLS_NAME || d.name == CALL_TOOL_NAME)
-                .collect();
-            (helpers, params.client_tool_search_description)
-        };
-        let few = configure(&["mcp__a__one"]);
-        let many = configure(&["mcp__a__one", "mcp__a__two", "mcp__b__three"]);
-        assert_eq!(few.0.len(), 2, "the gateway is search_tools + call_tool");
-        assert_eq!(few, many);
+        let modes = [
+            (DeferredToolMode::None, AnthropicToolSearchStrategy::default(), 2),
+            (
+                DeferredToolMode::AnthropicDeferred,
+                AnthropicToolSearchStrategy::ClientToolReference,
+                1,
+            ),
+            (
+                DeferredToolMode::ResponsesClientSearch,
+                AnthropicToolSearchStrategy::default(),
+                0,
+            ),
+        ];
+        for (mode, strategy, helpers) in modes {
+            let configure = |names: &[&str]| {
+                let mut defs: Vec<ToolDefinition> = names.iter().map(|n| def(n, "d")).collect();
+                let deferred: HashSet<String> = names.iter().map(|n| (*n).to_string()).collect();
+                let mut params = ChatParams {
+                    deferred_tool_mode: mode,
+                    anthropic_tool_search_strategy: strategy,
+                    ..Default::default()
+                };
+                DeferredToolSession::configure(&mut defs, &deferred, &mut params);
+                let added: Vec<String> = defs
+                    .into_iter()
+                    .filter(|d| d.name == SEARCH_TOOLS_NAME || d.name == CALL_TOOL_NAME)
+                    .map(|d| serde_json::to_string(&d).unwrap())
+                    .collect();
+                (added, params.client_tool_search_description)
+            };
+            let few = configure(&["mcp__a__one"]);
+            let many = configure(&["mcp__a__one", "mcp__a__two", "mcp__b__three"]);
+            assert_eq!(few.0.len(), helpers, "{mode:?}");
+            assert_eq!(few, many, "{mode:?}");
+        }
     }
 
     fn def(name: &str, desc: &str) -> ToolDefinition {

@@ -215,9 +215,11 @@ impl TransitionEffect {
         offered: &mut HashSet<String>,
         deferred_tools: &mut HashSet<String>,
         approval_policies: &mut HashMap<String, ToolApprovalPolicy>,
+        pending_catalogs: &mut Option<crate::agent::catalog_context::Catalogs>,
     ) -> (String, &'static str) {
         if let Some(next) = self.next {
             *mode = next.mode;
+            *pending_catalogs = Some(next.config.catalogs.clone());
             apply_turn_config(
                 chat_messages,
                 tool_defs,
@@ -586,6 +588,7 @@ mod tests {
         offered: HashSet<String>,
         deferred_tools: HashSet<String>,
         approval_policies: HashMap<String, ToolApprovalPolicy>,
+        pending_catalogs: Option<crate::agent::catalog_context::Catalogs>,
     }
 
     impl Loop {
@@ -599,6 +602,7 @@ mod tests {
                 offered: ["write_file".to_string()].into_iter().collect(),
                 deferred_tools: HashSet::new(),
                 approval_policies: HashMap::new(),
+                pending_catalogs: None,
             }
         }
         fn apply(&mut self, effect: TransitionEffect) -> (String, &'static str) {
@@ -609,6 +613,7 @@ mod tests {
                 &mut self.offered,
                 &mut self.deferred_tools,
                 &mut self.approval_policies,
+                &mut self.pending_catalogs,
             )
         }
         fn names(&self) -> Vec<&str> {

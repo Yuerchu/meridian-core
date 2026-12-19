@@ -265,6 +265,7 @@ pub async fn resolve(
         }
     }
 
+    catalogs.deferred_tools = super::catalog_context::deferred_tools_catalog(&deferred_tools);
     let offered = tool_defs.iter().map(|d| d.name.clone()).collect();
     Ok(TurnConfig {
         tool_defs,
@@ -617,6 +618,15 @@ mod tests {
         assert!(!cfg.offered.contains("read_file"), "owned but omitted by plugin");
         assert!(cfg.offered.contains("plugin_action"));
         assert!(cfg.deferred_tools.contains("plugin_action"));
+        assert_eq!(
+            cfg.catalogs.deferred_tools,
+            crate::agent::catalog_context::deferred_tools_catalog(&cfg.deferred_tools),
+            "the deferred groups go out as their own catalog"
+        );
+        assert_ne!(
+            cfg.catalogs.deferred_tools,
+            crate::agent::catalog_context::Catalog::Empty
+        );
         assert_eq!(
             cfg.approval_policies.get("plugin_action"),
             Some(&ToolApprovalPolicy::RequestApprove)

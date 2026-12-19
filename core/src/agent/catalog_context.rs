@@ -28,15 +28,17 @@ const SOURCE_TAG: &str = "catalog";
 pub enum CatalogKind {
     Skills,
     SubAgents,
+    DeferredTools,
 }
 
 impl CatalogKind {
-    const ALL: [Self; 2] = [Self::Skills, Self::SubAgents];
+    const ALL: [Self; 3] = [Self::Skills, Self::SubAgents, Self::DeferredTools];
 
     fn tag(self) -> &'static str {
         match self {
             Self::Skills => "skills",
             Self::SubAgents => "sub_agents",
+            Self::DeferredTools => "deferred_tools",
         }
     }
 
@@ -48,6 +50,7 @@ impl CatalogKind {
             Self::SubAgents => {
                 "<sub_agent_models>\nNo models are available to sub-agents any more; omit `model` to use the default.\n</sub_agent_models>"
             }
+            Self::DeferredTools => "<deferred_tools>\nNo tools are deferred any more.\n</deferred_tools>",
         }
     }
 }
@@ -70,6 +73,11 @@ pub enum Catalog {
 pub struct Catalogs {
     pub skills: Catalog,
     pub sub_agents: Catalog,
+    /// Which groups of deferred tools exist and how many each holds. A search
+    /// with an empty query lists only the first page, so without this a whole
+    /// MCP server added later can be invisible. It used to be appended to the
+    /// search tool's own description, which rewrote a sent definition.
+    pub deferred_tools: Catalog,
 }
 
 impl Catalogs {
@@ -77,8 +85,34 @@ impl Catalogs {
         match kind {
             CatalogKind::Skills => &self.skills,
             CatalogKind::SubAgents => &self.sub_agents,
+            CatalogKind::DeferredTools => &self.deferred_tools,
         }
     }
+}
+
+/// The `<deferred_tools>` block for these deferred tool names: groups (an MCP
+/// server, or `other`) and counts, sorted, so the same set renders the same
+/// bytes. `Empty` when nothing is deferred.
+pub fn deferred_tools_catalog<'a>(names: impl IntoIterator<Item = &'a String>) -> Catalog {
+    let mut groups: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for name in names {
+        let group = name
+            .strip_prefix("mcp__")
+            .and_then(|rest| rest.split("__").next())
+            .unwrap_or("other");
+        *groups.entry(group).or_insert(0) += 1;
+    }
+    if groups.is_empty() {
+        return Catalog::Empty;
+    }
+    let summary: Vec<String> = groups
+        .iter()
+        .map(|(group, count)| format!("{group} ({count})"))
+        .collect();
+    Catalog::Block(format!(
+        "<deferred_tools>\nMore tools are available through tool search, by group: {}.\n</deferred_tools>",
+        summary.join(", ")
+    ))
 }
 
 /// A catalog block to send this turn and freeze into the history.
@@ -113,6 +147,7 @@ fn parse_source(source: &str) -> Result<Option<(CatalogKind, bool)>, String> {
     let kind = match parts.next() {
         Some("skills") => CatalogKind::Skills,
         Some("sub_agents") => CatalogKind::SubAgents,
+        Some("deferred_tools") => CatalogKind::DeferredTools,
         _ => return Err(format!("unrecognised catalog context source '{source}'")),
     };
     match (parts.next(), parts.next()) {
@@ -180,6 +215,7 @@ mod tests {
         Catalogs {
             skills: one(skills),
             sub_agents: one(sub_agents),
+            deferred_tools: Catalog::Empty,
         }
     }
 
@@ -234,6 +270,7 @@ mod tests {
         let unread = Catalogs {
             skills: Catalog::Unread,
             sub_agents: Catalog::Empty,
+            deferred_tools: Catalog::Empty,
         };
         assert!(plan(&live, &unread).unwrap().is_empty());
     }
@@ -246,6 +283,21 @@ mod tests {
             row("catalog|skills", "<s>new</s>"),
         ];
         assert!(plan(&live, &catalogs(Some("<s>new</s>"), None)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn every_deferred_group_is_named_however_many_tools_there_are() {
+        let names: Vec<String> = (0..30)
+            .map(|i| format!("mcp__alpha__t{i}"))
+            .chain(["mcp__zeta__late".to_owned(), "custom_thing".to_owned()])
+            .collect();
+        let Catalog::Block(block) = deferred_tools_catalog(&names) else {
+            panic!("thirty-two deferred tools render a block");
+        };
+        assert!(block.contains("alpha (30), other (1), zeta (1)"), "{block}");
+        let reversed: Vec<String> = names.iter().rev().cloned().collect();
+        assert_eq!(deferred_tools_catalog(&reversed), Catalog::Block(block));
+        assert_eq!(deferred_tools_catalog(&Vec::<String>::new()), Catalog::Empty);
     }
 
     #[test]

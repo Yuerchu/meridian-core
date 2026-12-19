@@ -881,9 +881,18 @@ pub(crate) async fn mid_turn_compact(
     // Mid-turn compaction happens inside a running turn and has no row of its
     // own to hang a cost on. What it spent is dropped here and recorded by the
     // standalone path only — a known gap, narrower than the one it replaced.
-    let (summary, _usage) = compact_with_retry(provider, COMPACT_PROMPT, &compact_sections, &compact_params, budget)
-        .await
-        .map_err(CompactError::Provider)?;
+    // Every other way out of here puts the lifted context back; this one did
+    // not, so a failed summary left the fallback trim working on a history
+    // with the memory, checklist and catalogs missing — blocks the database
+    // records as delivered, absent from the next request.
+    let (summary, _usage) =
+        match compact_with_retry(provider, COMPACT_PROMPT, &compact_sections, &compact_params, budget).await {
+            Ok(done) => done,
+            Err(e) => {
+                messages.extend(injected);
+                return Err(CompactError::Provider(e));
+            }
+        };
 
     let file_context = extract_recent_files_from_chat(messages);
     let summary_with_context = if file_context.is_empty() {
@@ -1223,6 +1232,35 @@ mod tests {
                 "input {input} + ceiling {asked} overruns a {limit} window",
             );
         }
+    }
+
+    /// The memory, checklist and catalogs are lifted aside while a summary is
+    /// made. A summary that fails must put them back: the fallback trim works
+    /// on what is left, and the database records them as delivered.
+    #[tokio::test]
+    async fn a_failed_summary_puts_the_injected_context_back() {
+        let prov = Summariser::failing(vec![ProviderError::Api {
+            status: 401,
+            body: "invalid api key".into(),
+        }]);
+        let mut system = ChatMessage::user("sys");
+        system.role = "system".into();
+        let mut messages = vec![system];
+        for i in 0..12 {
+            messages.push(ChatMessage::user(&format!("question {i} {}", "word ".repeat(200))));
+            messages.push(ChatMessage::assistant(&format!("answer {i} {}", "word ".repeat(200))));
+        }
+        messages.push(ChatMessage::system_context(
+            "<available_skills>\n- a: b\n</available_skills>",
+        ));
+        let result = mid_turn_compact(&mut messages, &budget(), &prov, &provider::ChatParams::default(), 10).await;
+        assert!(matches!(result, Err(CompactError::Provider(_))), "{result:?}");
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.origin.is_system_context() && m.content.contains("<available_skills>")),
+            "the catalog was dropped with the failed summary"
+        );
     }
 
     /// The turn this runs inside may be allowed to write 128k. Asking for that
