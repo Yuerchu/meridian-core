@@ -27,14 +27,17 @@ pub(super) fn objects() -> Vec<Object> {
             .col(text("conversation_id").not_null())
             .col(integer("epoch").not_null())
             .col(text("projection").not_null())
+            .col(text("mode").not_null())
+            .col(text("wire_shape").not_null())
             .col(big_int("initialized_at").not_null())
             .primary_key(&mut key(&["conversation_id", "epoch"]))
             .foreign_key(&mut fk(&["conversation_id"], "conversations", &["id"], Cascade))
             .check(check("epoch >= 1"))
             .check(check(
-                "projection IN ('anthropic_server_search', 'anthropic_client_reference', \
+                "projection IN ('none', 'anthropic_server_search', 'anthropic_client_reference', \
                  'responses_client_search', 'gemini_server_search', 'client_gateway')",
             ))
+            .check(check("length(mode) >= 1"))
         ),
         t(table("conversation_tools")
             .col(text("conversation_id").not_null())
@@ -94,8 +97,8 @@ mod tests {
             .await
             .unwrap();
         db.execute_unprepared(
-            "INSERT INTO conversation_tool_sets (conversation_id, epoch, projection, initialized_at) \
-             VALUES ('c1', 1, 'client_gateway', 1)",
+            "INSERT INTO conversation_tool_sets (conversation_id, epoch, projection, mode, wire_shape, initialized_at) \
+             VALUES ('c1', 1, 'client_gateway', 'work', '', 1)",
         )
         .await
         .unwrap();

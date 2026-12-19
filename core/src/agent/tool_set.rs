@@ -1,0 +1,1106 @@
+//! A conversation's declared tools, frozen: what this turn sends, and the
+//! notices that say what changed since the last one.
+//!
+//! The tools a request carries used to be rebuilt from live state every turn,
+//! so a reconnecting MCP server, an edited custom tool or a plugin snapshot
+//! rewrote definitions the model had already been sent — and Anthropic binds
+//! a thinking block to the exact prefix it was produced under. Now the turn
+//! asks for a set (`Desired`, what `turn_config::resolve` produced) and
+//! [`reconcile`] answers with what the ledger (`conversation_tools`) already
+//! holds, plus whatever must be appended to it:
+//!
+//! - a tool that is new is **declared at the end, deferred**, and announced by
+//!   a frozen `role="context"` row (`tools|<epoch>|add|<name>`);
+//! - a tool no longer wanted keeps its declaration and is announced as gone
+//!   (`tools|<epoch>|remove|<name>`); it is no longer offered, so a call to it
+//!   is refused before anything runs;
+//! - a tool whose definition changed keeps the bytes it was declared with and
+//!   gets a notice carrying the new definition (`tools|<epoch>|update|<name>`);
+//!   dispatch always runs the current tool.
+//!
+//! Which tools are available is folded from those rows on the path being
+//! continued, so a branch sees its own history. Three things open a new epoch
+//! instead — a fresh, whole declaration with no notices: the conversation has
+//! none yet; the mode changed (a switch replaces most of the set at once); or
+//! the disclosure projection changed (another provider shape, or the first
+//! deferred tool in a conversation that had no tool search to find it with).
+//!
+//! Everything — declarations and notices — is one write transaction, and the
+//! caller sends nothing until it has committed: a turn that crashes either
+//! left no trace or left a ledger the next turn reads back exactly.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::agent::tool_names::{RESERVED, is_valid_wire_name};
+use crate::db::entity::conversation_tool_set::ToolProjection;
+use crate::db::entity::message as message_entity;
+use crate::db::sea::DbErr;
+use crate::db::sea::cap::Db;
+use crate::db::sea::ops::conversation_tool::{self as ledger, ConversationToolInsert, InitialToolInsert};
+use crate::provider::ToolDefinition;
+
+const SOURCE_TAG: &str = "tools";
+
+/// What this turn's configuration wants offered.
+pub struct Desired<'a> {
+    pub tool_defs: &'a [ToolDefinition],
+    pub deferred: &'a HashSet<String>,
+    /// The mode the set was resolved for (`ModeSpec::id`).
+    pub mode: &'a str,
+    /// The tool-search projection this provider would use if any tool is
+    /// deferred. Never [`ToolProjection::None`].
+    pub search: ToolProjection,
+    /// The helpers that projection declares (`search_tools`, `call_tool`),
+    /// in order. Declared once, at the end of an epoch's snapshot.
+    pub helpers: &'a [ToolDefinition],
+    /// Provider-side tools and native search strategy, canonically rendered
+    /// (`conversation_tool_sets.wire_shape`).
+    pub wire_shape: &'a str,
+}
+
+/// The declared set this turn sends, in declaration order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frozen {
+    pub epoch: i32,
+    pub projection: ToolProjection,
+    pub tool_defs: Vec<ToolDefinition>,
+    /// Every deferred declaration of the epoch, available or not: what the
+    /// adapters mark `defer_loading` must not change with availability.
+    pub deferred: HashSet<String>,
+    /// The current definitions of the deferred tools that are available —
+    /// what a search returns.
+    pub searchable: Vec<ToolDefinition>,
+}
+
+/// What [`reconcile`] wrote and what the turn sends.
+#[derive(Debug)]
+pub struct Reconciled {
+    pub frozen: Frozen,
+    /// The notice rows written, in order; send each as a context message.
+    pub notices: Vec<String>,
+    /// Where the next row hangs.
+    pub cursor: Option<String>,
+    /// The names that may be dispatched: what was asked for and could be
+    /// declared. A requested tool that could not be declared is not here, so
+    /// it is refused like any other. The helpers are not either: the loop
+    /// intercepts them before authorisation, and keeping them out means no
+    /// other tool can be reached under a helper's name.
+    pub available: HashSet<String>,
+    /// A new epoch was opened.
+    pub opened: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChangeKind {
+    Add,
+    Remove,
+    Update,
+    /// A new epoch, on a path that still carries notices about an older one.
+    Reset,
+}
+
+impl ChangeKind {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Remove => "remove",
+            Self::Update => "update",
+            Self::Reset => "reset",
+        }
+    }
+}
+
+/// `Ok(None)` for a source that is not ours; an error for one that claims to
+/// be and is malformed — skipping it would misreport what is available.
+fn parse_source(source: &str) -> Result<Option<(i32, ChangeKind, &str)>, String> {
+    let mut parts = source.splitn(4, '|');
+    if parts.next() != Some(SOURCE_TAG) {
+        return Ok(None);
+    }
+    let malformed = || format!("unrecognised tool change source '{source}'");
+    let epoch = parts
+        .next()
+        .and_then(|e| e.parse::<i32>().ok().filter(|n| *n >= 1 && n.to_string() == e))
+        .ok_or_else(malformed)?;
+    let kind = match parts.next() {
+        Some("add") => ChangeKind::Add,
+        Some("remove") => ChangeKind::Remove,
+        Some("update") => ChangeKind::Update,
+        Some("reset") => ChangeKind::Reset,
+        _ => return Err(malformed()),
+    };
+    let name = parts.next().filter(|n| is_valid_wire_name(n)).ok_or_else(malformed)?;
+    Ok(Some((epoch, kind, name)))
+}
+
+fn source(epoch: i32, kind: ChangeKind, name: &str) -> String {
+    format!("{SOURCE_TAG}|{epoch}|{}|{name}", kind.tag())
+}
+
+/// The notice for a change, exactly as it is stored and replayed.
+fn notice(kind: ChangeKind, name: &str, first_time: bool, definition: Option<&ToolDefinition>) -> String {
+    let body = match kind {
+        ChangeKind::Add if first_time => {
+            format!("New tool: `{name}`. It is deferred: find it with tool search to load it before calling it.")
+        }
+        ChangeKind::Add => format!("The tool `{name}` is available again."),
+        ChangeKind::Remove => format!("The tool `{name}` is no longer available. Do not call it."),
+        ChangeKind::Update => format!(
+            "The tool `{name}` has changed. This definition replaces the one declared earlier:\n{}",
+            definition
+                .map(|d| serde_json::to_string(d).expect("a tool definition serializes"))
+                .unwrap_or_default()
+        ),
+        ChangeKind::Reset => "The tools available in this conversation have been declared afresh. \
+             Every earlier notice about tools being added, removed or changed no longer applies; \
+             the tools declared now are the ones you have."
+            .to_owned(),
+    };
+    format!("<tool_change>\n{body}\n</tool_change>")
+}
+
+/// What the path says about one epoch: which declared tools are available,
+/// which have ever been announced, and the latest update notice per tool.
+struct Folded<'a> {
+    available: HashSet<String>,
+    announced: HashSet<String>,
+    latest_update: HashMap<String, &'a str>,
+}
+
+fn fold<'a>(
+    path: &'a [message_entity::Model],
+    epoch: i32,
+    declared: &[crate::db::entity::conversation_tool::Model],
+) -> Result<Folded<'a>, String> {
+    let mut folded = Folded {
+        available: declared
+            .iter()
+            .filter(|d| d.is_initial.get())
+            .map(|d| d.tool_name.clone())
+            .collect(),
+        announced: HashSet::new(),
+        latest_update: HashMap::new(),
+    };
+    for row in path {
+        if row.role != "context" {
+            continue;
+        }
+        let Some(source) = row.source.as_deref() else {
+            continue;
+        };
+        let Some((row_epoch, kind, name)) = parse_source(source)? else {
+            continue;
+        };
+        if row_epoch != epoch {
+            continue;
+        }
+        folded.announced.insert(name.to_owned());
+        match kind {
+            ChangeKind::Add => {
+                folded.available.insert(name.to_owned());
+            }
+            ChangeKind::Remove => {
+                folded.available.remove(name);
+            }
+            ChangeKind::Update => {
+                folded.latest_update.insert(name.to_owned(), row.content.as_str());
+            }
+            ChangeKind::Reset => {}
+        }
+    }
+    Ok(folded)
+}
+
+/// Whether the live path carries a notice from an epoch before `epoch` with no
+/// reset for `epoch` after it.
+fn unsuperseded(live: &[message_entity::Model], epoch: i32) -> Result<bool, String> {
+    let mut stale = false;
+    for row in live {
+        if row.role != "context" {
+            continue;
+        }
+        if let Some(source) = row.source.as_deref()
+            && let Some((row_epoch, kind, _)) = parse_source(source)?
+        {
+            if row_epoch < epoch {
+                stale = true;
+            } else if row_epoch == epoch && kind == ChangeKind::Reset {
+                stale = false;
+            }
+        }
+    }
+    Ok(stale)
+}
+
+/// Whether any tool notice, of any epoch, is on the live path.
+fn live_notices_exist(live: &[message_entity::Model]) -> Result<bool, String> {
+    for row in live {
+        if row.role == "context"
+            && let Some(source) = row.source.as_deref()
+            && parse_source(source)?.is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether compaction has taken any of this epoch's notices out of what the
+/// model is sent: on the path, before the anchor.
+fn notices_hidden_by_compaction(
+    context: &crate::db::sea::ops::message::ActiveContext,
+    epoch: i32,
+) -> Result<bool, String> {
+    let Some(anchor) = context.anchor_index else {
+        return Ok(false);
+    };
+    for row in &context.path[..anchor] {
+        if row.role != "context" {
+            continue;
+        }
+        if let Some(source) = row.source.as_deref()
+            && let Some((row_epoch, _, _)) = parse_source(source)?
+            && row_epoch == epoch
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The tools of `desired` that can be declared at all, in order, without
+/// duplicates. A name outside the subset every provider accepts was never
+/// going to be callable; it is left out with a warning rather than failing
+/// the turn or rewriting it into a name nothing dispatches.
+fn declarable<'a>(desired: &'a [ToolDefinition], conversation_id: &str) -> Vec<&'a ToolDefinition> {
+    let mut seen = HashSet::new();
+    desired
+        .iter()
+        .filter(|d| {
+            let ok = is_valid_wire_name(&d.name) && !RESERVED.contains(&d.name.as_str());
+            if !ok {
+                tracing::warn!(
+                    conversation_id = %conversation_id,
+                    tool = %d.name,
+                    "tool name cannot be declared to every provider; it is not offered"
+                );
+            }
+            ok && seen.insert(d.name.clone())
+        })
+        .collect()
+}
+
+/// Reconcile the ledger with what this turn wants and answer with what it
+/// sends. See the module comment for the rules.
+pub async fn reconcile(
+    db: &Db,
+    conversation_id: &str,
+    turn_id: &str,
+    parent: Option<String>,
+    desired: Desired<'_>,
+) -> Result<Reconciled, String> {
+    let wanted = declarable(desired.tool_defs, conversation_id);
+    let now = crate::util::now_ms();
+    db.write(async |tx| {
+        let rows = crate::db::sea::ops::message::list(tx, conversation_id).await?;
+        let stored_head = match parent.as_deref() {
+            Some(cursor) => {
+                if !rows.iter().any(|row| row.id == cursor) {
+                    return Ok(Err(format!(
+                        "the turn's cursor {cursor} is not a message of this conversation"
+                    )));
+                }
+                None
+            }
+            None => crate::db::sea::ops::conversation::get(tx, conversation_id)
+                .await?
+                .and_then(|c| c.head_message_id),
+        };
+        let context = crate::db::sea::ops::message::active_context(&rows, parent.as_deref().or(stored_head.as_deref()));
+        let mut cursor = parent.clone().or_else(|| context.head_id.clone());
+
+        let latest = ledger::get_latest_set(tx, conversation_id).await?;
+        let declared = match &latest {
+            Some(set) => ledger::list_tools(tx, conversation_id, set.epoch).await?,
+            None => Vec::new(),
+        };
+        let has_deferred = wanted.iter().any(|d| desired.deferred.contains(&d.name));
+        let projection_for_new = if has_deferred {
+            desired.search
+        } else {
+            ToolProjection::None
+        };
+        let declared_names: HashSet<&str> = declared.iter().map(|d| d.tool_name.as_str()).collect();
+        let reshaped = wanted.iter().any(|d| {
+            declared
+                .iter()
+                .any(|row| row.tool_name == d.name && row.definition.0.parameters != d.parameters)
+        });
+        let hidden = match &latest {
+            Some(set) => match notices_hidden_by_compaction(&context, set.epoch) {
+                Ok(hidden) => hidden,
+                Err(e) => return Ok(Err(e)),
+            },
+            None => false,
+        };
+        let open_new = match &latest {
+            None => true,
+            Some(set) if set.mode != desired.mode || set.wire_shape != desired.wire_shape => true,
+            // Nothing is wanted: send nothing, rather than declarations a
+            // model without tools may refuse outright.
+            Some(_) if wanted.is_empty() && !declared.is_empty() => true,
+            // A schema a caller validates against cannot be changed by a
+            // notice; the whole set is declared again instead.
+            Some(_) if reshaped => true,
+            // Compaction took notices out of what the model sees; declaring
+            // afresh states the current set in the declarations themselves.
+            Some(_) if hidden => true,
+            Some(set) if set.projection == ToolProjection::None => {
+                has_deferred || wanted.iter().any(|d| !declared_names.contains(d.name.as_str()))
+            }
+            Some(set) => set.projection != desired.search,
+        };
+
+        let mut notices: Vec<(String, String)> = Vec::new();
+        let (set, all_declared) = if open_new {
+            let mut initial: Vec<InitialToolInsert> = wanted
+                .iter()
+                .map(|d| InitialToolInsert {
+                    tool: ConversationToolInsert {
+                        wire_name: d.name.clone(),
+                        definition: (*d).clone(),
+                    },
+                    is_deferred: desired.deferred.contains(&d.name),
+                })
+                .collect();
+            if projection_for_new != ToolProjection::None {
+                initial.extend(desired.helpers.iter().map(|h| InitialToolInsert {
+                    tool: ConversationToolInsert {
+                        wire_name: h.name.clone(),
+                        definition: h.clone(),
+                    },
+                    is_deferred: false,
+                }));
+            }
+            // Notices from an older epoch still on the live path would go on
+            // contradicting the new declarations ("do not call it", an old
+            // schema), and rows are never rewritten: one more row says they
+            // no longer apply.
+            let superseded = match latest.as_ref() {
+                Some(_) => match live_notices_exist(context.live()) {
+                    Ok(found) => found,
+                    Err(e) => return Ok(Err(e)),
+                },
+                None => false,
+            };
+            let (set, written) = ledger::insert_set(
+                tx,
+                conversation_id,
+                projection_for_new,
+                desired.mode,
+                desired.wire_shape,
+                initial,
+                now,
+            )
+            .await?;
+            if superseded {
+                notices.push((
+                    source(set.epoch, ChangeKind::Reset, "all"),
+                    notice(ChangeKind::Reset, "all", false, None),
+                ));
+            }
+            (set, written)
+        } else {
+            let set = latest.expect("an existing epoch");
+            let folded = match fold(&context.path, set.epoch, &declared) {
+                Ok(folded) => folded,
+                Err(e) => return Ok(Err(e)),
+            };
+            // The epoch is the conversation's; a reset is the branch's. A
+            // sibling that continues an epoch opened on another branch can
+            // still carry older notices nothing on its own path has
+            // superseded.
+            match unsuperseded(context.live(), set.epoch) {
+                Ok(true) => notices.push((
+                    source(set.epoch, ChangeKind::Reset, "all"),
+                    notice(ChangeKind::Reset, "all", false, None),
+                )),
+                Ok(false) => {}
+                Err(e) => return Ok(Err(e)),
+            }
+            let helper_names: HashSet<&str> = desired.helpers.iter().map(|h| h.name.as_str()).collect();
+            let by_name: HashMap<&str, &crate::db::entity::conversation_tool::Model> =
+                declared.iter().map(|d| (d.tool_name.as_str(), d)).collect();
+            let wanted_names: HashSet<&str> = wanted.iter().map(|d| d.name.as_str()).collect();
+
+            let mut removes: BTreeMap<&str, ()> = BTreeMap::new();
+            for name in &folded.available {
+                if !wanted_names.contains(name.as_str()) && !helper_names.contains(name.as_str()) {
+                    removes.insert(name.as_str(), ());
+                }
+            }
+            let mut appended: Vec<ConversationToolInsert> = Vec::new();
+            let mut adds: Vec<(String, bool)> = Vec::new();
+            let mut updates: Vec<&ToolDefinition> = Vec::new();
+            for def in &wanted {
+                match by_name.get(def.name.as_str()) {
+                    None => {
+                        appended.push(ConversationToolInsert {
+                            wire_name: def.name.clone(),
+                            definition: (*def).clone(),
+                        });
+                        adds.push((def.name.clone(), true));
+                    }
+                    Some(row) => {
+                        if !folded.available.contains(&def.name) {
+                            let first_time = !row.is_initial.get() && !folded.announced.contains(&def.name);
+                            adds.push((def.name.clone(), first_time));
+                        }
+                        // Against what the model was last told: the latest
+                        // update notice, or else the declaration itself.
+                        let text = notice(ChangeKind::Update, &def.name, false, Some(def));
+                        let stale = match folded.latest_update.get(&def.name) {
+                            Some(latest) => *latest != text.as_str(),
+                            None => &row.definition.0 != *def,
+                        };
+                        if stale {
+                            updates.push(def);
+                        }
+                    }
+                }
+            }
+            let mut written = declared.clone();
+            written.extend(ledger::append_tools(tx, conversation_id, set.epoch, appended, now).await?);
+            for name in removes.keys() {
+                notices.push((
+                    source(set.epoch, ChangeKind::Remove, name),
+                    notice(ChangeKind::Remove, name, false, None),
+                ));
+            }
+            for (name, first_time) in &adds {
+                notices.push((
+                    source(set.epoch, ChangeKind::Add, name),
+                    notice(ChangeKind::Add, name, *first_time, None),
+                ));
+            }
+            for def in &updates {
+                notices.push((
+                    source(set.epoch, ChangeKind::Update, &def.name),
+                    notice(ChangeKind::Update, &def.name, false, Some(def)),
+                ));
+            }
+            (set, written)
+        };
+
+        for (source, text) in &notices {
+            let id = uuid::Uuid::new_v4().to_string();
+            let row = crate::db::sea::ops::message::ContextRowInsert {
+                id: &id,
+                conversation_id,
+                content: text,
+                source,
+                turn_id: Some(turn_id),
+                created_at: now,
+            };
+            crate::db::sea::ops::message::append_context(tx, &row, cursor.as_deref()).await?;
+            cursor = Some(id);
+        }
+
+        let current: HashMap<&str, &ToolDefinition> = wanted.iter().map(|d| (d.name.as_str(), *d)).collect();
+        let available: HashSet<String> = wanted.iter().map(|d| d.name.clone()).collect();
+        let deferred: HashSet<String> = all_declared
+            .iter()
+            .filter(|d| d.is_deferred.get())
+            .map(|d| d.tool_name.clone())
+            .collect();
+        let searchable = all_declared
+            .iter()
+            .filter(|d| d.is_deferred.get())
+            .filter_map(|d| current.get(d.tool_name.as_str()).map(|def| (*def).clone()))
+            .collect();
+        Ok::<_, DbErr>(Ok(Reconciled {
+            frozen: Frozen {
+                epoch: set.epoch,
+                projection: set.projection,
+                tool_defs: all_declared.into_iter().map(|d| d.definition.0).collect(),
+                deferred,
+                searchable,
+            },
+            notices: notices.into_iter().map(|(_, text)| text).collect(),
+            cursor,
+            available,
+            opened: open_new,
+        }))
+    })
+    .await
+    .map_err(|e| format!("could not reconcile the conversation's tools: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn def(name: &str, description: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.into(),
+            description: description.into(),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        }
+    }
+
+    fn helpers() -> Vec<ToolDefinition> {
+        crate::agent::deferred_tools::helpers(ToolProjection::ClientGateway)
+    }
+
+    async fn conversation() -> Db {
+        let db = crate::db::sea::sea_test_db().await;
+        db.write(async |tx| {
+            crate::db::sea::ops::conversation::create(tx, "c1", Some("t"), None, None, 1).await?;
+            crate::db::sea::ops::turn::begin(tx, "t1", "c1", crate::turn::TurnOrigin::Desktop, None, 1).await?;
+            crate::db::sea::ops::message::append(
+                tx,
+                crate::db::sea::ops::message::new_row("u1", "c1", "user", "hi", 1),
+                None,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        db
+    }
+
+    /// One turn's reconcile, continuing from `cursor`.
+    async fn turn(
+        db: &Db,
+        cursor: &str,
+        defs: &[ToolDefinition],
+        deferred: &[&str],
+        mode: &str,
+        search: ToolProjection,
+    ) -> Result<Reconciled, String> {
+        let deferred: HashSet<String> = deferred.iter().map(|n| (*n).to_string()).collect();
+        shaped(db, cursor, defs, &deferred, mode, search, "").await
+    }
+
+    async fn shaped(
+        db: &Db,
+        cursor: &str,
+        defs: &[ToolDefinition],
+        deferred: &HashSet<String>,
+        mode: &str,
+        search: ToolProjection,
+        wire_shape: &str,
+    ) -> Result<Reconciled, String> {
+        let helpers = crate::agent::deferred_tools::helpers(search);
+        reconcile(
+            db,
+            "c1",
+            "t1",
+            Some(cursor.to_owned()),
+            Desired {
+                tool_defs: defs,
+                deferred,
+                mode,
+                search,
+                helpers: &helpers,
+                wire_shape,
+            },
+        )
+        .await
+    }
+
+    fn names(frozen: &Frozen) -> Vec<&str> {
+        frozen.tool_defs.iter().map(|d| d.name.as_str()).collect()
+    }
+
+    const GATEWAY: ToolProjection = ToolProjection::ClientGateway;
+
+    #[tokio::test]
+    async fn the_first_turn_declares_what_it_asks_for_and_says_nothing() {
+        let db = conversation().await;
+        let r = turn(&db, "u1", &[def("read_file", "r")], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        assert!(r.opened && r.notices.is_empty());
+        assert_eq!((r.frozen.epoch, r.frozen.projection), (1, ToolProjection::None));
+        assert_eq!(names(&r.frozen), ["read_file"]);
+        assert_eq!(r.cursor.as_deref(), Some("u1"));
+
+        let again = turn(&db, "u1", &[def("read_file", "r")], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        assert!(!again.opened && again.notices.is_empty());
+        assert_eq!(again.frozen, r.frozen);
+    }
+
+    #[tokio::test]
+    async fn a_search_epoch_declares_its_helpers_after_the_snapshot() {
+        let db = conversation().await;
+        let defs = [def("read_file", "r"), def("mcp__s__a", "a")];
+        let r = turn(&db, "u1", &defs, &["mcp__s__a"], "work", GATEWAY).await.unwrap();
+        assert_eq!(r.frozen.projection, GATEWAY);
+        assert_eq!(
+            names(&r.frozen),
+            ["read_file", "mcp__s__a", "search_tools", "call_tool"]
+        );
+        assert_eq!(r.frozen.deferred, HashSet::from(["mcp__s__a".to_owned()]));
+        assert_eq!(r.frozen.searchable, [def("mcp__s__a", "a")]);
+    }
+
+    /// The whole point: what was declared stays byte for byte where it was,
+    /// and a new tool lands at the end, deferred, with a notice.
+    #[tokio::test]
+    async fn a_new_tool_is_appended_deferred_and_announced() {
+        let db = conversation().await;
+        let first = [def("read_file", "r"), def("mcp__s__a", "a")];
+        let r1 = turn(&db, "u1", &first, &["mcp__s__a"], "work", GATEWAY).await.unwrap();
+        let second = [def("mcp__s__b", "b"), def("read_file", "r"), def("mcp__s__a", "a")];
+        let r2 = turn(
+            &db,
+            r1.cursor.as_deref().unwrap(),
+            &second,
+            &["mcp__s__a"],
+            "work",
+            GATEWAY,
+        )
+        .await
+        .unwrap();
+        assert!(!r2.opened);
+        assert_eq!(
+            r2.frozen.tool_defs[..r1.frozen.tool_defs.len()],
+            r1.frozen.tool_defs[..]
+        );
+        assert_eq!(names(&r2.frozen).last(), Some(&"mcp__s__b"));
+        assert!(
+            r2.frozen.deferred.contains("mcp__s__b"),
+            "a later declaration is deferred"
+        );
+        assert_eq!(r2.notices.len(), 1);
+        assert!(r2.notices[0].contains("New tool: `mcp__s__b`"), "{}", r2.notices[0]);
+    }
+
+    #[tokio::test]
+    async fn a_removed_tool_keeps_its_declaration_and_comes_back_by_notice() {
+        let db = conversation().await;
+        let both = [def("read_file", "r"), def("write_file", "w")];
+        let r1 = turn(&db, "u1", &both, &[], "work", GATEWAY).await.unwrap();
+        let r2 = turn(&db, r1.cursor.as_deref().unwrap(), &both[..1], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        assert_eq!(
+            r2.frozen.tool_defs, r1.frozen.tool_defs,
+            "nothing declared is taken back"
+        );
+        assert_eq!(r2.notices.len(), 1);
+        assert!(r2.notices[0].contains("`write_file` is no longer available"));
+        let r3 = turn(&db, r2.cursor.as_deref().unwrap(), &both[..1], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        assert!(r3.notices.is_empty(), "said once");
+        let r4 = turn(&db, r3.cursor.as_deref().unwrap(), &both, &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        assert_eq!(r4.notices.len(), 1);
+        assert!(r4.notices[0].contains("`write_file` is available again"));
+    }
+
+    #[tokio::test]
+    async fn a_changed_definition_is_announced_once_and_never_rewritten() {
+        let db = conversation().await;
+        let r1 = turn(&db, "u1", &[def("mcp__s__a", "old")], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        let changed = [def("mcp__s__a", "new")];
+        let r2 = turn(&db, r1.cursor.as_deref().unwrap(), &changed, &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        assert_eq!(r2.frozen.tool_defs, [def("mcp__s__a", "old")]);
+        assert_eq!(r2.notices.len(), 1);
+        assert!(r2.notices[0].contains("\"description\":\"new\""), "{}", r2.notices[0]);
+        let r3 = turn(&db, r2.cursor.as_deref().unwrap(), &changed, &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        assert!(r3.notices.is_empty(), "the latest notice already says this");
+    }
+
+    /// The model is told about the latest definition, not measured against
+    /// the first one: A→B→A says A again, and a second B is said again too.
+    #[tokio::test]
+    async fn updates_follow_what_the_model_was_last_told() {
+        let db = conversation().await;
+        let a = [def("mcp__s__a", "A")];
+        let b = [def("mcp__s__a", "B")];
+        let r1 = turn(&db, "u1", &a, &[], "work", GATEWAY).await.unwrap();
+        let mut cursor = r1.cursor.unwrap();
+        let mut said = Vec::new();
+        for defs in [&b, &a, &b, &b] {
+            let r = turn(&db, &cursor, defs, &[], "work", GATEWAY).await.unwrap();
+            assert!(!r.opened);
+            said.push(r.notices.len());
+            cursor = r.cursor.unwrap();
+        }
+        assert_eq!(said, [1, 1, 1, 0]);
+    }
+
+    /// A changed schema cannot be fixed by a notice: a caller that validates
+    /// arguments reads the declaration. The set is declared again.
+    #[tokio::test]
+    async fn a_changed_schema_opens_a_new_epoch() {
+        let db = conversation().await;
+        let r1 = turn(&db, "u1", &[def("mcp__s__a", "a")], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        let mut changed = def("mcp__s__a", "a");
+        changed.parameters =
+            serde_json::json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]});
+        let r2 = turn(
+            &db,
+            r1.cursor.as_deref().unwrap(),
+            &[changed.clone()],
+            &[],
+            "work",
+            GATEWAY,
+        )
+        .await
+        .unwrap();
+        assert!(r2.opened && r2.notices.is_empty());
+        assert_eq!(r2.frozen.tool_defs, [changed]);
+    }
+
+    /// A provider web search replacing a declared local one, or tools going
+    /// away entirely, must not leave stale declarations on the wire.
+    #[tokio::test]
+    async fn a_new_wire_shape_or_no_tools_at_all_opens_a_new_epoch() {
+        let db = conversation().await;
+        let none = HashSet::new();
+        let defs = [def("read_file", "r"), def("web_search", "w")];
+        let r1 = shaped(&db, "u1", &defs, &none, "work", GATEWAY, "server_tools=[]")
+            .await
+            .unwrap();
+        let r2 = shaped(
+            &db,
+            r1.cursor.as_deref().unwrap(),
+            &defs[..1],
+            &none,
+            "work",
+            GATEWAY,
+            "server_tools=[\"web_search\"]",
+        )
+        .await
+        .unwrap();
+        assert!(r2.opened);
+        assert_eq!(names(&r2.frozen), ["read_file"]);
+        let r3 = shaped(
+            &db,
+            r2.cursor.as_deref().unwrap(),
+            &[],
+            &none,
+            "work",
+            GATEWAY,
+            "server_tools=[\"web_search\"]",
+        )
+        .await
+        .unwrap();
+        assert!(r3.opened && r3.frozen.tool_defs.is_empty());
+    }
+
+    /// Once compaction hides a notice, the model no longer knows what it said;
+    /// the set is declared afresh rather than trusted to a summary.
+    #[tokio::test]
+    async fn notices_hidden_by_compaction_open_a_new_epoch() {
+        let db = conversation().await;
+        let both = [def("read_file", "r"), def("write_file", "w")];
+        let r1 = turn(&db, "u1", &both, &[], "work", GATEWAY).await.unwrap();
+        let r2 = turn(&db, r1.cursor.as_deref().unwrap(), &both[..1], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        let notice_id = r2.cursor.clone().unwrap();
+        crate::db::sea::execute_for_tests(
+            &db,
+            &format!(
+                "INSERT INTO messages (id, conversation_id, role, content, parent_id, created_at) \
+                 VALUES ('u2', 'c1', 'user', 'more', '{notice_id}', 3); \
+                 INSERT INTO messages (id, conversation_id, role, content, is_compact_summary, compact_anchor_id, created_at) \
+                 VALUES ('s1', 'c1', 'assistant', 'summary', 1, 'u2', 4);"
+            ),
+        )
+        .await
+        .unwrap();
+        let r3 = turn(&db, "u2", &both[..1], &[], "work", GATEWAY).await.unwrap();
+        assert!(r3.opened, "the removal notice is behind the anchor");
+        assert_eq!(names(&r3.frozen), ["read_file"]);
+        let r4 = turn(&db, r3.cursor.as_deref().unwrap(), &both[..1], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        assert!(!r4.opened, "and only once");
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_could_not_be_declared_is_not_available() {
+        let db = conversation().await;
+        let defs = [def("read_file", "r"), def("1bad", "x")];
+        let r = turn(&db, "u1", &defs, &[], "work", GATEWAY).await.unwrap();
+        assert_eq!(r.available, HashSet::from(["read_file".to_owned()]));
+        let gateway = [def("read_file", "r"), def("mcp__s__a", "a")];
+        let g = turn(
+            &db,
+            r.cursor.as_deref().unwrap(),
+            &gateway,
+            &["mcp__s__a"],
+            "work",
+            GATEWAY,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !g.available.contains("call_tool") && !g.available.contains("search_tools"),
+            "helpers are intercepted, never dispatched to"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mode_or_projection_change_opens_a_new_epoch() {
+        let db = conversation().await;
+        let defs = [def("read_file", "r"), def("mcp__s__a", "a")];
+        let r1 = turn(&db, "u1", &defs, &["mcp__s__a"], "work", GATEWAY).await.unwrap();
+        let r2 = turn(&db, r1.cursor.as_deref().unwrap(), &defs[..1], &[], "plan", GATEWAY)
+            .await
+            .unwrap();
+        assert!(r2.opened && r2.notices.is_empty());
+        assert_eq!((r2.frozen.epoch, names(&r2.frozen)), (2, vec!["read_file"]));
+        let r3 = turn(
+            &db,
+            r2.cursor.as_deref().unwrap(),
+            &defs,
+            &["mcp__s__a"],
+            "plan",
+            ToolProjection::ResponsesClientSearch,
+        )
+        .await
+        .unwrap();
+        assert!(r3.opened, "the first deferred tool needs a way to be found");
+        assert_eq!(r3.frozen.projection, ToolProjection::ResponsesClientSearch);
+    }
+
+    /// A notice belongs to its epoch: a removal announced before a mode switch
+    /// says nothing about the declarations made after it.
+    #[tokio::test]
+    async fn notices_from_an_earlier_epoch_do_not_count() {
+        let db = conversation().await;
+        let both = [def("read_file", "r"), def("write_file", "w")];
+        let r1 = turn(&db, "u1", &both, &[], "work", GATEWAY).await.unwrap();
+        let r2 = turn(&db, r1.cursor.as_deref().unwrap(), &both[..1], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        assert_eq!(r2.notices.len(), 1, "write_file removed in epoch 1");
+        let r3 = turn(&db, r2.cursor.as_deref().unwrap(), &both, &[], "plan", GATEWAY)
+            .await
+            .unwrap();
+        assert!(r3.opened);
+        let r4 = turn(&db, r3.cursor.as_deref().unwrap(), &both, &[], "plan", GATEWAY)
+            .await
+            .unwrap();
+        assert!(r4.notices.is_empty(), "{:?}", r4.notices);
+    }
+
+    /// A fresh epoch does not rewrite the notices before it, so it says that
+    /// they no longer apply — once, and only where there are any.
+    #[tokio::test]
+    async fn a_fresh_epoch_supersedes_older_notices_on_the_live_path() {
+        let db = conversation().await;
+        let both = [def("read_file", "r"), def("write_file", "w")];
+        let r1 = turn(&db, "u1", &both, &[], "work", GATEWAY).await.unwrap();
+        let r2 = turn(&db, r1.cursor.as_deref().unwrap(), &both[..1], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        assert!(r2.notices[0].contains("no longer available"));
+        let r3 = turn(&db, r2.cursor.as_deref().unwrap(), &both, &[], "plan", GATEWAY)
+            .await
+            .unwrap();
+        assert!(r3.opened);
+        assert_eq!(r3.notices.len(), 1);
+        assert!(r3.notices[0].contains("declared afresh"), "{}", r3.notices[0]);
+
+        // What the next turn replays: the old "no longer available" first,
+        // then the reset after it.
+        let rows = db
+            .read(async |tx| crate::db::sea::ops::message::list(tx, "c1").await)
+            .await
+            .unwrap();
+        let context = crate::db::sea::ops::message::active_context(&rows, r3.cursor.as_deref());
+        let replayed: Vec<&str> = context
+            .live()
+            .iter()
+            .filter(|m| m.role == "context")
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(replayed.len(), 2);
+        assert!(replayed[0].contains("no longer available") && replayed[1].contains("declared afresh"));
+
+        // A fresh epoch with nothing before it says nothing.
+        let r4 = turn(&db, "u1", &both, &[], "review", GATEWAY).await.unwrap();
+        assert!(r4.opened && r4.notices.is_empty());
+    }
+
+    /// A sibling branch that continues an epoch opened elsewhere gets its own
+    /// reset, once.
+    #[tokio::test]
+    async fn a_sibling_continuing_a_newer_epoch_gets_its_own_reset() {
+        let db = conversation().await;
+        let both = [def("read_file", "r"), def("write_file", "w")];
+        let r1 = turn(&db, "u1", &both, &[], "work", GATEWAY).await.unwrap();
+        let r2 = turn(&db, r1.cursor.as_deref().unwrap(), &both[..1], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        let removal = r2.cursor.clone().unwrap();
+        // Branch A: a mode change opens epoch 2 with its reset.
+        let a = turn(&db, &removal, &both, &[], "plan", GATEWAY).await.unwrap();
+        assert!(a.opened && a.notices[0].contains("declared afresh"));
+        // Branch B, also from the removal notice: epoch 2 already exists.
+        crate::db::sea::execute_for_tests(
+            &db,
+            &format!(
+                "INSERT INTO messages (id, conversation_id, role, content, parent_id, created_at) \
+                 VALUES ('b1', 'c1', 'user', 'other way', '{removal}', 5);"
+            ),
+        )
+        .await
+        .unwrap();
+        let b = turn(&db, "b1", &both, &[], "plan", GATEWAY).await.unwrap();
+        assert!(!b.opened);
+        assert_eq!(b.notices.len(), 1, "{:?}", b.notices);
+        assert!(b.notices[0].contains("declared afresh"));
+        let b_again = turn(&db, b.cursor.as_deref().unwrap(), &both, &[], "plan", GATEWAY)
+            .await
+            .unwrap();
+        assert!(b_again.notices.is_empty(), "said once on this branch too");
+    }
+
+    /// A tool with nothing to find it by cannot arrive as a deferred
+    /// declaration, so a conversation without tool search declares afresh.
+    #[tokio::test]
+    async fn a_new_tool_in_an_epoch_without_search_opens_a_new_epoch() {
+        let db = conversation().await;
+        let r1 = turn(&db, "u1", &[def("read_file", "r")], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        let r2 = turn(
+            &db,
+            r1.cursor.as_deref().unwrap(),
+            &[def("read_file", "r"), def("write_file", "w")],
+            &[],
+            "work",
+            GATEWAY,
+        )
+        .await
+        .unwrap();
+        assert!(r2.opened);
+        assert_eq!(names(&r2.frozen), ["read_file", "write_file"]);
+    }
+
+    /// Availability is the path's, not the conversation's: a sibling branch
+    /// that never saw an addition does not have the tool.
+    #[tokio::test]
+    async fn availability_follows_the_branch_being_continued() {
+        let db = conversation().await;
+        let a = [def("read_file", "r"), def("mcp__s__a", "a")];
+        let r1 = turn(&db, "u1", &a, &["mcp__s__a"], "work", GATEWAY).await.unwrap();
+        let with_b = [def("read_file", "r"), def("mcp__s__a", "a"), def("mcp__s__b", "b")];
+        let r2 = turn(
+            &db,
+            r1.cursor.as_deref().unwrap(),
+            &with_b,
+            &["mcp__s__a"],
+            "work",
+            GATEWAY,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.notices.len(), 1);
+        // Back at the user message, on a branch that never had `mcp__s__b`.
+        let sibling = turn(&db, "u1", &with_b, &["mcp__s__a"], "work", GATEWAY).await.unwrap();
+        assert_eq!(sibling.notices.len(), 1, "announced on this branch too");
+        assert!(sibling.notices[0].contains("New tool: `mcp__s__b`"));
+        assert_eq!(sibling.frozen.tool_defs, r2.frozen.tool_defs, "but declared only once");
+    }
+
+    #[tokio::test]
+    async fn names_no_provider_accepts_are_left_out_not_rewritten() {
+        let db = conversation().await;
+        let defs = [
+            def("read_file", "r"),
+            def("1bad", "x"),
+            def("search_tools", "mine"),
+            def("mcp__s__工具", "x"),
+        ];
+        let r = turn(&db, "u1", &defs, &[], "work", GATEWAY).await.unwrap();
+        assert_eq!(names(&r.frozen), ["read_file"]);
+    }
+
+    #[tokio::test]
+    async fn a_cursor_outside_the_conversation_is_refused() {
+        let db = conversation().await;
+        assert!(
+            turn(&db, "nope", &[def("read_file", "r")], &[], "work", GATEWAY)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_tool_change_source_fails_rather_than_guessing() {
+        let db = conversation().await;
+        let r1 = turn(&db, "u1", &[def("read_file", "r")], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        crate::db::sea::execute_for_tests(
+            &db,
+            "INSERT INTO messages (id, conversation_id, role, content, source, parent_id, created_at) \
+             VALUES ('x1', 'c1', 'context', 'x', 'tools|1|rename|read_file', 'u1', 2);",
+        )
+        .await
+        .unwrap();
+        let _ = r1;
+        crate::db::sea::execute_for_tests(
+            &db,
+            "INSERT INTO messages (id, conversation_id, role, content, source, parent_id, created_at) \
+             VALUES ('x2', 'c1', 'context', 'x', 'tools|0|add|read_file', 'u1', 2), \
+                    ('x3', 'c1', 'context', 'x', 'tools|01|add|read_file', 'u1', 2), \
+                    ('x4', 'c1', 'context', 'x', 'tools|1|remove|read_file|junk', 'u1', 2);",
+        )
+        .await
+        .unwrap();
+        for bad in ["x2", "x3", "x4"] {
+            assert!(
+                turn(&db, bad, &[def("read_file", "r")], &[], "work", GATEWAY)
+                    .await
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            turn(&db, "x1", &[def("read_file", "r")], &[], "work", GATEWAY)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_helpers_are_never_announced_as_removed() {
+        let db = conversation().await;
+        let defs = [def("read_file", "r"), def("mcp__s__a", "a")];
+        let r1 = turn(&db, "u1", &defs, &["mcp__s__a"], "work", GATEWAY).await.unwrap();
+        let r2 = turn(
+            &db,
+            r1.cursor.as_deref().unwrap(),
+            &defs,
+            &["mcp__s__a"],
+            "work",
+            GATEWAY,
+        )
+        .await
+        .unwrap();
+        assert!(r2.notices.is_empty(), "{:?}", r2.notices);
+        let _ = helpers();
+    }
+}

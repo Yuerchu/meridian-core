@@ -27,7 +27,7 @@ use crate::agent::hooks::ToolApprovalPolicy;
 use crate::agent::modes::ModeSpec;
 use crate::agent::turn_config::TurnConfig;
 
-use crate::provider::{ChatMessage, ToolDefinition};
+use crate::provider::ChatMessage;
 use crate::util::now_ms;
 
 use super::{ApprovalDecision, Emit};
@@ -211,23 +211,13 @@ impl TransitionEffect {
         self,
         mode: &mut &'static ModeSpec,
         chat_messages: &mut [ChatMessage],
-        tool_defs: &mut Vec<ToolDefinition>,
         offered: &mut HashSet<String>,
-        deferred_tools: &mut HashSet<String>,
         approval_policies: &mut HashMap<String, ToolApprovalPolicy>,
-        pending_catalogs: &mut Option<crate::agent::catalog_context::Catalogs>,
+        pending: &mut Option<TurnConfig>,
     ) -> (String, &'static str) {
         if let Some(next) = self.next {
             *mode = next.mode;
-            *pending_catalogs = Some(next.config.catalogs.clone());
-            apply_turn_config(
-                chat_messages,
-                tool_defs,
-                offered,
-                deferred_tools,
-                approval_policies,
-                next.config,
-            );
+            apply_turn_config(chat_messages, offered, approval_policies, pending, next.config);
         }
         (self.result, self.outcome)
     }
@@ -239,21 +229,26 @@ impl TransitionEffect {
     }
 }
 
-/// Put a re-resolved turn into effect: prompt, definitions, authorisation,
-/// deferred tool names, and per-tool approval policies together.
+/// Put a re-resolved turn into effect.
+///
+/// What can change now does: the prompt (a known violation of the frozen
+/// prefix, removed with item 4.2), the per-tool approval policies, and
+/// authorisation — but only downwards: a tool the new mode does not offer is
+/// refused from this call on, and one it newly offers waits. The definitions
+/// themselves are declared (`tool_set::reconcile`) and the catalogs frozen at
+/// the next round boundary, from `pending`, never between a call and its
+/// result.
 pub(crate) fn apply_turn_config(
     chat_messages: &mut [ChatMessage],
-    tool_defs: &mut Vec<ToolDefinition>,
     offered: &mut HashSet<String>,
-    deferred_tools: &mut HashSet<String>,
     approval_policies: &mut HashMap<String, ToolApprovalPolicy>,
+    pending: &mut Option<TurnConfig>,
     config: TurnConfig,
 ) {
     replace_system_prompt(chat_messages, &config.system_prompt);
-    *tool_defs = config.tool_defs;
-    *offered = config.offered;
-    *deferred_tools = config.deferred_tools;
-    *approval_policies = config.approval_policies;
+    offered.retain(|name| config.offered.contains(name));
+    *approval_policies = config.approval_policies.clone();
+    *pending = Some(config);
 }
 
 /// Swap the system prompt, and only that.
@@ -311,9 +306,15 @@ pub(crate) async fn enter(
         }
     }
 
-    let rebuilt = match store_mode(db, conversation_id, Some(target.id)).await? {
+    // Resolve first, then record: a mode row that moved for a switch the
+    // turn could not make would tell the next turn — or a restart — that the
+    // conversation is in a mode it never entered.
+    let rebuilt = match transitions.rebuild(target).await? {
+        Ok(next) => match store_mode(db, conversation_id, Some(target.id)).await? {
+            Ok(()) => Ok(next),
+            Err(e) => Err(e),
+        },
         Err(e) => Err(e),
-        Ok(()) => transitions.rebuild(target).await?,
     };
     Ok(match rebuilt {
         Ok(next) => {
@@ -356,6 +357,9 @@ pub(crate) enum ExitEffect {
     },
     /// Rejected / changes requested / rebuild failed: stay in the current mode.
     Said { result: String, outcome: &'static str },
+    /// The plan was approved and recorded, and the switch back could not be
+    /// resolved: the turn ends rather than go on in plan mode.
+    Stranded { result: String },
     /// Turn was cancelled before the user decided.
     Cancelled { result: String },
 }
@@ -398,7 +402,7 @@ pub(crate) async fn exit(
             plan_markdown,
             edited_by_user,
             feedback,
-        } => match transitions.rebuild(target).await? {
+        } => match transitions.rebuild(target).await.and_then(|rebuilt| rebuilt) {
             Ok(next) => {
                 announce(emit, conversation_id);
                 let mut text = String::from("User has approved your plan. You can now start coding.");
@@ -420,12 +424,11 @@ pub(crate) async fn exit(
                     accept_edits,
                 })
             }
-            Err(e) => Ok(ExitEffect::Said {
+            Err(e) => Ok(ExitEffect::Stranded {
                 result: format!(
                     "The user approved the plan, but switching back to work mode failed: {e}. \
-                     Tell the user before attempting to make edits."
+                     This turn ends here; the next one starts in work mode."
                 ),
-                outcome: "error",
             }),
         },
         PlanReviewSubmitOutcome::ChangesRequested { feedback } => Ok(ExitEffect::Said {
@@ -472,6 +475,7 @@ mod tests {
     use super::*;
     use crate::agent::modes::{PLAN_MODE, WORK_MODE};
     use crate::provider::ChatMessage;
+    use crate::provider::ToolDefinition;
     use std::sync::Mutex;
 
     fn plan_mode() -> &'static ModeSpec {
@@ -586,9 +590,8 @@ mod tests {
         messages: Vec<ChatMessage>,
         tool_defs: Vec<ToolDefinition>,
         offered: HashSet<String>,
-        deferred_tools: HashSet<String>,
         approval_policies: HashMap<String, ToolApprovalPolicy>,
-        pending_catalogs: Option<crate::agent::catalog_context::Catalogs>,
+        pending: Option<TurnConfig>,
     }
 
     impl Loop {
@@ -600,24 +603,27 @@ mod tests {
                 messages: vec![first, ChatMessage::user("do the thing")],
                 tool_defs: vec![def("write_file")],
                 offered: ["write_file".to_string()].into_iter().collect(),
-                deferred_tools: HashSet::new(),
                 approval_policies: HashMap::new(),
-                pending_catalogs: None,
+                pending: None,
             }
         }
         fn apply(&mut self, effect: TransitionEffect) -> (String, &'static str) {
             effect.apply(
                 &mut self.mode,
                 &mut self.messages,
-                &mut self.tool_defs,
                 &mut self.offered,
-                &mut self.deferred_tools,
                 &mut self.approval_policies,
-                &mut self.pending_catalogs,
+                &mut self.pending,
             )
         }
         fn names(&self) -> Vec<&str> {
             self.tool_defs.iter().map(|d| d.name.as_str()).collect()
+        }
+        fn pending_names(&self) -> Vec<&str> {
+            self.pending
+                .iter()
+                .flat_map(|config| config.tool_defs.iter().map(|d| d.name.as_str()))
+                .collect()
         }
     }
 
@@ -644,8 +650,12 @@ mod tests {
 
         assert_eq!(outcome, "success");
         assert_eq!(state.mode.id, PLAN_MODE);
-        assert_eq!(state.names(), ["read_file"]);
-        assert!(state.offered.contains("read_file") && !state.offered.contains("write_file"));
+        assert_eq!(state.names(), ["write_file"], "declarations move at the round boundary");
+        assert_eq!(state.pending_names(), ["read_file"]);
+        assert!(
+            !state.offered.contains("write_file") && !state.offered.contains("read_file"),
+            "revoked now, granted once declared"
+        );
         assert_eq!(state.messages[0].content, "# Plan mode\n\nyou are planning");
         assert_eq!(
             state.messages[1].content, "do the thing",
@@ -678,9 +688,8 @@ mod tests {
         .unwrap();
         state.apply(effect);
 
-        // What the loop would send and what it would authorise, one iteration
-        // later, with nothing in between.
-        assert_eq!(state.names(), ["read_file", "run_command"]);
+        // What the loop declares at the next boundary, with nothing in between.
+        assert_eq!(state.pending_names(), ["read_file", "run_command"]);
         assert!(
             !state.offered.contains("write_file"),
             "the withheld tool is refused too"
@@ -692,7 +701,7 @@ mod tests {
     /// must not pretend otherwise, or the turn burns itself on calls to tools it
     /// does not have.
     #[tokio::test]
-    async fn a_switch_that_only_half_happened_does_not_move_the_tool_set() {
+    async fn a_switch_that_could_not_be_resolved_moves_nothing() {
         let pool = crate::db::sea::sea_test_db().await;
         conversation(&pool).await;
         let rebuild = FakeRebuild::refusing();
@@ -719,10 +728,11 @@ mod tests {
         assert_eq!(state.mode.id, WORK_MODE, "still where it was");
         assert_eq!(state.names(), ["write_file"]);
         assert!(state.offered.contains("write_file"));
+        assert!(state.pending.is_none());
         assert_eq!(state.messages[0].content, "you are helpful");
         assert!(emit.0.lock().unwrap().is_empty(), "nothing to tell the window about");
-        // The row did move, which is the whole reason this case exists.
-        assert_eq!(stored_mode(&pool).await.as_deref(), Some(PLAN_MODE));
+        // Nor did the row: a restart reads the mode the loop is really in.
+        assert_ne!(stored_mode(&pool).await.as_deref(), Some(PLAN_MODE));
     }
 
     #[tokio::test]
@@ -810,6 +820,44 @@ mod tests {
             assert!(error.contains("invalid exit_plan arguments"), "{arguments}: {error}");
         }
         assert_eq!(transitions.submitted.lock().unwrap().len(), 1);
+    }
+
+    /// The outer error layer is a failed rebuild too, after the same recorded
+    /// approval.
+    #[tokio::test]
+    async fn an_approved_exit_whose_rebuild_errors_strands_the_turn() {
+        let transitions = FakeRebuild {
+            answer: Err("database is locked".into()),
+            asked: Mutex::new(Vec::new()),
+            submitted: Mutex::new(Vec::new()),
+        };
+        let cancel = CancellationToken::new();
+        let request = SubmitPlanRequest {
+            turn_id: "turn-1".into(),
+            assistant_message_id: "message-1".into(),
+            provider_call_id: "call-1".into(),
+        };
+        let effect = exit(&transitions, None, "c1", work_mode(), "{}", request, &cancel)
+            .await
+            .unwrap();
+        assert!(matches!(effect, ExitEffect::Stranded { .. }));
+    }
+
+    /// The approval is recorded by the review; a switch back that cannot be
+    /// resolved ends the turn instead of leaving it in plan mode.
+    #[tokio::test]
+    async fn an_approved_exit_that_cannot_rebuild_strands_the_turn() {
+        let transitions = FakeRebuild::refusing();
+        let cancel = CancellationToken::new();
+        let request = SubmitPlanRequest {
+            turn_id: "turn-1".into(),
+            assistant_message_id: "message-1".into(),
+            provider_call_id: "call-1".into(),
+        };
+        let effect = exit(&transitions, None, "c1", work_mode(), "{}", request, &cancel)
+            .await
+            .unwrap();
+        assert!(matches!(effect, ExitEffect::Stranded { .. }));
     }
 
     #[test]

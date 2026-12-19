@@ -378,6 +378,79 @@ pub struct TurnSetup<'a> {
     pub catalogs: crate::agent::catalog_context::Catalogs,
 }
 
+/// The tool set a turn asks for, before it is declared.
+struct DesiredTools<'a> {
+    tool_defs: &'a [ToolDefinition],
+    deferred: &'a HashSet<String>,
+    mode: &'static str,
+}
+
+/// Reconcile what this turn asks for with what the conversation has declared
+/// (`tool_set::reconcile`), send the notices that wrote, and answer with the
+/// frozen set. The notices are pushed only after the ledger committed.
+#[allow(clippy::too_many_arguments)]
+async fn declare_tools(
+    db: &crate::db::sea::cap::Db,
+    conversation_id: &str,
+    turn_id: &str,
+    parent_cursor: &mut Option<String>,
+    desired: DesiredTools<'_>,
+    params: &ChatParams,
+    chat_messages: &mut Vec<ChatMessage>,
+) -> Result<Declared, String> {
+    let search = crate::agent::deferred_tools::search_projection(params);
+    let helpers = crate::agent::deferred_tools::helpers(search);
+    // The thinking style picks which version of a provider-side tool is
+    // declared (Anthropic's web search), so it is part of the shape whenever
+    // there is a provider-side tool to version.
+    let wire_shape = format!(
+        "server_tools={};search={};native={}",
+        serde_json::to_string(&params.server_tools).map_err(|e| e.to_string())?,
+        serde_json::to_string(&params.anthropic_tool_search_strategy).map_err(|e| e.to_string())?,
+        if params.server_tools.is_empty() {
+            String::new()
+        } else {
+            format!("{:?}", params.thinking_style)
+        },
+    );
+    let reconciled = crate::agent::tool_set::reconcile(
+        db,
+        conversation_id,
+        turn_id,
+        parent_cursor.clone(),
+        crate::agent::tool_set::Desired {
+            tool_defs: desired.tool_defs,
+            deferred: desired.deferred,
+            mode: desired.mode,
+            search,
+            helpers: &helpers,
+            wire_shape: &wire_shape,
+        },
+    )
+    .await?;
+    if reconciled.opened && reconciled.frozen.epoch > 1 {
+        tracing::info!(
+            conversation_id = %conversation_id,
+            epoch = reconciled.frozen.epoch,
+            "the tool set was declared afresh; earlier declarations no longer apply"
+        );
+    }
+    *parent_cursor = reconciled.cursor;
+    for text in &reconciled.notices {
+        chat_messages.push(ChatMessage::system_context(text));
+    }
+    Ok(Declared {
+        frozen: reconciled.frozen,
+        available: reconciled.available,
+    })
+}
+
+/// The frozen set, and the names that may be called from it.
+struct Declared {
+    frozen: crate::agent::tool_set::Frozen,
+    available: HashSet<String>,
+}
+
 /// Write the catalogs that differ from what the live path already carries, as
 /// context rows hanging off `parent`, and send them with this turn: the same
 /// text the rows hold, so the next turn replays exactly these bytes. Answers
@@ -639,7 +712,7 @@ async fn run(
         mut chat_messages,
         mut tool_defs,
         mut offered,
-        mut deferred_tools,
+        deferred_tools,
         mut approval_policies,
         mut mode,
         tool_context,
@@ -661,12 +734,37 @@ async fn run(
         compaction,
         pricing,
         trigger,
-        catalogs,
+        mut catalogs,
     } = setup;
     let pool = services.db;
     let emit = ports.emit;
-    let mut deferred_session =
-        crate::agent::deferred_tools::DeferredToolSession::configure(&mut tool_defs, &deferred_tools, &mut params);
+    // What was asked for becomes what is declared: the ledger answers with
+    // the definitions this conversation has already been sent, plus whatever
+    // is appended, and the notices that say so (`tool_set`).
+    let mut deferred_session = {
+        let declared = declare_tools(
+            pool,
+            &conversation_id,
+            &turn_id,
+            &mut parent_cursor,
+            DesiredTools {
+                tool_defs: &tool_defs,
+                deferred: &deferred_tools,
+                mode: mode.id,
+            },
+            &params,
+            &mut chat_messages,
+        )
+        .await?;
+        tool_defs = declared.frozen.tool_defs.clone();
+        offered.retain(|name| declared.available.contains(name));
+        // What search can reach is the ledger's deferred set, which includes
+        // tools declared later even when this turn's configuration has them
+        // eager.
+        catalogs.deferred_tools =
+            crate::agent::catalog_context::deferred_tools_catalog(declared.frozen.searchable.iter().map(|d| &d.name));
+        crate::agent::deferred_tools::DeferredToolSession::from_frozen(&mut tool_defs, &declared.frozen, &mut params)
+    };
     parent_cursor = freeze_catalogs(
         pool,
         &conversation_id,
@@ -676,9 +774,10 @@ async fn run(
         &mut chat_messages,
     )
     .await?;
-    // A mode switch re-resolves the catalogs with everything else; they go out
-    // at the next round boundary, never between a call and its result.
-    let mut pending_catalogs: Option<crate::agent::catalog_context::Catalogs> = None;
+    // A mode switch re-resolves the turn; its tools are declared and its
+    // catalogs frozen at the next round boundary, never between a call and
+    // its result.
+    let mut pending: Option<crate::agent::turn_config::TurnConfig> = None;
     // The rates the warmer's arithmetic needs are the same ones this turn
     // prices its rounds with; taking them from here keeps one answer. A caller
     // that already set them keeps its own.
@@ -1200,44 +1299,55 @@ async fn run(
         chat_messages.push(assistant_msg);
 
         let ordered_calls = plan_batch_order(&result.tool_calls);
-        let segments = super::parallel::partition_tool_calls(
-            &ordered_calls,
-            services.tools,
-            &offered,
-            &tool_context,
-            &approval_rule,
-            ports.surface_tools,
-            ports.mixins,
-            ports.authorizer,
-            mode,
-            ports.sub_agents,
-        );
         let mut plan_update_failed = false;
-        for segment in &segments {
+        // Partitioned afresh before each segment, from the calls that remain:
+        // a mode switch in an earlier segment changes what the rest may do,
+        // and a call it revoked must land on the serial path — refused there,
+        // in its own place in wire order — not run with the batch it was
+        // grouped into under the old authority.
+        let mut next_call = 0usize;
+        while next_call < ordered_calls.len() {
             if cancel.is_cancelled() || turn_aborted {
                 break;
             }
+            let segment = super::parallel::partition_tool_calls(
+                &ordered_calls[next_call..],
+                services.tools,
+                &offered,
+                &tool_context,
+                &approval_rule,
+                ports.surface_tools,
+                ports.mixins,
+                ports.authorizer,
+                mode,
+                ports.sub_agents,
+            )
+            .into_iter()
+            .next()
+            .expect("a call remains to be partitioned");
+            next_call += match &segment {
+                super::parallel::Segment::Parallel(calls) => calls.len(),
+                super::parallel::Segment::Serial(_) => 1,
+            };
+            let segment = &segment;
 
             if let super::parallel::Segment::Parallel(parallel_calls) = segment {
                 // --- Parallel dispatch: concurrent execution of read-only, no-approval tools ---
 
-                // Pre-scan loop guard in wire order. If any call triggers a
-                // warning or abort, fall back to serial for the remaining calls
-                // in this segment.
+                // Pre-scan loop guard in wire order, observing each call once.
+                // The calls before the first one it stops run together; that
+                // one is answered with its verdict; the calls after it go back
+                // to be partitioned again, so each is observed exactly once
+                // and every result lands in wire order.
                 let mut parallel_ok = Vec::new();
-                let mut fallback_serial = Vec::new();
-                let mut hit_guard = false;
-                for &tc in parallel_calls {
-                    if hit_guard {
-                        fallback_serial.push(tc);
-                    } else {
-                        let verdict = loop_guard.observe(&tc.name, &tc.arguments);
-                        match verdict {
-                            crate::agent::LoopVerdict::Proceed => parallel_ok.push(tc),
-                            _ => {
-                                hit_guard = true;
-                                fallback_serial.push(tc);
-                            }
+                let mut fallback_serial: Vec<(&crate::provider::ToolCall, crate::agent::LoopVerdict)> = Vec::new();
+                for (index, &tc) in parallel_calls.iter().enumerate() {
+                    match loop_guard.observe(&tc.name, &tc.arguments) {
+                        crate::agent::LoopVerdict::Proceed => parallel_ok.push(tc),
+                        verdict => {
+                            fallback_serial.push((tc, verdict));
+                            next_call -= parallel_calls.len() - index - 1;
+                            break;
                         }
                     }
                 }
@@ -1407,16 +1517,12 @@ async fn run(
 
                 // Fall-through: any calls that hit the loop guard are handled
                 // serially below, inline with the Serial path.
-                for tc in fallback_serial {
+                for (tc, verdict) in fallback_serial {
                     if cancel.is_cancelled() || turn_aborted {
                         break;
                     }
-                    // Reuse the serial dispatch path (duplicated from the
-                    // Serial branch below to avoid an extraction that would
-                    // touch 400 lines of parameters). The loop guard already
-                    // observed these calls above, so re-observe here to get
-                    // the verdict back.
-                    let verdict = loop_guard.observe(&tc.name, &tc.arguments);
+                    // The guard's answer for the call it stopped, as observed
+                    // once in the pre-scan.
 
                     announce(ChatStreamEvent::ToolCall {
                         call_id: tc.id.clone(),
@@ -1433,7 +1539,7 @@ async fn run(
                         turn_aborted = true;
                         (crate::agent::loop_abort_message(&tc.name, n), "error")
                     } else {
-                        unreachable!("fallback_serial only contains guard-hit calls");
+                        unreachable!("only a call the guard stopped is answered here");
                     };
 
                     let settled =
@@ -1796,7 +1902,7 @@ async fn run(
                 // falling past it lands on the registry tool, whose refusal
                 // to be called outside the loop would be read as a result.
                 let decision = ports.approvals.ask(&assistant_msg_id, tc, None).await?;
-                let res = transitions::enter(
+                transitions::enter(
                     pool,
                     ports.transitions.expect("guarded above"),
                     emit,
@@ -1808,18 +1914,10 @@ async fn run(
                 .apply(
                     &mut mode,
                     &mut chat_messages,
-                    &mut tool_defs,
                     &mut offered,
-                    &mut deferred_tools,
                     &mut approval_policies,
-                    &mut pending_catalogs,
-                );
-                deferred_session = crate::agent::deferred_tools::DeferredToolSession::configure(
-                    &mut tool_defs,
-                    &deferred_tools,
-                    &mut params,
-                );
-                res
+                    &mut pending,
+                )
             } else if let Some(transition_ports) = ports.transitions
                 && mode.exit_tool == Some(tc.name.as_str())
             {
@@ -1858,21 +1956,13 @@ async fn run(
                             {
                                 *ae = accept_edits;
                             }
-                            let res = effect.apply(
+                            effect.apply(
                                 &mut mode,
                                 &mut chat_messages,
-                                &mut tool_defs,
                                 &mut offered,
-                                &mut deferred_tools,
                                 &mut approval_policies,
-                                &mut pending_catalogs,
-                            );
-                            deferred_session = crate::agent::deferred_tools::DeferredToolSession::configure(
-                                &mut tool_defs,
-                                &deferred_tools,
-                                &mut params,
-                            );
-                            res
+                                &mut pending,
+                            )
                         }
                         Ok(transitions::ExitEffect::ClearContext {
                             result,
@@ -1883,6 +1973,13 @@ async fn run(
                             (result, "success")
                         }
                         Ok(transitions::ExitEffect::Said { result, outcome }) => (result, outcome),
+                        Ok(transitions::ExitEffect::Stranded { result }) => {
+                            // The approval is recorded; the loop cannot follow
+                            // it into work mode. Ending here beats carrying
+                            // on in a mode the conversation has left.
+                            turn_aborted = true;
+                            (result, "error")
+                        }
                         Ok(transitions::ExitEffect::Cancelled { result }) => (result, "denied"),
                         Err(error) => (format!("Error: {error}"), "error"),
                     }
@@ -2149,13 +2246,40 @@ async fn run(
             }
         }
 
-        if let Some(next) = pending_catalogs.take() {
+        if let Some(next) = pending.take() {
+            let declared = declare_tools(
+                pool,
+                &conversation_id,
+                &turn_id,
+                &mut parent_cursor,
+                DesiredTools {
+                    tool_defs: &next.tool_defs,
+                    deferred: &next.deferred_tools,
+                    mode: mode.id,
+                },
+                &params,
+                &mut chat_messages,
+            )
+            .await?;
+            tool_defs = declared.frozen.tool_defs.clone();
+            deferred_session = crate::agent::deferred_tools::DeferredToolSession::from_frozen(
+                &mut tool_defs,
+                &declared.frozen,
+                &mut params,
+            );
+            offered = next.offered;
+            offered.retain(|name| declared.available.contains(name));
+            narrow_offered(&mut offered, ports.steering, ports.authorizer);
+            let mut catalogs = next.catalogs;
+            catalogs.deferred_tools = crate::agent::catalog_context::deferred_tools_catalog(
+                declared.frozen.searchable.iter().map(|d| &d.name),
+            );
             parent_cursor = freeze_catalogs(
                 pool,
                 &conversation_id,
                 &turn_id,
                 parent_cursor,
-                &next,
+                &catalogs,
                 &mut chat_messages,
             )
             .await?;
@@ -3608,6 +3732,316 @@ mod tests {
         let mut none = Vec::new();
         let stale = freeze_catalogs(&db, "c1", "t1", Some("nope".into()), &catalogs, &mut none).await;
         assert!(stale.is_err(), "a cursor that is not in the conversation is refused");
+    }
+
+    /// A tool that appears between two turns — an MCP server connecting — does
+    /// not move anything the first turn sent: it is declared at the end,
+    /// deferred (so the gateway keeps it off the top-level list), and the
+    /// second turn's request ends with the notice that says so.
+    #[tokio::test]
+    async fn a_tool_that_arrives_between_turns_is_appended_and_announced() {
+        let pool = crate::db::sea::sea_test_db().await;
+        conversation(&pool).await;
+        pool.write(async |tx| crate::db::sea::ops::turn::begin(tx, "t2", "c1", TurnOrigin::Desktop, None, 2000).await)
+            .await
+            .unwrap();
+        let (tools, mcp, cancel) = (registry(), McpRegistry::new(), CancellationToken::new());
+        let approvals = Answers::nobody();
+
+        let first = Scripted::of(vec![says("one")]);
+        let mut turn = setup(&first, &pool, &cancel, &["read_file", "mcp__s__a"]);
+        turn.deferred_tools = HashSet::from(["mcp__s__a".to_owned()]);
+        let outcome = run_turn(&services(&pool, &tools, &mcp), turn, ports(&approvals, None)).await;
+        assert_eq!(outcome.reply.as_deref(), Ok("one"));
+
+        let head = pool
+            .read(async |tx| crate::db::sea::ops::conversation::get(tx, "c1").await)
+            .await
+            .unwrap()
+            .unwrap()
+            .head_message_id;
+        let second = Scripted::of(vec![says("two")]);
+        let mut turn = setup(&second, &pool, &cancel, &["mcp__s__b", "read_file", "mcp__s__a"]);
+        turn.deferred_tools = HashSet::from(["mcp__s__a".to_owned()]);
+        turn.turn_id = "t2".into();
+        turn.parent_cursor = head;
+        let outcome = run_turn(&services(&pool, &tools, &mcp), turn, ports(&approvals, None)).await;
+        assert_eq!(outcome.reply.as_deref(), Ok("two"));
+
+        let (before, after) = (first.requests(), second.requests());
+        assert_eq!(before[0].1, ["read_file", "search_tools", "call_tool"]);
+        assert_eq!(after[0].1, before[0].1, "the declared list does not move");
+        let sent: Vec<&str> = after[0].0.iter().map(|m| m.content.as_str()).collect();
+        assert!(sent.iter().any(|m| m.contains("New tool: `mcp__s__b`")), "{sent:#?}");
+        assert!(
+            sent.last().unwrap().contains("by group: s (2)"),
+            "the deferred catalog counts the later declaration too"
+        );
+    }
+
+    /// A tool whose name could not be declared is not callable either: a model
+    /// that guesses the name is refused like any other unoffered call.
+    #[tokio::test]
+    async fn a_tool_that_could_not_be_declared_is_refused() {
+        let pool = crate::db::sea::sea_test_db().await;
+        conversation(&pool).await;
+        let (tools, mcp, cancel) = (registry(), McpRegistry::new(), CancellationToken::new());
+        let provider = Scripted::of(vec![calls("guess", "1bad", "{}"), says("ok")]);
+        let approvals = Answers::nobody();
+        let outcome = run_turn(
+            &services(&pool, &tools, &mcp),
+            setup(&provider, &pool, &cancel, &["read_file", "1bad"]),
+            ports(&approvals, None),
+        )
+        .await;
+        assert_eq!(outcome.reply.as_deref(), Ok("ok"));
+        assert_eq!(provider.requests()[0].1, ["read_file"]);
+        let refused = rows(&pool)
+            .await
+            .into_iter()
+            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("guess"))
+            .expect("the refusal is recorded");
+        assert!(refused.content.contains("not available"), "{}", refused.content);
+    }
+
+    /// The guard stopping one call in a parallel group answers that call and
+    /// lets the calls after it run: each observed once, results in wire order.
+    #[tokio::test]
+    async fn a_guard_hit_mid_group_answers_that_call_and_runs_the_rest() {
+        let pool = crate::db::sea::sea_test_db().await;
+        conversation(&pool).await;
+        let (tools, mcp, cancel) = (registry(), McpRegistry::new(), CancellationToken::new());
+        // Permission::Always, parallel-eligible: the four form one group.
+        let provider = Scripted::of(vec![
+            call_batch(&[
+                ("a1", "list_memories", "{}"),
+                ("a2", "list_memories", "{}"),
+                ("a3", "list_memories", "{}"),
+                ("b1", "read_app_logs", "{}"),
+            ]),
+            says("done"),
+        ]);
+        let approvals = Answers::nobody();
+        let outcome = run_turn(
+            &services(&pool, &tools, &mcp),
+            setup(&provider, &pool, &cancel, &["list_memories", "read_app_logs"]),
+            ports(&approvals, None),
+        )
+        .await;
+        assert_eq!(outcome.reply.as_deref(), Ok("done"));
+        let results: Vec<(String, String)> = rows(&pool)
+            .await
+            .into_iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| (m.tool_call_id.unwrap_or_default(), m.content))
+            .collect();
+        let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["a1", "a2", "a3", "b1"]);
+        assert_eq!(
+            results[2].1,
+            crate::agent::loop_warning_message("list_memories", crate::agent::loop_guard::LOOP_WARN_AFTER)
+        );
+        assert_ne!(
+            results[3].1, results[2].1,
+            "b1 ran rather than being answered by the guard"
+        );
+    }
+
+    /// A call a switch revoked is refused in its own place: a permitted call
+    /// after it in the same batch is not recorded ahead of it.
+    #[tokio::test]
+    async fn a_revoked_call_keeps_its_place_in_the_batch() {
+        let pool = crate::db::sea::sea_test_db().await;
+        conversation(&pool).await;
+        let (tools, mcp, cancel) = (registry(), McpRegistry::new(), CancellationToken::new());
+        let provider = Scripted::of(vec![
+            call_batch(&[
+                ("enter", crate::agent::modes::ENTER_PLAN_TOOL, "{}"),
+                ("delegate", crate::agent::sub_agents::RUN_AGENT_TOOL, ERRAND),
+                ("read", "list_memories", "{}"),
+            ]),
+            says("planning"),
+        ]);
+        let approvals = Answers::saying(Some(ApprovalDecision::Approved));
+        let delegate = Delegate::returning(SubAgentStatus::Done, "had a look", 2);
+        let rebuilt = Rebuilt(TurnConfig {
+            tool_defs: vec![def("list_memories")],
+            system_prompt: "# Plan mode".into(),
+            offered: ["list_memories".to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let outcome = run_turn(
+            &services(&pool, &tools, &mcp),
+            setup(
+                &provider,
+                &pool,
+                &cancel,
+                &[
+                    crate::agent::modes::ENTER_PLAN_TOOL,
+                    crate::agent::sub_agents::RUN_AGENT_TOOL,
+                    "list_memories",
+                    "write_file",
+                ],
+            ),
+            TurnPorts {
+                transitions: Some(&rebuilt),
+                ..delegating(&approvals, &delegate)
+            },
+        )
+        .await;
+        assert_eq!(outcome.reply.as_deref(), Ok("planning"));
+        assert_eq!(delegate.asked(), 0);
+        let ids: Vec<String> = rows(&pool)
+            .await
+            .into_iter()
+            .filter(|m| m.role == "tool")
+            .filter_map(|m| m.tool_call_id)
+            .collect();
+        assert_eq!(ids, ["enter", "delegate", "read"]);
+    }
+
+    /// Which version of a provider-side tool goes out depends on the thinking
+    /// style; a change there is a new wire shape, so a new epoch.
+    #[tokio::test]
+    async fn the_native_tool_version_is_part_of_the_wire_shape() {
+        let pool = crate::db::sea::sea_test_db().await;
+        conversation(&pool).await;
+        let defs = [def("read_file")];
+        let none = HashSet::new();
+        let mut params = ChatParams {
+            server_tools: vec![crate::provider::ServerToolKind::WebSearch],
+            ..Default::default()
+        };
+        let mut cursor = None;
+        let mut sent = Vec::new();
+        let first = declare_tools(
+            &pool,
+            "c1",
+            "t1",
+            &mut cursor,
+            DesiredTools {
+                tool_defs: &defs,
+                deferred: &none,
+                mode: "work",
+            },
+            &params,
+            &mut sent,
+        )
+        .await
+        .unwrap();
+        params.thinking_style = crate::provider::ThinkingStyle::Adaptive;
+        let second = declare_tools(
+            &pool,
+            "c1",
+            "t1",
+            &mut cursor,
+            DesiredTools {
+                tool_defs: &defs,
+                deferred: &none,
+                mode: "work",
+            },
+            &params,
+            &mut sent,
+        )
+        .await
+        .unwrap();
+        assert_eq!((first.frozen.epoch, second.frozen.epoch), (1, 2));
+    }
+
+    /// A switch earlier in a batch revokes what the new mode does not offer
+    /// for the rest of that batch too — including calls the batch had already
+    /// grouped to run in parallel under the old authority.
+    #[tokio::test]
+    async fn a_switch_revokes_the_rest_of_its_own_batch() {
+        let pool = crate::db::sea::sea_test_db().await;
+        conversation(&pool).await;
+        let (tools, mcp, cancel) = (registry(), McpRegistry::new(), CancellationToken::new());
+        let provider = Scripted::of(vec![
+            call_batch(&[
+                ("enter", crate::agent::modes::ENTER_PLAN_TOOL, "{}"),
+                ("delegate", crate::agent::sub_agents::RUN_AGENT_TOOL, ERRAND),
+            ]),
+            says("planning"),
+        ]);
+        let approvals = Answers::saying(Some(ApprovalDecision::Approved));
+        let delegate = Delegate::returning(SubAgentStatus::Done, "had a look", 2);
+        let rebuilt = Rebuilt(TurnConfig {
+            tool_defs: vec![def("read_file")],
+            system_prompt: "# Plan mode".into(),
+            offered: ["read_file".to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let outcome = run_turn(
+            &services(&pool, &tools, &mcp),
+            setup(
+                &provider,
+                &pool,
+                &cancel,
+                &[
+                    crate::agent::modes::ENTER_PLAN_TOOL,
+                    crate::agent::sub_agents::RUN_AGENT_TOOL,
+                    "write_file",
+                ],
+            ),
+            TurnPorts {
+                transitions: Some(&rebuilt),
+                ..delegating(&approvals, &delegate)
+            },
+        )
+        .await;
+        assert_eq!(outcome.reply.as_deref(), Ok("planning"));
+        assert_eq!(delegate.asked(), 0, "the sub-agent never ran");
+        let refused = rows(&pool)
+            .await
+            .into_iter()
+            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("delegate"))
+            .expect("the refusal is recorded");
+        assert!(refused.content.contains("not available"), "{}", refused.content);
+    }
+
+    /// A switch is declared, not just resolved: the new mode's set goes out as
+    /// a fresh epoch, helpers included, at the round boundary.
+    #[tokio::test]
+    async fn a_mode_switch_declares_its_tools_at_the_boundary() {
+        let pool = crate::db::sea::sea_test_db().await;
+        conversation(&pool).await;
+        let (tools, mcp, cancel) = (registry(), McpRegistry::new(), CancellationToken::new());
+        let provider = Scripted::of(vec![
+            calls("call-1", crate::agent::modes::ENTER_PLAN_TOOL, "{}"),
+            says("planning now"),
+        ]);
+        let approvals = Answers::saying(Some(ApprovalDecision::Approved));
+        let rebuilt = Rebuilt(TurnConfig {
+            tool_defs: vec![def("read_file"), def("mcp__s__a")],
+            system_prompt: "# Plan mode".into(),
+            offered: ["read_file".to_string(), "mcp__s__a".to_string()].into_iter().collect(),
+            deferred_tools: ["mcp__s__a".to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let outcome = run_turn(
+            &services(&pool, &tools, &mcp),
+            setup(
+                &provider,
+                &pool,
+                &cancel,
+                &[crate::agent::modes::ENTER_PLAN_TOOL, "write_file"],
+            ),
+            TurnPorts {
+                transitions: Some(&rebuilt),
+                ..ports(&approvals, None)
+            },
+        )
+        .await;
+        assert_eq!(outcome.reply.as_deref(), Ok("planning now"));
+        let requests = provider.requests();
+        assert_eq!(requests[0].1, [crate::agent::modes::ENTER_PLAN_TOOL, "write_file"]);
+        assert_eq!(requests[1].1, ["read_file", "search_tools", "call_tool"]);
+        let sets = pool
+            .read(async |tx| crate::db::sea::ops::conversation_tool::get_latest_set(tx, "c1").await)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((sets.epoch, sets.mode.as_str()), (2, crate::agent::modes::PLAN_MODE));
     }
 
     /// A switch re-resolves the catalogs along with the tools: the roster a
