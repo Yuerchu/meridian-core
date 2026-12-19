@@ -211,6 +211,27 @@ fn fold<'a>(
     Ok(folded)
 }
 
+/// Whether the live path carries a notice from an epoch before `epoch` with no
+/// reset for `epoch` after it.
+fn unsuperseded(live: &[message_entity::Model], epoch: i32) -> Result<bool, String> {
+    let mut stale = false;
+    for row in live {
+        if row.role != "context" {
+            continue;
+        }
+        if let Some(source) = row.source.as_deref()
+            && let Some((row_epoch, kind, _)) = parse_source(source)?
+        {
+            if row_epoch < epoch {
+                stale = true;
+            } else if row_epoch == epoch && kind == ChangeKind::Reset {
+                stale = false;
+            }
+        }
+    }
+    Ok(stale)
+}
+
 /// Whether any tool notice, of any epoch, is on the live path.
 fn live_notices_exist(live: &[message_entity::Model]) -> Result<bool, String> {
     for row in live {
@@ -395,6 +416,18 @@ pub async fn reconcile(
                 Ok(folded) => folded,
                 Err(e) => return Ok(Err(e)),
             };
+            // The epoch is the conversation's; a reset is the branch's. A
+            // sibling that continues an epoch opened on another branch can
+            // still carry older notices nothing on its own path has
+            // superseded.
+            match unsuperseded(context.live(), set.epoch) {
+                Ok(true) => notices.push((
+                    source(set.epoch, ChangeKind::Reset, "all"),
+                    notice(ChangeKind::Reset, "all", false, None),
+                )),
+                Ok(false) => {}
+                Err(e) => return Ok(Err(e)),
+            }
             let helper_names: HashSet<&str> = desired.helpers.iter().map(|h| h.name.as_str()).collect();
             let by_name: HashMap<&str, &crate::db::entity::conversation_tool::Model> =
                 declared.iter().map(|d| (d.tool_name.as_str(), d)).collect();
@@ -907,6 +940,40 @@ mod tests {
         // A fresh epoch with nothing before it says nothing.
         let r4 = turn(&db, "u1", &both, &[], "review", GATEWAY).await.unwrap();
         assert!(r4.opened && r4.notices.is_empty());
+    }
+
+    /// A sibling branch that continues an epoch opened elsewhere gets its own
+    /// reset, once.
+    #[tokio::test]
+    async fn a_sibling_continuing_a_newer_epoch_gets_its_own_reset() {
+        let db = conversation().await;
+        let both = [def("read_file", "r"), def("write_file", "w")];
+        let r1 = turn(&db, "u1", &both, &[], "work", GATEWAY).await.unwrap();
+        let r2 = turn(&db, r1.cursor.as_deref().unwrap(), &both[..1], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        let removal = r2.cursor.clone().unwrap();
+        // Branch A: a mode change opens epoch 2 with its reset.
+        let a = turn(&db, &removal, &both, &[], "plan", GATEWAY).await.unwrap();
+        assert!(a.opened && a.notices[0].contains("declared afresh"));
+        // Branch B, also from the removal notice: epoch 2 already exists.
+        crate::db::sea::execute_for_tests(
+            &db,
+            &format!(
+                "INSERT INTO messages (id, conversation_id, role, content, parent_id, created_at) \
+                 VALUES ('b1', 'c1', 'user', 'other way', '{removal}', 5);"
+            ),
+        )
+        .await
+        .unwrap();
+        let b = turn(&db, "b1", &both, &[], "plan", GATEWAY).await.unwrap();
+        assert!(!b.opened);
+        assert_eq!(b.notices.len(), 1, "{:?}", b.notices);
+        assert!(b.notices[0].contains("declared afresh"));
+        let b_again = turn(&db, b.cursor.as_deref().unwrap(), &both, &[], "plan", GATEWAY)
+            .await
+            .unwrap();
+        assert!(b_again.notices.is_empty(), "said once on this branch too");
     }
 
     /// A tool with nothing to find it by cannot arrive as a deferred

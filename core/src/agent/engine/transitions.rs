@@ -402,7 +402,7 @@ pub(crate) async fn exit(
             plan_markdown,
             edited_by_user,
             feedback,
-        } => match transitions.rebuild(target).await? {
+        } => match transitions.rebuild(target).await.and_then(|rebuilt| rebuilt) {
             Ok(next) => {
                 announce(emit, conversation_id);
                 let mut text = String::from("User has approved your plan. You can now start coding.");
@@ -820,6 +820,27 @@ mod tests {
             assert!(error.contains("invalid exit_plan arguments"), "{arguments}: {error}");
         }
         assert_eq!(transitions.submitted.lock().unwrap().len(), 1);
+    }
+
+    /// The outer error layer is a failed rebuild too, after the same recorded
+    /// approval.
+    #[tokio::test]
+    async fn an_approved_exit_whose_rebuild_errors_strands_the_turn() {
+        let transitions = FakeRebuild {
+            answer: Err("database is locked".into()),
+            asked: Mutex::new(Vec::new()),
+            submitted: Mutex::new(Vec::new()),
+        };
+        let cancel = CancellationToken::new();
+        let request = SubmitPlanRequest {
+            turn_id: "turn-1".into(),
+            assistant_message_id: "message-1".into(),
+            provider_call_id: "call-1".into(),
+        };
+        let effect = exit(&transitions, None, "c1", work_mode(), "{}", request, &cancel)
+            .await
+            .unwrap();
+        assert!(matches!(effect, ExitEffect::Stranded { .. }));
     }
 
     /// The approval is recorded by the review; a switch back that cannot be
