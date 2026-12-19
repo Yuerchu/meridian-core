@@ -357,6 +357,9 @@ pub(crate) enum ExitEffect {
     },
     /// Rejected / changes requested / rebuild failed: stay in the current mode.
     Said { result: String, outcome: &'static str },
+    /// The plan was approved and recorded, and the switch back could not be
+    /// resolved: the turn ends rather than go on in plan mode.
+    Stranded { result: String },
     /// Turn was cancelled before the user decided.
     Cancelled { result: String },
 }
@@ -421,12 +424,11 @@ pub(crate) async fn exit(
                     accept_edits,
                 })
             }
-            Err(e) => Ok(ExitEffect::Said {
+            Err(e) => Ok(ExitEffect::Stranded {
                 result: format!(
                     "The user approved the plan, but switching back to work mode failed: {e}. \
-                     Tell the user before attempting to make edits."
+                     This turn ends here; the next one starts in work mode."
                 ),
-                outcome: "error",
             }),
         },
         PlanReviewSubmitOutcome::ChangesRequested { feedback } => Ok(ExitEffect::Said {
@@ -818,6 +820,23 @@ mod tests {
             assert!(error.contains("invalid exit_plan arguments"), "{arguments}: {error}");
         }
         assert_eq!(transitions.submitted.lock().unwrap().len(), 1);
+    }
+
+    /// The approval is recorded by the review; a switch back that cannot be
+    /// resolved ends the turn instead of leaving it in plan mode.
+    #[tokio::test]
+    async fn an_approved_exit_that_cannot_rebuild_strands_the_turn() {
+        let transitions = FakeRebuild::refusing();
+        let cancel = CancellationToken::new();
+        let request = SubmitPlanRequest {
+            turn_id: "turn-1".into(),
+            assistant_message_id: "message-1".into(),
+            provider_call_id: "call-1".into(),
+        };
+        let effect = exit(&transitions, None, "c1", work_mode(), "{}", request, &cancel)
+            .await
+            .unwrap();
+        assert!(matches!(effect, ExitEffect::Stranded { .. }));
     }
 
     #[test]

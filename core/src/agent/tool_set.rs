@@ -80,9 +80,11 @@ pub struct Reconciled {
     pub notices: Vec<String>,
     /// Where the next row hangs.
     pub cursor: Option<String>,
-    /// The names that may be called: what was asked for and could be
-    /// declared, plus the helpers. A requested tool that could not be
-    /// declared is not here, so it is refused like any other.
+    /// The names that may be dispatched: what was asked for and could be
+    /// declared. A requested tool that could not be declared is not here, so
+    /// it is refused like any other. The helpers are not either: the loop
+    /// intercepts them before authorisation, and keeping them out means no
+    /// other tool can be reached under a helper's name.
     pub available: HashSet<String>,
     /// A new epoch was opened.
     pub opened: bool,
@@ -93,6 +95,8 @@ enum ChangeKind {
     Add,
     Remove,
     Update,
+    /// A new epoch, on a path that still carries notices about an older one.
+    Reset,
 }
 
 impl ChangeKind {
@@ -101,6 +105,7 @@ impl ChangeKind {
             Self::Add => "add",
             Self::Remove => "remove",
             Self::Update => "update",
+            Self::Reset => "reset",
         }
     }
 }
@@ -121,6 +126,7 @@ fn parse_source(source: &str) -> Result<Option<(i32, ChangeKind, &str)>, String>
         Some("add") => ChangeKind::Add,
         Some("remove") => ChangeKind::Remove,
         Some("update") => ChangeKind::Update,
+        Some("reset") => ChangeKind::Reset,
         _ => return Err(malformed()),
     };
     let name = parts.next().filter(|n| is_valid_wire_name(n)).ok_or_else(malformed)?;
@@ -145,6 +151,10 @@ fn notice(kind: ChangeKind, name: &str, first_time: bool, definition: Option<&To
                 .map(|d| serde_json::to_string(d).expect("a tool definition serializes"))
                 .unwrap_or_default()
         ),
+        ChangeKind::Reset => "The tools available in this conversation have been declared afresh. \
+             Every earlier notice about tools being added, removed or changed no longer applies; \
+             the tools declared now are the ones you have."
+            .to_owned(),
     };
     format!("<tool_change>\n{body}\n</tool_change>")
 }
@@ -195,9 +205,23 @@ fn fold<'a>(
             ChangeKind::Update => {
                 folded.latest_update.insert(name.to_owned(), row.content.as_str());
             }
+            ChangeKind::Reset => {}
         }
     }
     Ok(folded)
+}
+
+/// Whether any tool notice, of any epoch, is on the live path.
+fn live_notices_exist(live: &[message_entity::Model]) -> Result<bool, String> {
+    for row in live {
+        if row.role == "context"
+            && let Some(source) = row.source.as_deref()
+            && parse_source(source)?.is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether compaction has taken any of this epoch's notices out of what the
@@ -337,6 +361,17 @@ pub async fn reconcile(
                     is_deferred: false,
                 }));
             }
+            // Notices from an older epoch still on the live path would go on
+            // contradicting the new declarations ("do not call it", an old
+            // schema), and rows are never rewritten: one more row says they
+            // no longer apply.
+            let superseded = match latest.as_ref() {
+                Some(_) => match live_notices_exist(context.live()) {
+                    Ok(found) => found,
+                    Err(e) => return Ok(Err(e)),
+                },
+                None => false,
+            };
             let (set, written) = ledger::insert_set(
                 tx,
                 conversation_id,
@@ -347,6 +382,12 @@ pub async fn reconcile(
                 now,
             )
             .await?;
+            if superseded {
+                notices.push((
+                    source(set.epoch, ChangeKind::Reset, "all"),
+                    notice(ChangeKind::Reset, "all", false, None),
+                ));
+            }
             (set, written)
         } else {
             let set = latest.expect("an existing epoch");
@@ -433,18 +474,7 @@ pub async fn reconcile(
         }
 
         let current: HashMap<&str, &ToolDefinition> = wanted.iter().map(|d| (d.name.as_str(), *d)).collect();
-        let declared_now: HashSet<&str> = all_declared.iter().map(|d| d.tool_name.as_str()).collect();
-        let available: HashSet<String> = wanted
-            .iter()
-            .map(|d| d.name.clone())
-            .chain(
-                desired
-                    .helpers
-                    .iter()
-                    .filter(|h| declared_now.contains(h.name.as_str()))
-                    .map(|h| h.name.clone()),
-            )
-            .collect();
+        let available: HashSet<String> = wanted.iter().map(|d| d.name.clone()).collect();
         let deferred: HashSet<String> = all_declared
             .iter()
             .filter(|d| d.is_deferred.get())
@@ -778,6 +808,21 @@ mod tests {
         let defs = [def("read_file", "r"), def("1bad", "x")];
         let r = turn(&db, "u1", &defs, &[], "work", GATEWAY).await.unwrap();
         assert_eq!(r.available, HashSet::from(["read_file".to_owned()]));
+        let gateway = [def("read_file", "r"), def("mcp__s__a", "a")];
+        let g = turn(
+            &db,
+            r.cursor.as_deref().unwrap(),
+            &gateway,
+            &["mcp__s__a"],
+            "work",
+            GATEWAY,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !g.available.contains("call_tool") && !g.available.contains("search_tools"),
+            "helpers are intercepted, never dispatched to"
+        );
     }
 
     #[tokio::test]
@@ -823,6 +868,45 @@ mod tests {
             .await
             .unwrap();
         assert!(r4.notices.is_empty(), "{:?}", r4.notices);
+    }
+
+    /// A fresh epoch does not rewrite the notices before it, so it says that
+    /// they no longer apply — once, and only where there are any.
+    #[tokio::test]
+    async fn a_fresh_epoch_supersedes_older_notices_on_the_live_path() {
+        let db = conversation().await;
+        let both = [def("read_file", "r"), def("write_file", "w")];
+        let r1 = turn(&db, "u1", &both, &[], "work", GATEWAY).await.unwrap();
+        let r2 = turn(&db, r1.cursor.as_deref().unwrap(), &both[..1], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        assert!(r2.notices[0].contains("no longer available"));
+        let r3 = turn(&db, r2.cursor.as_deref().unwrap(), &both, &[], "plan", GATEWAY)
+            .await
+            .unwrap();
+        assert!(r3.opened);
+        assert_eq!(r3.notices.len(), 1);
+        assert!(r3.notices[0].contains("declared afresh"), "{}", r3.notices[0]);
+
+        // What the next turn replays: the old "no longer available" first,
+        // then the reset after it.
+        let rows = db
+            .read(async |tx| crate::db::sea::ops::message::list(tx, "c1").await)
+            .await
+            .unwrap();
+        let context = crate::db::sea::ops::message::active_context(&rows, r3.cursor.as_deref());
+        let replayed: Vec<&str> = context
+            .live()
+            .iter()
+            .filter(|m| m.role == "context")
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(replayed.len(), 2);
+        assert!(replayed[0].contains("no longer available") && replayed[1].contains("declared afresh"));
+
+        // A fresh epoch with nothing before it says nothing.
+        let r4 = turn(&db, "u1", &both, &[], "review", GATEWAY).await.unwrap();
+        assert!(r4.opened && r4.notices.is_empty());
     }
 
     /// A tool with nothing to find it by cannot arrive as a deferred
