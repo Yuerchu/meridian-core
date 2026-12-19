@@ -49,7 +49,10 @@ serde = { version = "1", features = ["derive"] }
 # literal text instead, which is the only way to reach `Decimal` without an
 # f64 in between. Moonshot's balance endpoint is the case — see
 # `provider::balance`.
-serde_json = { version = "1", features = ["raw_value"] }
+# `float_roundtrip` because a stored tool definition is replayed byte for byte:
+# the default parser rounds a long decimal (1.0000000000000007 reads back as
+# …09), which would rewrite a prefix the model was already sent.
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 # Every monetary value crosses Rust, SQLite/Postgres and IPC as an exact base-10
 # number via `meridian-decimal` (re-exported through `meridian-provider-sdk` and
 # `meridian_core::decimal`).

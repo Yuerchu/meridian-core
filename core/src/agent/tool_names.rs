@@ -3,8 +3,8 @@
 //! A declaration is never rewritten (`conversation_tools`), so a tool whose
 //! definition changes is declared again under a new wire name, and the model
 //! calls it by that name. This module decides those names. They are kept to
-//! the subset every provider accepts — `[A-Za-z0-9_-]`, at most 64 characters,
-//! OpenAI's limit being the strictest — and a name is only ever *allocated*:
+//! the subset every provider accepts — `[A-Za-z0-9_-]`, starting with a letter
+//! or `_` (Gemini's rule), at most 64 characters (OpenAI's) — and a name is only ever *allocated*:
 //! what tool a wire name stands for is recorded with the declaration, never
 //! recovered by taking a suffix back off.
 
@@ -34,8 +34,11 @@ pub enum ToolNameError {
 
 /// Whether `name` is in the subset every provider accepts.
 pub fn is_valid_wire_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_WIRE_NAME
+    name.len() <= MAX_WIRE_NAME
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -66,7 +69,10 @@ pub fn allocate(tool_name: &str, version: u32, taken: &HashSet<String>) -> Resul
         format!("_v{version}")
     };
     let plain = format!("{base}{suffix}");
-    let wire = if plain.len() <= MAX_WIRE_NAME && (version > 1 || base == tool_name) {
+    // A name that had to be rewritten keeps its digest in every version: two
+    // tools that sanitise to the same text (`a.b`, `a_b`) must not meet at
+    // `a_b_v2`.
+    let wire = if plain.len() <= MAX_WIRE_NAME && base == tool_name {
         plain
     } else {
         let digest = digest(tool_name);
@@ -85,15 +91,18 @@ pub fn allocate(tool_name: &str, version: u32, taken: &HashSet<String>) -> Resul
 }
 
 fn sanitize(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    let mut out = String::with_capacity(name.len() + 1);
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        out.push('_');
+    }
+    out.extend(name.chars().map(|c| {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            c
+        } else {
+            '_'
+        }
+    }));
+    out
 }
 
 fn digest(name: &str) -> String {
@@ -150,6 +159,30 @@ mod tests {
             wire, "mcp__s__a_b",
             "a changed name carries a digest, so it cannot pass for another tool"
         );
+    }
+
+    #[test]
+    fn names_that_sanitise_alike_stay_apart_in_every_version() {
+        let mut taken = HashSet::new();
+        for version in 1..=3 {
+            for tool in ["mcp__s__a.b", "mcp__s__a_b"] {
+                let wire = allocate(tool, version, &taken).unwrap();
+                assert!(is_valid_wire_name(&wire), "{wire}");
+                assert!(taken.insert(wire), "{tool} v{version} reused a name");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_must_start_with_a_letter_or_underscore() {
+        assert!(!is_valid_wire_name("1lookup"));
+        assert!(!is_valid_wire_name("-lookup"));
+        assert!(is_valid_wire_name("_lookup"));
+        for tool in ["1lookup", "-lookup", &format!("9{}", "x".repeat(70))] {
+            let wire = allocate(tool, 1, &none()).unwrap();
+            assert!(is_valid_wire_name(&wire), "{tool} -> {wire}");
+            assert_ne!(wire, format!("_{tool}"), "a rewritten name carries a digest");
+        }
     }
 
     #[test]
