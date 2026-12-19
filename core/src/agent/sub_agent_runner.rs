@@ -329,12 +329,26 @@ impl CoreSubAgentRunner {
             .ok()
             .flatten();
 
+        // `run_agent`'s schema no longer carries the roster as an `enum` (a
+        // price change would have rewritten a definition already sent), so a
+        // name the model chose is checked here against the same catalog the
+        // `<sub_agent_models>` block was rendered from.
+        if let Some(asked) = spec.model.as_deref().filter(|s| !s.trim().is_empty()) {
+            let catalog = self
+                .services
+                .db
+                .read(async |tx| Ok::<_, db::sea::DbErr>(crate::agent::sub_agents::catalog(tx).await))
+                .await
+                .map_err(|e| e.to_string())??;
+            check_model_choice(asked, &catalog)?;
+        }
+
         let chosen = spec.model.clone().or(configured).filter(|s| !s.trim().is_empty());
         let (provider_id, model_id) = match chosen.as_deref() {
             Some(q) => {
-                let (p, m) = q
-                    .split_once(':')
-                    .ok_or_else(|| format!("`{q}` is not a model name. Use one of the values listed on `model`."))?;
+                let (p, m) = q.split_once(':').ok_or_else(|| {
+                    format!("`{q}` is not a model name. Use one of the names listed in `<sub_agent_models>`.")
+                })?;
                 (Some(p.to_string()), Some(m.to_string()))
             }
             None => (base.provider_id.clone(), base.model_id.clone()),
@@ -540,6 +554,7 @@ impl CoreSubAgentRunner {
                 offered: config.offered,
                 deferred_tools: config.deferred_tools,
                 approval_policies: config.approval_policies,
+                catalogs: config.catalogs,
                 mode: crate::agent::modes::Modes::Fixed.spec(),
                 tool_context,
                 budget,
@@ -749,6 +764,23 @@ impl Drop for ChildTurnGuard {
     }
 }
 
+/// Whether `asked` is a model the catalog offers to sub-agents, with an answer
+/// the model can act on when it is not.
+fn check_model_choice(asked: &str, catalog: &crate::agent::sub_agents::SubAgentCatalog) -> Result<(), String> {
+    let names = catalog.names();
+    if names.iter().any(|name| name == asked) {
+        return Ok(());
+    }
+    Err(if names.is_empty() {
+        format!("`{asked}` is not available to sub-agents; none are configured. Omit `model` to use the default.")
+    } else {
+        format!(
+            "`{asked}` is not available to sub-agents. Use one of: {}, or omit `model` for the default.",
+            names.join(", ")
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -945,6 +977,32 @@ mod tests {
         assert_eq!(child.provider_id.as_deref(), Some("p2"));
         assert_eq!(child.temperature, Some(0.7));
         assert_eq!(child.compact_keep_recent_tokens, 20_000);
+    }
+
+    #[test]
+    fn a_model_outside_the_catalog_is_refused_with_the_names_that_work() {
+        let model = |id: &str| crate::agent::sub_agents::AgentModel {
+            provider_id: "p".into(),
+            provider_name: "P".into(),
+            model_id: id.into(),
+            display_name: None,
+            context_window: None,
+            input_price: None,
+            output_price: None,
+            supports_thinking: false,
+        };
+        let catalog = crate::agent::sub_agents::SubAgentCatalog {
+            models: vec![model("cheap"), model("dear")],
+        };
+        assert_eq!(check_model_choice("p:cheap", &catalog), Ok(()));
+        let refused = check_model_choice("p:invented", &catalog).unwrap_err();
+        assert!(refused.contains("p:cheap, p:dear"), "{refused}");
+        let none = crate::agent::sub_agents::SubAgentCatalog { models: Vec::new() };
+        assert!(
+            check_model_choice("p:cheap", &none)
+                .unwrap_err()
+                .contains("none are configured")
+        );
     }
 
     #[test]
@@ -1374,6 +1432,7 @@ mod tests {
             },
             engine::TurnSetup {
                 trigger: crate::turn::TurnTrigger::User,
+                catalogs: Default::default(),
                 provider: &provider,
                 params: ChatParams {
                     model: "test-model".into(),

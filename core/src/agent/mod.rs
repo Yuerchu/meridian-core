@@ -4,6 +4,7 @@ mod base_prompt;
 pub mod cache_lifecycle;
 pub mod cache_warmer;
 pub mod call_identity;
+pub mod catalog_context;
 pub mod character;
 pub mod codex_install;
 mod compact;

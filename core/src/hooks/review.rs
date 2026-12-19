@@ -573,6 +573,7 @@ async fn run_turn(
         offered: config.offered,
         deferred_tools: config.deferred_tools,
         approval_policies: config.approval_policies,
+        catalogs: config.catalogs,
         mode: crate::agent::modes::Modes::Fixed.spec(),
         tool_context,
         budget,

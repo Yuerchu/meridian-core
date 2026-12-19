@@ -45,6 +45,9 @@ pub struct TurnConfig {
     pub approval_policies: HashMap<String, ToolApprovalPolicy>,
     /// Auto-review policy clauses contributed by active plugin mixins.
     pub review_policy_addenda: Vec<String>,
+    /// The skill and sub-agent catalogs, sent as frozen context rows rather
+    /// than inside `load_skill` / `run_agent` (`catalog_context`).
+    pub catalogs: super::catalog_context::Catalogs,
 }
 
 /// Resolve one turn's tool definitions, authorization set, and system prompt
@@ -79,6 +82,7 @@ pub async fn resolve(
         .filter(|s| !s.is_empty())
         .collect();
 
+    let mut catalogs = super::catalog_context::Catalogs::default();
     let (tool_defs, deferred_tools, approval_policies) = if character.supports_tools {
         let enabled = enabled_tools(assistant.as_ref());
 
@@ -136,20 +140,30 @@ pub async fn resolve(
                 project_id.as_deref(),
                 assistant.as_ref().map(|a| a.id.as_str()),
             )
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(
-                    assistant_id = assistant.as_ref().map(|a| a.id.as_str()).unwrap_or(""),
-                    error = %e,
-                    "skill bindings could not be read; no skills will be offered this turn"
-                );
-                Vec::new()
-            });
-            super::tool_defs::apply_skill_catalog(&mut defs, &available);
+            .await;
+            catalogs.skills = match available {
+                Ok(available) => super::tool_defs::apply_skill_catalog(&mut defs, &available).map_or(
+                    super::catalog_context::Catalog::Empty,
+                    super::catalog_context::Catalog::Block,
+                ),
+                Err(e) => {
+                    tracing::warn!(
+                        assistant_id = assistant.as_ref().map(|a| a.id.as_str()).unwrap_or(""),
+                        error = %e,
+                        "skill bindings could not be read; no skills will be offered this turn"
+                    );
+                    super::tool_defs::apply_skill_catalog(&mut defs, &[]);
+                    super::catalog_context::Catalog::Unread
+                }
+            };
         }
 
         // 5. Populate sub-agent roster when `SubAgentMixin` is mounted.
-        super::tool_defs::apply_sub_agent_catalog(&mut defs, character.sub_agent_catalog());
+        catalogs.sub_agents = super::tool_defs::apply_sub_agent_catalog(&mut defs, character.sub_agent_catalog())
+            .map_or(
+                super::catalog_context::Catalog::Empty,
+                super::catalog_context::Catalog::Block,
+            );
 
         // 6. Drop local tools superseded by provider-side server tools.
         for server_tool in &character.server_tools {
@@ -259,6 +273,7 @@ pub async fn resolve(
         deferred_tools,
         approval_policies,
         review_policy_addenda,
+        catalogs,
     })
 }
 

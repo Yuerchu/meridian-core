@@ -90,20 +90,22 @@ pub(crate) fn collect(
     }
 }
 
-/// Fill in the first stage of skill disclosure: what exists and what each one is
-/// for, carried by `load_skill`'s own description plus an enum on `skill_name`.
+/// The first stage of skill disclosure: what exists and what each one is for,
+/// rendered as the `<available_skills>` block (`catalog_context`).
 ///
-/// The enum is why this matters — without it a model will confidently invent
-/// skill names. With no skills bound the tool is dropped entirely rather than
-/// offered with an empty menu.
-pub(crate) fn apply_skill_catalog(defs: &mut Vec<ToolDefinition>, skills: &[skill::Model]) {
-    let Some(idx) = defs.iter().position(|d| d.name == LOAD_SKILL_TOOL) else {
-        return;
-    };
+/// `load_skill`'s own definition is static. It used to carry this list in its
+/// description and an `enum` on `skill_name`, so installing a skill rewrote a
+/// definition the model had already been sent; the list is a frozen context
+/// row now, and `load_skill` refuses a name it does not know at execute time,
+/// naming the ones it does. With no usable skill the tool is dropped rather
+/// than offered with an empty menu — that is a change in which tools exist,
+/// not in what one of them says.
+pub(crate) fn apply_skill_catalog(defs: &mut Vec<ToolDefinition>, skills: &[skill::Model]) -> Option<String> {
+    let idx = defs.iter().position(|d| d.name == LOAD_SKILL_TOOL)?;
 
     // Names come off disk and so bypassed every Rust-side check; validate here,
-    // at the boundary where they turn into a provider payload. An illegal name
-    // reaching the API fails the whole completion, not just this tool.
+    // at the boundary where they turn into something the model reads. A model
+    // shown an illegal name will call `load_skill` with it.
     let usable: Vec<&skill::Model> = skills
         .iter()
         .filter(|s| is_valid_slug(&s.llm_name))
@@ -112,79 +114,69 @@ pub(crate) fn apply_skill_catalog(defs: &mut Vec<ToolDefinition>, skills: &[skil
 
     if usable.is_empty() {
         defs.remove(idx);
-        return;
+        return None;
     }
 
-    let mut catalog = String::from("\n\nAvailable skills:\n");
-    let mut names: Vec<String> = Vec::new();
+    let mut catalog = String::from(
+        "<available_skills>
+Load one with `load_skill` before acting on a task it covers.
+",
+    );
+    let mut listed: Vec<&str> = Vec::new();
     for s in &usable {
+        if listed.contains(&s.llm_name.as_str()) {
+            continue;
+        }
+        listed.push(&s.llm_name);
         let clashes = usable.iter().filter(|o| o.llm_name == s.llm_name).count();
         if clashes > 1 {
             // Surfaced rather than silently resolved: the model should be able to
             // tell the user why the name is unusable. execute() refuses it too.
-            if !names.contains(&s.llm_name) {
-                catalog.push_str(&format!(
-                    "- {}: [unavailable — {} skills claim this name]\n",
-                    s.llm_name, clashes
-                ));
-            }
+            catalog.push_str(&format!(
+                "- {}: [unavailable — {} skills claim this name]\n",
+                s.llm_name, clashes
+            ));
         } else {
             catalog.push_str(&format!("- {}: {}\n", s.llm_name, s.llm_description));
         }
-        if !names.contains(&s.llm_name) {
-            names.push(s.llm_name.clone());
-        }
     }
-
-    let def = &mut defs[idx];
-    def.description.push_str(catalog.trim_end());
-    if let Some(props) = def.parameters.get_mut("properties").and_then(|p| p.as_object_mut())
-        && let Some(field) = props.get_mut("skill_name").and_then(|f| f.as_object_mut())
-    {
-        field.insert("enum".into(), serde_json::json!(names));
-    }
+    catalog.push_str("</available_skills>");
+    Some(catalog)
 }
 
-/// Decide whether `run_agent` is offered at all, and if so which models it may
-/// name.
-///
-/// Three outcomes, and the middle one is the reason this is not a boolean:
+/// Decide whether `run_agent` is offered at all, and render the models it may
+/// name as the `<sub_agent_models>` block (`catalog_context`).
 ///
 /// * `None` — this runner has no way to run a sub-agent. The tool goes. Left
 ///   in, the model calls it and gets the registry entry's refusal back as a
 ///   tool result, which is the shape of the `enter_plan` leak that reached
 ///   OneBot for a whole release.
 /// * `Some`, empty — delegation works, but no model has been configured well
-///   enough to name. The tool stays and the `model` property is **removed**:
-///   an unconstrained free-text field is worse than none, because a model with
-///   nowhere to look up names will invent them.
-/// * `Some`, populated — the roster goes into the description and the qualified
-///   names become an `enum`, the same shape `load_skill` uses.
-pub(crate) fn apply_sub_agent_catalog(defs: &mut Vec<ToolDefinition>, catalog: Option<&SubAgentCatalog>) {
-    let Some(idx) = defs.iter().position(|d| d.name == RUN_AGENT_TOOL) else {
-        return;
-    };
+///   enough to name. The tool stays with no block: `model` is to be omitted,
+///   and the runner refuses any name it is given.
+/// * `Some`, populated — the roster, prices included, becomes the block.
+///
+/// The definition itself never changes. It used to gain an `enum` and the
+/// roster in its description, or lose its `model` property, so a price change
+/// rewrote a definition the model had already been sent.
+pub(crate) fn apply_sub_agent_catalog(
+    defs: &mut Vec<ToolDefinition>,
+    catalog: Option<&SubAgentCatalog>,
+) -> Option<String> {
+    let idx = defs.iter().position(|d| d.name == RUN_AGENT_TOOL)?;
 
     let Some(catalog) = catalog else {
         defs.remove(idx);
-        return;
-    };
-
-    let def = &mut defs[idx];
-    let Some(props) = def.parameters.get_mut("properties").and_then(|p| p.as_object_mut()) else {
-        return;
+        return None;
     };
 
     if catalog.models.is_empty() {
-        props.remove("model");
-        return;
+        return None;
     }
-
-    let names = catalog.names();
-    if let Some(field) = props.get_mut("model").and_then(|f| f.as_object_mut()) {
-        field.insert("enum".into(), serde_json::json!(names));
-    }
-    def.description.push_str(catalog.describe().trim_end());
+    Some(format!(
+        "<sub_agent_models>\nValues for `run_agent`'s `model`.{}\n</sub_agent_models>",
+        catalog.describe().trim_end()
+    ))
 }
 
 #[cfg(test)]
@@ -281,36 +273,49 @@ mod tests {
     #[test]
     fn a_runner_that_cannot_delegate_is_not_offered_the_tool() {
         let mut defs = run_agent_defs();
-        apply_sub_agent_catalog(&mut defs, None);
+        assert_eq!(apply_sub_agent_catalog(&mut defs, None), None);
         assert_eq!(names_of(&defs), ["read_file"]);
     }
 
-    /// Delegation works but nothing has been configured well enough to name. The
-    /// tool stays — the default still resolves — and the free-text field goes,
-    /// because a model with no list to choose from invents names.
+    /// Whatever the roster holds, the definition the model sees is the
+    /// registry's, byte for byte: a roster change must not rewrite a
+    /// definition that has already been sent.
     #[test]
-    fn an_empty_roster_keeps_the_tool_and_takes_away_the_choice() {
-        let mut defs = run_agent_defs();
-        apply_sub_agent_catalog(&mut defs, Some(&SubAgentCatalog { models: Vec::new() }));
+    fn the_definition_is_the_same_whatever_the_roster() {
+        let pristine = run_agent_defs();
+        for roster in [
+            SubAgentCatalog { models: Vec::new() },
+            catalog(&["cheap"]),
+            catalog(&["cheap", "dear"]),
+        ] {
+            let mut defs = run_agent_defs();
+            apply_sub_agent_catalog(&mut defs, Some(&roster));
+            assert_eq!(defs, pristine);
+        }
+    }
 
+    /// Delegation works but nothing has been configured well enough to name. The
+    /// tool stays — the default still resolves — and there is no list to show.
+    #[test]
+    fn an_empty_roster_keeps_the_tool_and_shows_no_list() {
+        let mut defs = run_agent_defs();
+        let block = apply_sub_agent_catalog(&mut defs, Some(&SubAgentCatalog { models: Vec::new() }));
         assert!(names_of(&defs).contains(&RUN_AGENT_TOOL.to_string()));
-        assert!(
-            model_property(&defs).is_none(),
-            "an unconstrained model field is worse than none"
-        );
+        assert_eq!(block, None);
+        assert!(model_property(&defs).is_some(), "the schema is static");
     }
 
     #[test]
-    fn a_roster_becomes_an_enum_and_a_readable_list() {
+    fn a_roster_becomes_a_readable_block() {
         let mut defs = run_agent_defs();
-        apply_sub_agent_catalog(&mut defs, Some(&catalog(&["cheap", "dear"])));
-
-        let field = model_property(&defs).unwrap();
-        assert_eq!(field.get("enum").unwrap(), &serde_json::json!(["p:cheap", "p:dear"]));
-
-        let description = &defs.iter().find(|d| d.name == RUN_AGENT_TOOL).unwrap().description;
-        assert!(description.contains("p:cheap"), "{description}");
-        assert!(description.contains("64K context"), "{description}");
+        let block = apply_sub_agent_catalog(&mut defs, Some(&catalog(&["cheap", "dear"]))).unwrap();
+        assert!(
+            block.starts_with("<sub_agent_models>") && block.ends_with("</sub_agent_models>"),
+            "{block}"
+        );
+        assert!(block.contains("p:cheap") && block.contains("p:dear"), "{block}");
+        assert!(block.contains("64K context"), "{block}");
+        assert_eq!(model_property(&defs).unwrap().get("enum"), None);
     }
 
     /// The function is only ever handed a whole tool set, and most of them do not
@@ -318,8 +323,8 @@ mod tests {
     #[test]
     fn a_tool_set_without_it_is_left_alone() {
         let mut defs = named(&["read_file"]);
-        apply_sub_agent_catalog(&mut defs, None);
-        apply_sub_agent_catalog(&mut defs, Some(&catalog(&["m"])));
+        assert_eq!(apply_sub_agent_catalog(&mut defs, None), None);
+        assert_eq!(apply_sub_agent_catalog(&mut defs, Some(&catalog(&["m"]))), None);
         assert_eq!(names_of(&defs), ["read_file"]);
     }
 
@@ -487,75 +492,77 @@ mod tests {
         ]
     }
 
-    fn enum_of(defs: &[ToolDefinition]) -> Vec<String> {
-        defs.iter()
-            .find(|d| d.name == LOAD_SKILL_TOOL)
-            .and_then(|d| d.parameters["properties"]["skill_name"].get("enum").cloned())
-            .map(|v| serde_json::from_value(v).unwrap())
-            .unwrap_or_default()
-    }
-
     #[test]
-    fn catalog_lists_skills_and_constrains_the_enum() {
+    fn catalog_lists_skills_and_leaves_the_definition_alone() {
         let mut defs = defs_with_load_skill();
-        apply_skill_catalog(
+        let block = apply_skill_catalog(
             &mut defs,
             &[
                 skill("pdf-tools", "pdf-tools", "Fill PDF forms"),
                 skill("git-helper", "git-helper", "Explain git state"),
             ],
-        );
+        )
+        .unwrap();
 
-        let d = defs.iter().find(|d| d.name == LOAD_SKILL_TOOL).unwrap();
-        assert!(d.description.contains("- pdf-tools: Fill PDF forms"));
-        assert!(d.description.contains("- git-helper: Explain git state"));
-        assert_eq!(enum_of(&defs), vec!["pdf-tools", "git-helper"]);
+        assert!(
+            block.starts_with("<available_skills>") && block.ends_with("</available_skills>"),
+            "{block}"
+        );
+        assert!(block.contains("- pdf-tools: Fill PDF forms\n"), "{block}");
+        assert!(block.contains("- git-helper: Explain git state\n"), "{block}");
+        assert_eq!(defs, defs_with_load_skill(), "the definition is static");
     }
 
     #[test]
     fn tool_is_dropped_when_nothing_is_bound() {
         let mut defs = defs_with_load_skill();
-        apply_skill_catalog(&mut defs, &[]);
+        assert_eq!(apply_skill_catalog(&mut defs, &[]), None);
         assert!(defs.iter().all(|d| d.name != LOAD_SKILL_TOOL));
         assert_eq!(defs.len(), 1, "other tools must survive");
     }
 
     #[test]
-    fn illegal_names_never_reach_the_provider_payload() {
+    fn illegal_names_are_never_shown() {
         let mut defs = defs_with_load_skill();
-        apply_skill_catalog(
+        let block = apply_skill_catalog(
             &mut defs,
             &[
                 skill("good", "good", "Fine"),
-                skill("bad", "Not A Slug", "Would 400 the whole request"),
+                skill("bad", "Not A Slug", "Would be called and refused"),
             ],
-        );
-        assert_eq!(enum_of(&defs), vec!["good"]);
+        )
+        .unwrap();
+        assert!(block.contains("- good: Fine"));
+        assert!(!block.contains("Not A Slug"), "{block}");
     }
 
     #[test]
     fn all_names_illegal_drops_the_tool() {
         let mut defs = defs_with_load_skill();
-        apply_skill_catalog(&mut defs, &[skill("bad", "Has Spaces", "x")]);
+        assert_eq!(apply_skill_catalog(&mut defs, &[skill("bad", "Has Spaces", "x")]), None);
         assert!(defs.iter().all(|d| d.name != LOAD_SKILL_TOOL));
     }
 
     #[test]
     fn clashing_names_are_flagged_and_listed_once() {
         let mut defs = defs_with_load_skill();
-        apply_skill_catalog(
+        let block = apply_skill_catalog(
             &mut defs,
             &[
                 skill("mine-pdf", "pdf", "Mine"),
                 skill("theirs-pdf", "pdf", "Theirs"),
                 skill("solo", "solo", "Alone"),
             ],
-        );
+        )
+        .unwrap();
 
-        let d = defs.iter().find(|d| d.name == LOAD_SKILL_TOOL).unwrap();
-        assert!(d.description.contains("2 skills claim this name"));
-        assert!(!d.description.contains("- pdf: Mine"));
-        assert_eq!(enum_of(&defs), vec!["pdf", "solo"], "clashing name appears once");
+        assert!(
+            block.contains("- pdf: [unavailable — 2 skills claim this name]"),
+            "{block}"
+        );
+        assert!(!block.contains("- pdf: Mine"));
+        assert_eq!(block.matches("- pdf:").count(), 1, "clashing name appears once");
+        assert!(block.contains("- solo: Alone"));
     }
 
     #[test]
@@ -564,8 +571,8 @@ mod tests {
             .map(|i| skill(&format!("s-{i:03}"), &format!("s-{i:03}"), "d"))
             .collect();
         let mut defs = defs_with_load_skill();
-        apply_skill_catalog(&mut defs, &skills);
-        assert_eq!(enum_of(&defs).len(), MAX_AVAILABLE_SKILLS);
+        let block = apply_skill_catalog(&mut defs, &skills).unwrap();
+        assert_eq!(block.matches("\n- ").count(), MAX_AVAILABLE_SKILLS);
     }
 
     #[test]
@@ -575,7 +582,7 @@ mod tests {
             description: "Read a file".into(),
             parameters: serde_json::json!({}),
         }];
-        apply_skill_catalog(&mut defs, &[skill("s", "s", "d")]);
+        assert_eq!(apply_skill_catalog(&mut defs, &[skill("s", "s", "d")]), None);
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].description, "Read a file");
     }
