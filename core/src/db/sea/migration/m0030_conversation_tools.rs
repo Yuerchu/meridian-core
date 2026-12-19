@@ -28,6 +28,7 @@ pub(super) fn objects() -> Vec<Object> {
             .col(integer("epoch").not_null())
             .col(text("projection").not_null())
             .col(text("mode").not_null())
+            .col(text("wire_shape").not_null())
             .col(big_int("initialized_at").not_null())
             .primary_key(&mut key(&["conversation_id", "epoch"]))
             .foreign_key(&mut fk(&["conversation_id"], "conversations", &["id"], Cascade))
@@ -96,8 +97,8 @@ mod tests {
             .await
             .unwrap();
         db.execute_unprepared(
-            "INSERT INTO conversation_tool_sets (conversation_id, epoch, projection, mode, initialized_at) \
-             VALUES ('c1', 1, 'client_gateway', 'work', 1)",
+            "INSERT INTO conversation_tool_sets (conversation_id, epoch, projection, mode, wire_shape, initialized_at) \
+             VALUES ('c1', 1, 'client_gateway', 'work', '', 1)",
         )
         .await
         .unwrap();

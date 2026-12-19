@@ -37,6 +37,11 @@ pub struct Model {
     /// switch changes which tools exist wholesale, so it opens a new epoch
     /// rather than streaming a dozen additions and removals.
     pub mode: String,
+    /// What else shapes the request's tool list besides the declarations:
+    /// the provider-side tools and the native search strategy. A provider web
+    /// search that replaces a declared local one, or a switch from BM25 to
+    /// regex search, changes it and opens a new epoch.
+    pub wire_shape: String,
     pub initialized_at: EpochMs,
 }
 

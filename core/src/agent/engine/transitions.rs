@@ -306,9 +306,15 @@ pub(crate) async fn enter(
         }
     }
 
-    let rebuilt = match store_mode(db, conversation_id, Some(target.id)).await? {
+    // Resolve first, then record: a mode row that moved for a switch the
+    // turn could not make would tell the next turn — or a restart — that the
+    // conversation is in a mode it never entered.
+    let rebuilt = match transitions.rebuild(target).await? {
+        Ok(next) => match store_mode(db, conversation_id, Some(target.id)).await? {
+            Ok(()) => Ok(next),
+            Err(e) => Err(e),
+        },
         Err(e) => Err(e),
-        Ok(()) => transitions.rebuild(target).await?,
     };
     Ok(match rebuilt {
         Ok(next) => {
@@ -693,7 +699,7 @@ mod tests {
     /// must not pretend otherwise, or the turn burns itself on calls to tools it
     /// does not have.
     #[tokio::test]
-    async fn a_switch_that_only_half_happened_does_not_move_the_tool_set() {
+    async fn a_switch_that_could_not_be_resolved_moves_nothing() {
         let pool = crate::db::sea::sea_test_db().await;
         conversation(&pool).await;
         let rebuild = FakeRebuild::refusing();
@@ -723,8 +729,8 @@ mod tests {
         assert!(state.pending.is_none());
         assert_eq!(state.messages[0].content, "you are helpful");
         assert!(emit.0.lock().unwrap().is_empty(), "nothing to tell the window about");
-        // The row did move, which is the whole reason this case exists.
-        assert_eq!(stored_mode(&pool).await.as_deref(), Some(PLAN_MODE));
+        // Nor did the row: a restart reads the mode the loop is really in.
+        assert_ne!(stored_mode(&pool).await.as_deref(), Some(PLAN_MODE));
     }
 
     #[tokio::test]

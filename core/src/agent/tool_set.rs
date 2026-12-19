@@ -53,6 +53,9 @@ pub struct Desired<'a> {
     /// The helpers that projection declares (`search_tools`, `call_tool`),
     /// in order. Declared once, at the end of an epoch's snapshot.
     pub helpers: &'a [ToolDefinition],
+    /// Provider-side tools and native search strategy, canonically rendered
+    /// (`conversation_tool_sets.wire_shape`).
+    pub wire_shape: &'a str,
 }
 
 /// The declared set this turn sends, in declaration order.
@@ -77,6 +80,10 @@ pub struct Reconciled {
     pub notices: Vec<String>,
     /// Where the next row hangs.
     pub cursor: Option<String>,
+    /// The names that may be called: what was asked for and could be
+    /// declared, plus the helpers. A requested tool that could not be
+    /// declared is not here, so it is refused like any other.
+    pub available: HashSet<String>,
     /// A new epoch was opened.
     pub opened: bool,
 }
@@ -106,14 +113,17 @@ fn parse_source(source: &str) -> Result<Option<(i32, ChangeKind, &str)>, String>
         return Ok(None);
     }
     let malformed = || format!("unrecognised tool change source '{source}'");
-    let epoch = parts.next().and_then(|e| e.parse::<i32>().ok()).ok_or_else(malformed)?;
+    let epoch = parts
+        .next()
+        .and_then(|e| e.parse::<i32>().ok().filter(|n| *n >= 1 && n.to_string() == e))
+        .ok_or_else(malformed)?;
     let kind = match parts.next() {
         Some("add") => ChangeKind::Add,
         Some("remove") => ChangeKind::Remove,
         Some("update") => ChangeKind::Update,
         _ => return Err(malformed()),
     };
-    let name = parts.next().filter(|n| !n.is_empty()).ok_or_else(malformed)?;
+    let name = parts.next().filter(|n| is_valid_wire_name(n)).ok_or_else(malformed)?;
     Ok(Some((epoch, kind, name)))
 }
 
@@ -190,6 +200,29 @@ fn fold<'a>(
     Ok(folded)
 }
 
+/// Whether compaction has taken any of this epoch's notices out of what the
+/// model is sent: on the path, before the anchor.
+fn notices_hidden_by_compaction(
+    context: &crate::db::sea::ops::message::ActiveContext,
+    epoch: i32,
+) -> Result<bool, String> {
+    let Some(anchor) = context.anchor_index else {
+        return Ok(false);
+    };
+    for row in &context.path[..anchor] {
+        if row.role != "context" {
+            continue;
+        }
+        if let Some(source) = row.source.as_deref()
+            && let Some((row_epoch, _, _)) = parse_source(source)?
+            && row_epoch == epoch
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The tools of `desired` that can be declared at all, in order, without
 /// duplicates. A name outside the subset every provider accepts was never
 /// going to be callable; it is left out with a warning rather than failing
@@ -253,9 +286,30 @@ pub async fn reconcile(
             ToolProjection::None
         };
         let declared_names: HashSet<&str> = declared.iter().map(|d| d.tool_name.as_str()).collect();
+        let reshaped = wanted.iter().any(|d| {
+            declared
+                .iter()
+                .any(|row| row.tool_name == d.name && row.definition.0.parameters != d.parameters)
+        });
+        let hidden = match &latest {
+            Some(set) => match notices_hidden_by_compaction(&context, set.epoch) {
+                Ok(hidden) => hidden,
+                Err(e) => return Ok(Err(e)),
+            },
+            None => false,
+        };
         let open_new = match &latest {
             None => true,
-            Some(set) if set.mode != desired.mode => true,
+            Some(set) if set.mode != desired.mode || set.wire_shape != desired.wire_shape => true,
+            // Nothing is wanted: send nothing, rather than declarations a
+            // model without tools may refuse outright.
+            Some(_) if wanted.is_empty() && !declared.is_empty() => true,
+            // A schema a caller validates against cannot be changed by a
+            // notice; the whole set is declared again instead.
+            Some(_) if reshaped => true,
+            // Compaction took notices out of what the model sees; declaring
+            // afresh states the current set in the declarations themselves.
+            Some(_) if hidden => true,
             Some(set) if set.projection == ToolProjection::None => {
                 has_deferred || wanted.iter().any(|d| !declared_names.contains(d.name.as_str()))
             }
@@ -283,8 +337,16 @@ pub async fn reconcile(
                     is_deferred: false,
                 }));
             }
-            let (set, written) =
-                ledger::insert_set(tx, conversation_id, projection_for_new, desired.mode, initial, now).await?;
+            let (set, written) = ledger::insert_set(
+                tx,
+                conversation_id,
+                projection_for_new,
+                desired.mode,
+                desired.wire_shape,
+                initial,
+                now,
+            )
+            .await?;
             (set, written)
         } else {
             let set = latest.expect("an existing epoch");
@@ -320,11 +382,15 @@ pub async fn reconcile(
                             let first_time = !row.is_initial.get() && !folded.announced.contains(&def.name);
                             adds.push((def.name.clone(), first_time));
                         }
-                        if &row.definition.0 != *def {
-                            let text = notice(ChangeKind::Update, &def.name, false, Some(def));
-                            if folded.latest_update.get(&def.name).copied() != Some(text.as_str()) {
-                                updates.push(def);
-                            }
+                        // Against what the model was last told: the latest
+                        // update notice, or else the declaration itself.
+                        let text = notice(ChangeKind::Update, &def.name, false, Some(def));
+                        let stale = match folded.latest_update.get(&def.name) {
+                            Some(latest) => *latest != text.as_str(),
+                            None => &row.definition.0 != *def,
+                        };
+                        if stale {
+                            updates.push(def);
                         }
                     }
                 }
@@ -367,6 +433,18 @@ pub async fn reconcile(
         }
 
         let current: HashMap<&str, &ToolDefinition> = wanted.iter().map(|d| (d.name.as_str(), *d)).collect();
+        let declared_now: HashSet<&str> = all_declared.iter().map(|d| d.tool_name.as_str()).collect();
+        let available: HashSet<String> = wanted
+            .iter()
+            .map(|d| d.name.clone())
+            .chain(
+                desired
+                    .helpers
+                    .iter()
+                    .filter(|h| declared_now.contains(h.name.as_str()))
+                    .map(|h| h.name.clone()),
+            )
+            .collect();
         let deferred: HashSet<String> = all_declared
             .iter()
             .filter(|d| d.is_deferred.get())
@@ -387,6 +465,7 @@ pub async fn reconcile(
             },
             notices: notices.into_iter().map(|(_, text)| text).collect(),
             cursor,
+            available,
             opened: open_new,
         }))
     })
@@ -437,6 +516,18 @@ mod tests {
         search: ToolProjection,
     ) -> Result<Reconciled, String> {
         let deferred: HashSet<String> = deferred.iter().map(|n| (*n).to_string()).collect();
+        shaped(db, cursor, defs, &deferred, mode, search, "").await
+    }
+
+    async fn shaped(
+        db: &Db,
+        cursor: &str,
+        defs: &[ToolDefinition],
+        deferred: &HashSet<String>,
+        mode: &str,
+        search: ToolProjection,
+        wire_shape: &str,
+    ) -> Result<Reconciled, String> {
         let helpers = crate::agent::deferred_tools::helpers(search);
         reconcile(
             db,
@@ -445,10 +536,11 @@ mod tests {
             Some(cursor.to_owned()),
             Desired {
                 tool_defs: defs,
-                deferred: &deferred,
+                deferred,
                 mode,
                 search,
                 helpers: &helpers,
+                wire_shape,
             },
         )
         .await
@@ -566,6 +658,126 @@ mod tests {
             .await
             .unwrap();
         assert!(r3.notices.is_empty(), "the latest notice already says this");
+    }
+
+    /// The model is told about the latest definition, not measured against
+    /// the first one: A→B→A says A again, and a second B is said again too.
+    #[tokio::test]
+    async fn updates_follow_what_the_model_was_last_told() {
+        let db = conversation().await;
+        let a = [def("mcp__s__a", "A")];
+        let b = [def("mcp__s__a", "B")];
+        let r1 = turn(&db, "u1", &a, &[], "work", GATEWAY).await.unwrap();
+        let mut cursor = r1.cursor.unwrap();
+        let mut said = Vec::new();
+        for defs in [&b, &a, &b, &b] {
+            let r = turn(&db, &cursor, defs, &[], "work", GATEWAY).await.unwrap();
+            assert!(!r.opened);
+            said.push(r.notices.len());
+            cursor = r.cursor.unwrap();
+        }
+        assert_eq!(said, [1, 1, 1, 0]);
+    }
+
+    /// A changed schema cannot be fixed by a notice: a caller that validates
+    /// arguments reads the declaration. The set is declared again.
+    #[tokio::test]
+    async fn a_changed_schema_opens_a_new_epoch() {
+        let db = conversation().await;
+        let r1 = turn(&db, "u1", &[def("mcp__s__a", "a")], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        let mut changed = def("mcp__s__a", "a");
+        changed.parameters =
+            serde_json::json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]});
+        let r2 = turn(
+            &db,
+            r1.cursor.as_deref().unwrap(),
+            &[changed.clone()],
+            &[],
+            "work",
+            GATEWAY,
+        )
+        .await
+        .unwrap();
+        assert!(r2.opened && r2.notices.is_empty());
+        assert_eq!(r2.frozen.tool_defs, [changed]);
+    }
+
+    /// A provider web search replacing a declared local one, or tools going
+    /// away entirely, must not leave stale declarations on the wire.
+    #[tokio::test]
+    async fn a_new_wire_shape_or_no_tools_at_all_opens_a_new_epoch() {
+        let db = conversation().await;
+        let none = HashSet::new();
+        let defs = [def("read_file", "r"), def("web_search", "w")];
+        let r1 = shaped(&db, "u1", &defs, &none, "work", GATEWAY, "server_tools=[]")
+            .await
+            .unwrap();
+        let r2 = shaped(
+            &db,
+            r1.cursor.as_deref().unwrap(),
+            &defs[..1],
+            &none,
+            "work",
+            GATEWAY,
+            "server_tools=[\"web_search\"]",
+        )
+        .await
+        .unwrap();
+        assert!(r2.opened);
+        assert_eq!(names(&r2.frozen), ["read_file"]);
+        let r3 = shaped(
+            &db,
+            r2.cursor.as_deref().unwrap(),
+            &[],
+            &none,
+            "work",
+            GATEWAY,
+            "server_tools=[\"web_search\"]",
+        )
+        .await
+        .unwrap();
+        assert!(r3.opened && r3.frozen.tool_defs.is_empty());
+    }
+
+    /// Once compaction hides a notice, the model no longer knows what it said;
+    /// the set is declared afresh rather than trusted to a summary.
+    #[tokio::test]
+    async fn notices_hidden_by_compaction_open_a_new_epoch() {
+        let db = conversation().await;
+        let both = [def("read_file", "r"), def("write_file", "w")];
+        let r1 = turn(&db, "u1", &both, &[], "work", GATEWAY).await.unwrap();
+        let r2 = turn(&db, r1.cursor.as_deref().unwrap(), &both[..1], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        let notice_id = r2.cursor.clone().unwrap();
+        crate::db::sea::execute_for_tests(
+            &db,
+            &format!(
+                "INSERT INTO messages (id, conversation_id, role, content, parent_id, created_at) \
+                 VALUES ('u2', 'c1', 'user', 'more', '{notice_id}', 3); \
+                 INSERT INTO messages (id, conversation_id, role, content, is_compact_summary, compact_anchor_id, created_at) \
+                 VALUES ('s1', 'c1', 'assistant', 'summary', 1, 'u2', 4);"
+            ),
+        )
+        .await
+        .unwrap();
+        let r3 = turn(&db, "u2", &both[..1], &[], "work", GATEWAY).await.unwrap();
+        assert!(r3.opened, "the removal notice is behind the anchor");
+        assert_eq!(names(&r3.frozen), ["read_file"]);
+        let r4 = turn(&db, r3.cursor.as_deref().unwrap(), &both[..1], &[], "work", GATEWAY)
+            .await
+            .unwrap();
+        assert!(!r4.opened, "and only once");
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_could_not_be_declared_is_not_available() {
+        let db = conversation().await;
+        let defs = [def("read_file", "r"), def("1bad", "x")];
+        let r = turn(&db, "u1", &defs, &[], "work", GATEWAY).await.unwrap();
+        assert_eq!(r.available, HashSet::from(["read_file".to_owned()]));
     }
 
     #[tokio::test]
@@ -698,6 +910,23 @@ mod tests {
         .await
         .unwrap();
         let _ = r1;
+        crate::db::sea::execute_for_tests(
+            &db,
+            "INSERT INTO messages (id, conversation_id, role, content, source, parent_id, created_at) \
+             VALUES ('x2', 'c1', 'context', 'x', 'tools|0|add|read_file', 'u1', 2), \
+                    ('x3', 'c1', 'context', 'x', 'tools|01|add|read_file', 'u1', 2), \
+                    ('x4', 'c1', 'context', 'x', 'tools|1|remove|read_file|junk', 'u1', 2);",
+        )
+        .await
+        .unwrap();
+        for bad in ["x2", "x3", "x4"] {
+            assert!(
+                turn(&db, bad, &[def("read_file", "r")], &[], "work", GATEWAY)
+                    .await
+                    .is_err(),
+                "{bad}"
+            );
+        }
         assert!(
             turn(&db, "x1", &[def("read_file", "r")], &[], "work", GATEWAY)
                 .await
