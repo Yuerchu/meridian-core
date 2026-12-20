@@ -435,14 +435,6 @@ impl AnthropicMessagesProvider {
                         let value: serde_json::Value = serde_json::from_str(&block.block_json).map_err(|e| {
                             ProviderError::Parse(format!("stored Anthropic block {} is not JSON: {e}", block.position))
                         })?;
-                        if strip_thinking
-                            && matches!(
-                                value.get("type").and_then(|t| t.as_str()),
-                                Some("thinking" | "redacted_thinking")
-                            )
-                        {
-                            continue;
-                        }
                         parsed_blocks.push((block.position, value));
                     }
                     parsed_blocks.sort_by_key(|(pos, _)| *pos);
@@ -482,6 +474,13 @@ impl AnthropicMessagesProvider {
                         } else if let Some(other) = others.pop_front() {
                             content.push(other);
                         }
+                    }
+                    // Stripped only after the merge: the recorded positions
+                    // count the thinking blocks, and dropping them first would
+                    // let a rebuilt call slide into their slots, ahead of the
+                    // server blocks it came after.
+                    if strip_thinking {
+                        content.retain(|block| !Self::is_thinking_block(block));
                     }
                 } else {
                     if !strip_thinking
@@ -602,6 +601,13 @@ impl AnthropicMessagesProvider {
             return serde_json::json!({ "type": "base64", "media_type": media_type, "data": b64 });
         }
         serde_json::json!({ "type": "url", "url": url })
+    }
+
+    fn is_thinking_block(block: &serde_json::Value) -> bool {
+        matches!(
+            block.get("type").and_then(|t| t.as_str()),
+            Some("thinking" | "redacted_thinking")
+        )
     }
 
     /// Anthropic forbids placing `cache_control` directly on `thinking` or
@@ -787,28 +793,19 @@ impl AnthropicMessagesProvider {
         // whole request refers to, so the messages are serialized once to
         // find that out, then again checking each block against it. Stripping
         // only ever removes thinking blocks, which refer to no tool, so the
-        // first pass sees the same references as the second. With no deferred
-        // tool in the request the pass is skipped: every declared tool counts
-        // anyway, and the only other thing references feed — the tools they
-        // name that are no longer declared — can only change together with
-        // `tools` itself, which every digest already covers.
-        let any_deferred = wire_tools
-            .iter()
-            .any(|t| t.get("defer_loading") == Some(&serde_json::Value::Bool(true)));
-        let referenced = if any_deferred {
-            referenced_tool_names(
-                &Self::serialize_messages_marking_user(
-                    messages,
-                    &params.model,
-                    self.provider_id.as_deref(),
-                    use_client_tool_reference,
-                    None,
-                )?
-                .wire_messages,
-            )
-        } else {
-            std::collections::BTreeSet::new()
-        };
+        // first pass sees the same references as the second. It runs even
+        // when no tool is deferred any more: removing the last deferred tool
+        // leaves the references to it dangling, and only the scan names them.
+        let referenced = referenced_tool_names(
+            &Self::serialize_messages_marking_user(
+                messages,
+                &params.model,
+                self.provider_id.as_deref(),
+                use_client_tool_reference,
+                None,
+            )?
+            .wire_messages,
+        );
         let check = DigestCheck {
             system: &system,
             tools: &wire_tools,
@@ -4043,6 +4040,74 @@ mod prefix_digest_tests {
             &replay,
             &[tool("read_file"), tool("mcp_y")],
             &without_x,
+            1
+        ));
+    }
+
+    #[test]
+    fn stripped_thinking_leaves_every_other_block_where_it_was() {
+        let provider = AnthropicMessagesProvider::new("https://api.anthropic.com", "k");
+        let params = ChatParams {
+            anthropic_tool_search_strategy: crate::AnthropicToolSearchStrategy::ServerBm25,
+            ..deferred_params(&["mcp_x"])
+        };
+        let tools = [tool("read_file"), tool("mcp_x")];
+        let first = vec![system_msg("You are helpful."), ChatMessage::user("hi")];
+        let digest = digest_after(&provider, &first, &tools, &params);
+        // Thinking first, then the server search, then the call it enabled,
+        // which is rebuilt from `tool_calls` rather than stored.
+        let mut found = assistant_with_blocks(
+            &[
+                r#"{"type":"thinking","thinking":"plan","signature":"sig-1"}"#,
+                r#"{"type":"server_tool_use","id":"srvtoolu_1","name":"tool_search_tool_bm25","input":{"query":"x"}}"#,
+                r#"{"type":"tool_search_tool_result","tool_use_id":"srvtoolu_1","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"mcp_x"}]}}"#,
+            ],
+            digest,
+        );
+        found.tool_calls = Some(call("toolu_x", "mcp_x"));
+        let replay = vec![
+            system_msg("You are helpful."),
+            ChatMessage::user("hi"),
+            found,
+            ChatMessage::tool_result("toolu_x", "done"),
+        ];
+        let (req, _) = provider
+            .build_request_with_digest(&replay, Some(&tools), &params, true)
+            .unwrap();
+        let types: Vec<String> = body_json(&req)["messages"][1]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap().to_string())
+            .collect();
+        // The first reference to mcp_x strips the thinking before it.
+        assert_eq!(types, ["server_tool_use", "tool_search_tool_result", "tool_use"]);
+    }
+
+    #[test]
+    fn dropping_the_last_deferred_tool_still_sees_the_calls_to_it() {
+        let provider = AnthropicMessagesProvider::new("https://api.anthropic.com", "k");
+        let first = vec![system_msg("You are helpful."), ChatMessage::user("hi")];
+        let digest = digest_after(
+            &provider,
+            &first,
+            &[tool("search_tools"), tool("mcp_x")],
+            &deferred_params(&["mcp_x"]),
+        );
+        let replay = vec![
+            system_msg("You are helpful."),
+            ChatMessage::user("hi"),
+            assistant_with_thinking("claude-opus-5-5", "", Some(call("toolu_x", "mcp_x")), digest),
+            ChatMessage::tool_result("toolu_x", "done"),
+        ];
+        // Client references declare no search tool, so with mcp_x gone the
+        // tool list matches what the block's digest counted; only the call
+        // to an undeclared tool tells them apart.
+        assert!(!kept_thinking(
+            &provider,
+            &replay,
+            &[tool("search_tools")],
+            &deferred_params(&[]),
             1
         ));
     }
