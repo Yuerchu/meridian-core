@@ -56,6 +56,12 @@ pub struct Desired<'a> {
     /// Provider-side tools and native search strategy, canonically rendered
     /// (`conversation_tool_sets.wire_shape`).
     pub wire_shape: &'a str,
+    /// What `search` declares outside the ledger (Responses' client
+    /// `tool_search`), canonically rendered; empty for the others. Part of an
+    /// epoch's stored shape only when that epoch has search, so a conversation
+    /// with nothing deferred does not reopen when it changes - or when the
+    /// model, and with it this, changes back and forth.
+    pub search_shape: &'a str,
 }
 
 /// The declared set this turn sends, in declaration order.
@@ -330,6 +336,10 @@ pub async fn reconcile(
         } else {
             ToolProjection::None
         };
+        let shape_for = |projection: ToolProjection| match projection {
+            ToolProjection::None => desired.wire_shape.to_owned(),
+            _ => format!("{}{}", desired.wire_shape, desired.search_shape),
+        };
         let declared_names: HashSet<&str> = declared.iter().map(|d| d.tool_name.as_str()).collect();
         let reshaped = wanted.iter().any(|d| {
             declared
@@ -345,7 +355,7 @@ pub async fn reconcile(
         };
         let open_new = match &latest {
             None => true,
-            Some(set) if set.mode != desired.mode || set.wire_shape != desired.wire_shape => true,
+            Some(set) if set.mode != desired.mode || set.wire_shape != shape_for(set.projection) => true,
             // Nothing is wanted: send nothing, rather than declarations a
             // model without tools may refuse outright.
             Some(_) if wanted.is_empty() && !declared.is_empty() => true,
@@ -398,7 +408,7 @@ pub async fn reconcile(
                 conversation_id,
                 projection_for_new,
                 desired.mode,
-                desired.wire_shape,
+                &shape_for(projection_for_new),
                 initial,
                 now,
             )
@@ -582,6 +592,34 @@ mod tests {
         shaped(db, cursor, defs, &deferred, mode, search, "").await
     }
 
+    async fn searching(
+        db: &Db,
+        cursor: &str,
+        defs: &[ToolDefinition],
+        deferred: &[&str],
+        search_shape: &str,
+    ) -> Result<Reconciled, String> {
+        let deferred: HashSet<String> = deferred.iter().map(|n| (*n).to_string()).collect();
+        let search = ToolProjection::ResponsesClientSearch;
+        let helpers = crate::agent::deferred_tools::helpers(search);
+        reconcile(
+            db,
+            "c1",
+            "t1",
+            Some(cursor.to_owned()),
+            Desired {
+                tool_defs: defs,
+                deferred: &deferred,
+                mode: "work",
+                search,
+                helpers: &helpers,
+                wire_shape: "",
+                search_shape,
+            },
+        )
+        .await
+    }
+
     async fn shaped(
         db: &Db,
         cursor: &str,
@@ -604,6 +642,7 @@ mod tests {
                 search,
                 helpers: &helpers,
                 wire_shape,
+                search_shape: "",
             },
         )
         .await
@@ -802,6 +841,52 @@ mod tests {
         .await
         .unwrap();
         assert!(r3.opened && r3.frozen.tool_defs.is_empty());
+    }
+
+    /// The search declaration counts only where an epoch searches: changing it
+    /// reopens a search epoch, and leaves one with nothing deferred alone.
+    #[tokio::test]
+    async fn the_search_declaration_moves_only_an_epoch_that_searches() {
+        let db = conversation().await;
+        let eager = [def("read_file", "r")];
+        let r1 = searching(&db, "u1", &eager, &[], ";client_search=v1").await.unwrap();
+        assert_eq!(r1.frozen.projection, ToolProjection::None);
+        let r2 = searching(&db, r1.cursor.as_deref().unwrap(), &eager, &[], ";client_search=v2")
+            .await
+            .unwrap();
+        assert!(!r2.opened, "nothing deferred, nothing declared that the change touches");
+
+        let both = [def("read_file", "r"), def("mcp__s__a", "a")];
+        let r3 = searching(
+            &db,
+            r2.cursor.as_deref().unwrap(),
+            &both,
+            &["mcp__s__a"],
+            ";client_search=v2",
+        )
+        .await
+        .unwrap();
+        assert!(r3.opened && r3.frozen.projection == ToolProjection::ResponsesClientSearch);
+        let r4 = searching(
+            &db,
+            r3.cursor.as_deref().unwrap(),
+            &both,
+            &["mcp__s__a"],
+            ";client_search=v2",
+        )
+        .await
+        .unwrap();
+        assert!(!r4.opened, "the same declaration keeps the epoch");
+        let r5 = searching(
+            &db,
+            r4.cursor.as_deref().unwrap(),
+            &both,
+            &["mcp__s__a"],
+            ";client_search=v3",
+        )
+        .await
+        .unwrap();
+        assert!(r5.opened, "a changed declaration is a new epoch, not a rewrite");
     }
 
     /// Once compaction hides a notice, the model no longer knows what it said;

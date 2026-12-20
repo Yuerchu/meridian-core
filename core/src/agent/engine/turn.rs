@@ -387,14 +387,11 @@ struct DesiredTools<'a> {
 
 /// What, besides the declarations themselves, decides the bytes of `tools`:
 /// a change here opens a new epoch (`agent::tool_set`).
-fn wire_shape(
-    params: &ChatParams,
-    search: crate::db::entity::conversation_tool_set::ToolProjection,
-) -> Result<String, String> {
+fn wire_shape(params: &ChatParams) -> Result<String, String> {
     // The thinking style picks which version of a provider-side tool is
     // declared (Anthropic's web search), so it is part of the shape whenever
     // there is a provider-side tool to version.
-    let mut wire_shape = format!(
+    let wire_shape = format!(
         "server_tools={};search={};native={}",
         serde_json::to_string(&params.server_tools).map_err(|e| e.to_string())?,
         serde_json::to_string(&params.anthropic_tool_search_strategy).map_err(|e| e.to_string())?,
@@ -404,21 +401,25 @@ fn wire_shape(
             format!("{:?}", params.thinking_style)
         },
     );
-    // Responses' client search is declared outside the ledger, so its bytes
-    // are part of the shape; appended only there, so no other epoch's shape
-    // moves.
-    if search == crate::db::entity::conversation_tool_set::ToolProjection::ResponsesClientSearch {
-        let declaration = crate::agent::deferred_tools::client_tool_search();
-        wire_shape.push_str(&format!(
-            ";client_search={}",
-            serde_json::to_string(&serde_json::json!({
-                "description": declaration.description,
-                "parameters": declaration.parameters,
-            }))
-            .map_err(|e| e.to_string())?
-        ));
-    }
     Ok(wire_shape)
+}
+
+/// What `search` declares outside the ledger, for `Desired::search_shape`:
+/// Responses' client `tool_search` is not a `ToolDefinition`, so its bytes
+/// are kept here; the other projections declare nothing of the kind.
+fn search_shape(search: crate::db::entity::conversation_tool_set::ToolProjection) -> Result<String, String> {
+    if search != crate::db::entity::conversation_tool_set::ToolProjection::ResponsesClientSearch {
+        return Ok(String::new());
+    }
+    let declaration = crate::agent::deferred_tools::client_tool_search();
+    Ok(format!(
+        ";client_search={}",
+        serde_json::to_string(&serde_json::json!({
+            "description": declaration.description,
+            "parameters": declaration.parameters,
+        }))
+        .map_err(|e| e.to_string())?
+    ))
 }
 
 /// Reconcile what this turn asks for with what the conversation has declared
@@ -436,7 +437,8 @@ async fn declare_tools(
 ) -> Result<Declared, String> {
     let search = crate::agent::deferred_tools::search_projection(params);
     let helpers = crate::agent::deferred_tools::helpers(search);
-    let wire_shape = wire_shape(params, search)?;
+    let wire_shape = wire_shape(params)?;
+    let search_shape = search_shape(search)?;
     let reconciled = crate::agent::tool_set::reconcile(
         db,
         conversation_id,
@@ -449,6 +451,7 @@ async fn declare_tools(
             search,
             helpers: &helpers,
             wire_shape: &wire_shape,
+            search_shape: &search_shape,
         },
     )
     .await?;
@@ -3925,12 +3928,12 @@ mod tests {
     }
 
     /// Responses' client search is declared outside the ledger, so its bytes
-    /// are in the shape there - and only there, so no other epoch moves.
+    /// are its search shape; the other projections have none, and the base
+    /// shape keeps the bytes it had before.
     #[test]
-    fn the_client_search_declaration_is_part_of_the_responses_wire_shape() {
+    fn the_client_search_declaration_is_the_responses_search_shape() {
         use crate::db::entity::conversation_tool_set::ToolProjection;
-        let params = ChatParams::default();
-        let responses = super::wire_shape(&params, ToolProjection::ResponsesClientSearch).unwrap();
+        let responses = super::search_shape(ToolProjection::ResponsesClientSearch).unwrap();
         let declaration = crate::agent::deferred_tools::client_tool_search();
         assert!(responses.contains(&declaration.description), "{responses}");
         assert!(responses.contains("\"query\""), "{responses}");
@@ -3941,12 +3944,12 @@ mod tests {
             ToolProjection::GeminiServerSearch,
             ToolProjection::ClientGateway,
         ] {
-            assert_eq!(
-                super::wire_shape(&params, other).unwrap(),
-                "server_tools=[];search=\"server_bm25\";native=",
-                "{other:?} keeps the shape it had before client search was in it"
-            );
+            assert_eq!(super::search_shape(other).unwrap(), "", "{other:?}");
         }
+        assert_eq!(
+            super::wire_shape(&ChatParams::default()).unwrap(),
+            "server_tools=[];search=\"server_bm25\";native="
+        );
     }
 
     /// Which version of a provider-side tool goes out depends on the thinking

@@ -242,8 +242,16 @@ impl OpenAIResponsesProvider {
 
         let (instructions, mut input, previous_response_id) = if let Some((anchor_idx, prev_id)) = chain_anchor {
             let instructions = collect_system_instructions(messages);
+            // The calls at and before the anchor are already on the server, and
+            // a search call there is the native item it was answered from (the
+            // sentinel name comes only from one) whatever this request's mode,
+            // so its result is answered natively too.
+            let mut native_calls = sentinel_call_ids(&messages[..=anchor_idx]);
+            if native_tool_search {
+                native_calls.extend(sentinel_call_ids(&messages[anchor_idx + 1..]));
+            }
             let (_, delta_input) =
-                serialize_responses_input_with_tool_search(&messages[anchor_idx + 1..], None, native_tool_search)?;
+                serialize_responses_input_paired(&messages[anchor_idx + 1..], None, native_tool_search, &native_calls)?;
             if delta_input.is_empty() {
                 let (full_instructions, full_input) = serialize_responses_input_with_tool_search(
                     messages,
@@ -773,24 +781,40 @@ fn serialize_responses_input_with_tool_search(
     reasoning_replay: Option<(&str, &str, &str)>,
     native_tool_search: bool,
 ) -> Result<(Option<String>, Vec<serde_json::Value>), ProviderError> {
-    let mut instructions: Option<String> = None;
-    let mut input = Vec::new();
     // The calls that go out as `tool_search_call` (see `tool_call_item`). A
     // search result is answered in the kind its call was sent as, not the kind
     // the current mode would use: a conversation that searched through the
     // `search_tools` gateway and then moved to a native-search model still has
     // a `function_call` there, and a `tool_search_output` would answer nothing.
-    let native_search_calls: std::collections::HashSet<&str> = if native_tool_search {
-        messages
-            .iter()
-            .filter(|m| m.role == "assistant")
-            .flat_map(|m| m.tool_calls.iter().flatten())
-            .filter(|tc| tc.name == crate::TOOL_SEARCH_CALL_SENTINEL)
-            .map(|tc| tc.id.as_str())
-            .collect()
+    let native_calls = if native_tool_search {
+        sentinel_call_ids(messages)
     } else {
         std::collections::HashSet::new()
     };
+    serialize_responses_input_paired(messages, reasoning_replay, native_tool_search, &native_calls)
+}
+
+/// The ids of search calls a native `tool_search_call` produced.
+fn sentinel_call_ids(messages: &[ChatMessage]) -> std::collections::HashSet<String> {
+    messages
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .filter(|tc| tc.name == crate::TOOL_SEARCH_CALL_SENTINEL)
+        .map(|tc| tc.id.clone())
+        .collect()
+}
+
+/// `native_search_calls`: the call ids whose results go back as
+/// `tool_search_output`.
+fn serialize_responses_input_paired(
+    messages: &[ChatMessage],
+    reasoning_replay: Option<(&str, &str, &str)>,
+    native_tool_search: bool,
+    native_search_calls: &std::collections::HashSet<String>,
+) -> Result<(Option<String>, Vec<serde_json::Value>), ProviderError> {
+    let mut instructions: Option<String> = None;
+    let mut input = Vec::new();
 
     for m in messages {
         match m.role.as_str() {
@@ -844,7 +868,7 @@ fn serialize_responses_input_with_tool_search(
                 if let Some(ref call_id) = m.tool_call_id {
                     if m.origin == crate::MessageOrigin::ToolSearchResult {
                         let frozen = crate::decode_tool_search_result(&m.content).map_err(ProviderError::Parse)?;
-                        if native_search_calls.contains(call_id.as_str()) {
+                        if native_search_calls.contains(call_id) {
                             input.push(serde_json::json!({
                                 "type": "tool_search_output",
                                 "call_id": call_id,
@@ -3745,6 +3769,68 @@ mod tests {
         assert_eq!(input.len(), 1, "only the delta after the anchor assistant is sent");
         assert_eq!(input[0]["role"], "user");
         assert_eq!(input[0]["content"][0]["text"], "follow-up question");
+    }
+
+    /// The anchor's search call is on the server as a native item; the delta
+    /// after it carries only the result, which has to answer in that kind -
+    /// even when this request's mode would not use native search.
+    #[test]
+    fn a_search_result_after_the_chain_anchor_answers_the_native_call() {
+        let provider = OpenAIResponsesProvider::new("https://api.openai.com/v1", "k", CodexShape::off())
+            .with_vendor(ResponsesVendor::OpenAi)
+            .with_server_store(true)
+            .with_provider_id(Some("prov-openai".into()));
+        let mut acc = crate::state::ProviderStateAccumulator::default();
+        acc.apply(crate::state::ProviderStateUpdate::ResponsesStoredId {
+            vendor: "openai".into(),
+            protocol: crate::state::RESPONSES_PROTOCOL.into(),
+            model: "gpt-5.6".into(),
+            response_id: "resp_search".into(),
+            provider_id: Some("prov-openai".into()),
+        })
+        .unwrap();
+        let mut searched = ChatMessage::assistant_with_tools(
+            "",
+            None,
+            vec![ToolCall {
+                id: "ts_1".into(),
+                name: crate::TOOL_SEARCH_CALL_SENTINEL.into(),
+                arguments: r#"{"query":"x"}"#.into(),
+            }],
+        );
+        searched.provider_state = acc.finish();
+        let messages = vec![ChatMessage::user("find x"), searched, search_result("ts_1")];
+        let search = crate::ClientToolSearch {
+            description: "Search".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        };
+        for (mode, label) in [
+            (crate::DeferredToolMode::ResponsesClientSearch, "native now"),
+            (crate::DeferredToolMode::None, "native no longer"),
+        ] {
+            let params = ChatParams {
+                model: "gpt-5.6".into(),
+                allow_server_store: true,
+                deferred_tool_mode: mode,
+                deferred_tool_names: vec!["mcp_y".into()],
+                client_tool_search: Some(search.clone()),
+                ..Default::default()
+            };
+            let tools = [ToolDefinition {
+                name: "mcp_y".into(),
+                description: "Y".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            }];
+            let req = provider.build_request(&messages, Some(&tools), &params, true).unwrap();
+            let RequestBody::Json(body) = req.body.unwrap() else {
+                panic!("json body");
+            };
+            assert_eq!(body["previous_response_id"], "resp_search", "{label}");
+            let input = body["input"].as_array().unwrap();
+            assert_eq!(input.len(), 1, "{label}: the anchor itself stays on the server");
+            assert_eq!(input[0]["type"], "tool_search_output", "{label}");
+            assert_eq!(input[0]["call_id"], "ts_1", "{label}");
+        }
     }
 
     #[test]
