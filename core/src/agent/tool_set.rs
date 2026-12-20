@@ -28,10 +28,12 @@
 //! A tool a `tool_reference` on the path still names stays declared, wanted
 //! or not: Anthropic expands every reference from `tools` and refuses the whole
 //! request when one is missing. A fresh epoch carries such a tool over from the
-//! ledger as a deferred declaration nobody may call, announced as gone. Local
-//! search does not find it; Anthropic's server search still can, since it
-//! searches every deferred declaration, and a call is refused like any other
-//! call to a tool that is gone.
+//! ledger as a declaration nobody may call, announced as gone - deferred where
+//! the projection keeps deferred tools on the wire, and otherwise in the
+//! epoch's initial snapshot, in full view, since the gateway takes deferred
+//! tools off it. Local search does not find it; Anthropic's server search
+//! still can, since it searches every deferred declaration, and a call is
+//! refused like any other call to a tool that is gone.
 //!
 //! Everything — declarations and notices — is one write transaction, and the
 //! caller sends nothing until it has committed: a turn that crashes either
@@ -292,8 +294,9 @@ fn notices_hidden_by_compaction(
 /// Only what the Anthropic adapter actually sends as a reference counts: a
 /// client search's frozen result under the client-reference projection (any
 /// other renders it as text), and a server search kept in an assistant row's
-/// blocks when those blocks go back to this model and provider. Elsewhere
-/// nothing refers to anything, and nothing is carried.
+/// blocks when those blocks go back to this model and provider. The second
+/// does not depend on the projection: the adapter replays stored blocks for
+/// their own model and provider whatever the deferred mode is now.
 fn referenced_tools(
     live: &[message_entity::Model],
     desired: &Desired<'_>,
@@ -301,13 +304,6 @@ fn referenced_tools(
     let mut names = BTreeSet::new();
     let mut carried = HashMap::new();
     let client_references = desired.search == ToolProjection::AnthropicClientReference;
-    let anthropic = matches!(
-        desired.search,
-        ToolProjection::AnthropicClientReference | ToolProjection::AnthropicServerSearch
-    );
-    if !anthropic {
-        return Ok((names, carried));
-    }
     for row in live {
         if client_references
             && row.role == "tool"
@@ -332,6 +328,17 @@ fn referenced_tools(
         }
     }
     Ok((names, carried))
+}
+
+/// Whether an epoch under `projection` sends its deferred declarations in
+/// `tools`. The Anthropic projections do, marked `defer_loading`; the gateway
+/// takes them off the wire for `call_tool` to reach, and an epoch without
+/// search has none. A tool kept only for a reference has to be on the wire.
+fn sends_deferred(projection: ToolProjection) -> bool {
+    matches!(
+        projection,
+        ToolProjection::AnthropicClientReference | ToolProjection::AnthropicServerSearch
+    )
 }
 
 /// Declarations for `names`, which the request still refers to but nobody
@@ -453,9 +460,11 @@ pub async fn reconcile(
             .map(String::as_str)
             .filter(|n| !wanted_names.contains(n) && !helper_names.contains(n))
             .collect();
-        // Carried tools are deferred, so an epoch that carries any searches:
-        // under no projection they would be declared eagerly, in full view.
-        let projection_for_new = if has_deferred || !unwanted_references.is_empty() {
+        // Carried tools are deferred where the projection sends deferred
+        // tools, so such an epoch searches; anywhere else they are declared
+        // in the initial snapshot, and searching would add nothing.
+        let projection_for_new = if has_deferred || (!unwanted_references.is_empty() && sends_deferred(desired.search))
+        {
             desired.search
         } else {
             ToolProjection::None
@@ -504,10 +513,12 @@ pub async fn reconcile(
             // Compaction took notices out of what the model sees; declaring
             // afresh states the current set in the declarations themselves.
             Some(_) if hidden => true,
+            // A reference this epoch lacks, where an appended declaration
+            // would be deferred and so never reach the wire: declared afresh,
+            // in the initial snapshot.
+            Some(set) if !undeclared_references.is_empty() && !sends_deferred(set.projection) => true,
             Some(set) if set.projection == ToolProjection::None => {
-                has_deferred
-                    || !undeclared_references.is_empty()
-                    || wanted.iter().any(|d| !declared_names.contains(d.name.as_str()))
+                has_deferred || wanted.iter().any(|d| !declared_names.contains(d.name.as_str()))
             }
             Some(set) => set.projection != desired.search,
         };
@@ -524,6 +535,16 @@ pub async fn reconcile(
                     is_deferred: desired.deferred.contains(&d.name),
                 })
                 .collect();
+            let carried = carried_declarations(tx, conversation_id, &unwanted_references, &from_results).await?;
+            let carried_names: Vec<String> = carried.iter().map(|t| t.wire_name.clone()).collect();
+            let (carried_eagerly, carried_deferred) = match sends_deferred(projection_for_new) {
+                true => (Vec::new(), carried),
+                false => (carried, Vec::new()),
+            };
+            initial.extend(carried_eagerly.into_iter().map(|tool| InitialToolInsert {
+                tool,
+                is_deferred: false,
+            }));
             if projection_for_new != ToolProjection::None {
                 initial.extend(desired.helpers.iter().map(|h| InitialToolInsert {
                     tool: ConversationToolInsert {
@@ -560,16 +581,15 @@ pub async fn reconcile(
                     notice(ChangeKind::Reset, "all", false, None),
                 ));
             }
-            let carried = carried_declarations(tx, conversation_id, &unwanted_references, &from_results).await?;
             let mut written = written;
-            for tool in &carried {
+            for name in &carried_names {
                 notices.push((
-                    source(set.epoch, ChangeKind::Remove, &tool.wire_name),
-                    notice(ChangeKind::Remove, &tool.wire_name, false, None),
+                    source(set.epoch, ChangeKind::Remove, name),
+                    notice(ChangeKind::Remove, name, false, None),
                 ));
             }
-            if !carried.is_empty() {
-                written.extend(ledger::append_tools(tx, conversation_id, set.epoch, carried, now).await?);
+            if !carried_deferred.is_empty() {
+                written.extend(ledger::append_tools(tx, conversation_id, set.epoch, carried_deferred, now).await?);
             }
             (set, written)
         } else {
@@ -636,8 +656,13 @@ pub async fn reconcile(
             // Every unwanted reference this path has not been told is gone -
             // carried just now, or declared here by a sibling branch whose
             // notice this path never saw - is announced once.
+            // Only a name this epoch now declares: one with no definition
+            // anywhere was never declared, and a notice about it would be a
+            // row no later turn can parse.
             for name in &unwanted_references {
-                if !folded.available.contains(*name) && !folded.announced.contains(*name) {
+                let declared_here =
+                    declared.iter().any(|d| d.wire_name == *name) || carried.iter().any(|t| t.wire_name == *name);
+                if declared_here && !folded.available.contains(*name) && !folded.announced.contains(*name) {
                     removes.insert(name, ());
                 }
             }
@@ -1309,6 +1334,169 @@ mod tests {
             !names(&r2.frozen).contains(&"mcp__s__a"),
             "another model's blocks are not sent, so they refer to nothing"
         );
+    }
+
+    /// An assistant row whose stored blocks hold a server search that found
+    /// `tool`, produced by `model`.
+    fn server_hit_row(id: &str, model: &str, tool: &str) -> message_entity::Model {
+        let mut acc = crate::provider::state::ProviderStateAccumulator::default();
+        acc.apply(crate::provider::state::ProviderStateUpdate::AnthropicContentBlock {
+            model: model.into(),
+            position: 0,
+            block_json: serde_json::json!({
+                "type": "tool_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": {
+                    "type": "tool_search_tool_search_result",
+                    "tool_references": [{"type": "tool_reference", "tool_name": tool}],
+                },
+            })
+            .to_string(),
+            provider_id: None,
+            prefix_digest: None,
+        })
+        .unwrap();
+        let mut answer = crate::db::sea::ops::message::new_row(id, "c1", "assistant", "found it", 2);
+        answer.provider_state = Some(acc.finish().unwrap().to_storage_json().unwrap());
+        answer
+    }
+
+    /// The adapter replays a server search's blocks to their own model and
+    /// provider whatever the deferred mode is now. Turned off, the gateway
+    /// takes deferred tools off the wire, so the found tool is declared in
+    /// the initial snapshot instead - in view, never offered.
+    #[tokio::test]
+    async fn a_server_hit_stays_on_the_wire_after_deferred_mode_is_turned_off() {
+        let db = conversation().await;
+        let work = [def("read_file", "r"), def("mcp__s__a", "a")];
+        let r1 = turn(
+            &db,
+            "u1",
+            &work,
+            &["mcp__s__a"],
+            "work",
+            ToolProjection::AnthropicServerSearch,
+        )
+        .await
+        .unwrap();
+        let a1 = append_row(
+            &db,
+            r1.cursor.as_deref().unwrap(),
+            server_hit_row("a1", "claude-opus-5-5", "mcp__s__a"),
+        )
+        .await;
+
+        // Nothing else deferred: no search at all.
+        let plan = [def("read_file", "r")];
+        let r2 = turn(&db, &a1, &plan, &[], "plan", GATEWAY).await.unwrap();
+        assert!(r2.opened);
+        assert_eq!(r2.frozen.projection, ToolProjection::None);
+        assert!(names(&r2.frozen).contains(&"mcp__s__a"), "{:?}", names(&r2.frozen));
+        assert!(
+            !r2.frozen.deferred.contains("mcp__s__a"),
+            "deferred would leave the wire"
+        );
+        assert!(!r2.available.contains("mcp__s__a"));
+        assert!(r2.notices.iter().any(|n| n.contains("mcp__s__a")), "{:?}", r2.notices);
+        let r3 = turn(&db, r2.cursor.as_deref().unwrap(), &plan, &[], "plan", GATEWAY)
+            .await
+            .unwrap();
+        assert!(!r3.opened && r3.notices.is_empty(), "{:?}", r3.notices);
+
+        // Something else deferred: the gateway epoch still declares it in view.
+        let db = conversation().await;
+        let r1 = turn(
+            &db,
+            "u1",
+            &work,
+            &["mcp__s__a"],
+            "work",
+            ToolProjection::AnthropicServerSearch,
+        )
+        .await
+        .unwrap();
+        let a1 = append_row(
+            &db,
+            r1.cursor.as_deref().unwrap(),
+            server_hit_row("a1", "claude-opus-5-5", "mcp__s__a"),
+        )
+        .await;
+        let gateway = [def("read_file", "r"), def("mcp__s__b", "b")];
+        let r2 = turn(&db, &a1, &gateway, &["mcp__s__b"], "work", GATEWAY).await.unwrap();
+        assert_eq!(r2.frozen.projection, GATEWAY);
+        assert!(names(&r2.frozen).contains(&"mcp__s__a"));
+        assert!(!r2.frozen.deferred.contains("mcp__s__a"));
+    }
+
+    /// A gateway epoch opened on a branch that never saw the hit cannot take
+    /// the tool as an appended declaration, which is deferred and so off the
+    /// wire there: the branch that saw it declares afresh.
+    #[tokio::test]
+    async fn a_reference_a_gateway_epoch_lacks_opens_a_fresh_one() {
+        let db = conversation().await;
+        let work = [def("read_file", "r"), def("mcp__s__a", "a")];
+        let r1 = turn(
+            &db,
+            "u1",
+            &work,
+            &["mcp__s__a"],
+            "work",
+            ToolProjection::AnthropicServerSearch,
+        )
+        .await
+        .unwrap();
+        let a1 = append_row(
+            &db,
+            r1.cursor.as_deref().unwrap(),
+            server_hit_row("a1", "claude-opus-5-5", "mcp__s__a"),
+        )
+        .await;
+        let gateway = [def("read_file", "r"), def("mcp__s__b", "b")];
+        let sibling = turn(
+            &db,
+            r1.cursor.as_deref().unwrap(),
+            &gateway,
+            &["mcp__s__b"],
+            "work",
+            GATEWAY,
+        )
+        .await
+        .unwrap();
+        assert!(sibling.opened && !names(&sibling.frozen).contains(&"mcp__s__a"));
+        let r3 = turn(&db, &a1, &gateway, &["mcp__s__b"], "work", GATEWAY).await.unwrap();
+        assert!(r3.opened, "an appended declaration would be deferred, off the wire");
+        assert!(names(&r3.frozen).contains(&"mcp__s__a"));
+        assert!(!r3.frozen.deferred.contains("mcp__s__a"));
+    }
+
+    /// A name a search result gives that nothing ever declared - not even a
+    /// name any provider accepts - is not announced: no definition means no
+    /// declaration, and a notice under a malformed name would stop every
+    /// later turn from reading the path.
+    #[tokio::test]
+    async fn a_reference_nothing_declared_is_not_announced() {
+        let db = conversation().await;
+        let search = ToolProjection::AnthropicServerSearch;
+        let work = [def("read_file", "r"), def("mcp__s__a", "a")];
+        let r1 = turn(&db, "u1", &work, &["mcp__s__a"], "work", search).await.unwrap();
+        let a1 = append_row(
+            &db,
+            r1.cursor.as_deref().unwrap(),
+            server_hit_row("a1", "claude-opus-5-5", "not a tool name!"),
+        )
+        .await;
+        let r2 = turn(&db, &a1, &work, &["mcp__s__a"], "work", search).await.unwrap();
+        assert!(!r2.opened && r2.notices.is_empty(), "{:?}", r2.notices);
+        turn(
+            &db,
+            r2.cursor.as_deref().unwrap(),
+            &work,
+            &["mcp__s__a"],
+            "work",
+            search,
+        )
+        .await
+        .expect("the path still reads");
     }
 
     /// Two branches share the hit. One opens the new epoch and carries the

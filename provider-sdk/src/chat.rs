@@ -206,6 +206,18 @@ impl AnthropicToolSearchStrategy {
             other => Err(format!("unknown anthropic tool search strategy `{other}`")),
         }
     }
+
+    /// The strategy a request to `base_url` for `model` actually uses.
+    /// DeepSeek's Anthropic endpoint has no server-side tool search, so it
+    /// gets client references whatever was configured. Decided once, where a
+    /// turn's parameters are resolved: the adapter and the tool ledger both
+    /// read the result, and two copies of the test disagreed on an aliased
+    /// model behind a DeepSeek URL.
+    pub fn effective(self, base_url: &str, model: &str) -> Self {
+        let deepseek =
+            base_url.to_ascii_lowercase().contains("deepseek") || model.to_ascii_lowercase().starts_with("deepseek");
+        if deepseek { Self::ClientToolReference } else { self }
+    }
 }
 
 /// Frozen snapshot of a client-executed tool search persisted in history.
