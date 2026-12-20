@@ -151,16 +151,23 @@ pub(crate) async fn consume_stream(
                         }
                     }
                     Ok(Some(Ok(provider::StreamEvent::ToolSearchCall {
+                        index,
                         id: _,
                         ref call_id,
                         ref arguments,
                     }))) => {
+                        if index >= 256 {
+                            return Err(format!("tool call index {index} out of range"));
+                        }
                         mark_first_token(&mut first_token_at);
-                        tool_acc.push((
+                        while tool_acc.len() <= index {
+                            tool_acc.push((String::new(), String::new(), String::new()));
+                        }
+                        tool_acc[index] = (
                             call_id.clone(),
                             provider::TOOL_SEARCH_CALL_SENTINEL.to_string(),
                             arguments.clone(),
-                        ));
+                        );
                     }
                     Ok(Some(Ok(provider::StreamEvent::ServerToolCall(ref call)))) => {
                         // Announced, never dispatched: the upstream has already
@@ -448,6 +455,40 @@ mod tests {
 
         assert!(!r.ran_to_completion, "stopped is not finished");
         assert_eq!(r.timing, StreamTiming::default(), "nothing arrived");
+    }
+
+    /// A search call and a function call share one list of slots: the search
+    /// lands where its index says, not wherever the list happens to end.
+    #[tokio::test]
+    async fn a_search_call_keeps_its_slot_beside_a_function_call() {
+        let cancel = CancellationToken::new();
+        let r = consume(
+            events(vec![
+                StreamEvent::ToolCallStart {
+                    index: 1,
+                    id: "call_f".into(),
+                    name: "read_file".into(),
+                },
+                StreamEvent::ToolCallDone {
+                    index: 1,
+                    arguments: "{}".into(),
+                },
+                // Finished after the function call started, numbered before it.
+                StreamEvent::ToolSearchCall {
+                    index: 0,
+                    id: "item_1".into(),
+                    call_id: "call_ts".into(),
+                    arguments: r#"{"query":"x"}"#.into(),
+                },
+            ]),
+            &cancel,
+            None,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<&str> = r.tool_calls.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["call_ts", "call_f"]);
+        assert_eq!(r.tool_calls[0].name, provider::TOOL_SEARCH_CALL_SENTINEL);
     }
 
     /// A provider that answers 200 and then refuses over SSE processed nothing.

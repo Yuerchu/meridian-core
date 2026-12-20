@@ -319,23 +319,7 @@ pub(crate) fn replay_assistant_turn_with_search(
     }
     if let Some(ref tool_calls) = m.tool_calls {
         for tc in tool_calls {
-            if tc.name == crate::TOOL_SEARCH_CALL_SENTINEL && native_tool_search {
-                let arguments: serde_json::Value = serde_json::from_str(&tc.arguments)
-                    .map_err(|e| ProviderError::Parse(format!("invalid tool_search_call arguments JSON: {e}")))?;
-                others.push_back(serde_json::json!({
-                    "type": "tool_search_call",
-                    "call_id": tc.id,
-                    "execution": "client",
-                    "arguments": arguments,
-                }));
-            } else {
-                others.push_back(serde_json::json!({
-                    "type": "function_call",
-                    "name": crate::wire_tool_call_name(&tc.name),
-                    "arguments": tc.arguments,
-                    "call_id": tc.id,
-                }));
-            }
+            others.push_back(crate::openai_responses::tool_call_item(tc, native_tool_search)?);
         }
     }
 
@@ -505,6 +489,7 @@ async fn fold_stream(mut stream: ChatStream) -> Result<AgentResponse, ProviderEr
                 }
             }
             StreamEvent::ToolSearchCall {
+                index: _,
                 id: _,
                 call_id,
                 arguments,
