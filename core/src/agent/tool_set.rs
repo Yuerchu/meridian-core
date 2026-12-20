@@ -310,13 +310,15 @@ fn referenced_tools(
     let mut carried = HashMap::new();
     let client_references = desired.search == ToolProjection::AnthropicClientReference;
     for row in live {
-        if client_references
-            && row.role == "tool"
-            && row.schema_version == crate::agent::deferred_tools::TOOL_SEARCH_RESULT_SCHEMA_VERSION
-        {
+        if row.role == "tool" && row.schema_version == crate::agent::deferred_tools::TOOL_SEARCH_RESULT_SCHEMA_VERSION {
             let frozen = crate::provider::decode_tool_search_result(&row.content)
                 .map_err(|e| format!("tool message {}: {e}", row.id))?;
-            names.extend(frozen.tool_names);
+            // Rendered as text, a result refers to nothing; its definitions
+            // still answer a server reference the ledger has none for (a
+            // conversation older than the ledger).
+            if client_references {
+                names.extend(frozen.tool_names);
+            }
             for tool in frozen.tools {
                 carried.entry(tool.name.clone()).or_insert(tool);
             }
@@ -1592,6 +1594,26 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(names(&r2.frozen), ["read_file"]);
+    }
+
+    /// A client result rendered as text refers to nothing, but the definition
+    /// it froze is still the one a server reference can be declared with when
+    /// the ledger never held the tool (a conversation older than the ledger).
+    #[tokio::test]
+    async fn a_text_result_still_supplies_the_definition_a_server_reference_needs() {
+        let db = conversation().await;
+        let search = ToolProjection::AnthropicServerSearch;
+        let r1 = turn(&db, "u1", &[def("read_file", "r")], &[], "work", search)
+            .await
+            .unwrap();
+        let mcp = def("mcp__s__a", "a");
+        let found = append_row(&db, r1.cursor.as_deref().unwrap(), search_result_row("found", &mcp)).await;
+        let a1 = append_row(&db, &found, server_hit_row("a1", "claude-opus-5-5", "mcp__s__a")).await;
+        let r2 = turn(&db, &a1, &[def("read_file", "r")], &[], "work", search)
+            .await
+            .unwrap();
+        assert!(names(&r2.frozen).contains(&"mcp__s__a"), "{:?}", names(&r2.frozen));
+        assert!(on_the_wire(&r2.frozen).iter().any(|n| n == "mcp__s__a"));
     }
 
     /// A reference with no definition anywhere cannot be declared, so it does
