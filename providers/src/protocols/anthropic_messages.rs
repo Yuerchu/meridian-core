@@ -77,16 +77,16 @@ fn write_canonical_json_without_cache_control(out: &mut Vec<u8>, value: &serde_j
 
 /// Canonical SHA-256 hex digest of an Anthropic Messages API request prefix
 /// (`system` + `tools` + preceding `messages`), excluding `cache_control`.
-fn canonical_prefix_digest(
+fn canonical_prefix_digest<'a>(
     system: &str,
-    wire_tools: &[serde_json::Value],
+    wire_tools: impl IntoIterator<Item = &'a serde_json::Value>,
     wire_messages: &[serde_json::Value],
 ) -> String {
     let mut buf = Vec::with_capacity(512);
     buf.extend_from_slice(b"{\"system\":");
     write_canonical_json_without_cache_control(&mut buf, &serde_json::Value::String(system.to_string()));
     buf.extend_from_slice(b",\"tools\":[");
-    for (i, tool) in wire_tools.iter().enumerate() {
+    for (i, tool) in wire_tools.into_iter().enumerate() {
         if i > 0 {
             buf.push(b',');
         }
@@ -108,6 +108,107 @@ fn canonical_prefix_digest(
         let _ = write!(&mut hex, "{byte:02x}");
     }
     hex
+}
+
+/// What a stored digest was computed over, read from the value itself.
+///
+/// A bare hex string is the first scheme, over every tool in `tools`. `v2:`
+/// leaves out the deferred tools nothing in the request refers to: Anthropic's
+/// prefix check does not count "a tool with `defer_loading: true` that nothing
+/// has referred to", so appending one is not a change, and the first scheme
+/// stripped every earlier thinking block whenever one was appended.
+const PREFIX_DIGEST_V2: &str = "v2:";
+
+enum StoredDigest<'a> {
+    AllTools(&'a str),
+    ReferencedDeferred(&'a str),
+}
+
+fn parse_stored_digest(stored: &str) -> Result<StoredDigest<'_>, ProviderError> {
+    let is_hex = |s: &str| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if let Some(hex) = stored.strip_prefix(PREFIX_DIGEST_V2)
+        && is_hex(hex)
+    {
+        return Ok(StoredDigest::ReferencedDeferred(hex));
+    }
+    if is_hex(stored) {
+        return Ok(StoredDigest::AllTools(stored));
+    }
+    Err(ProviderError::Parse(format!(
+        "stored Anthropic prefix digest has an unknown scheme ({} chars)",
+        stored.len()
+    )))
+}
+
+/// Every tool name the wire messages refer to: a `tool_reference` anywhere in
+/// them (a server search result, or a client search result sent as
+/// references) and every `tool_use`. Text that merely names a tool is not a
+/// reference.
+///
+/// Taken over the whole request, not the prefix of each block. The API's
+/// documentation does not say which of the two it uses, and the request is the
+/// side that can only strip more thinking than needed, never send a block the
+/// API refuses: a reference that appears after a block puts the tool into that
+/// block's digest, which then no longer matches. Judgment experiment E3 (1.2
+/// plan) settles it; until then this costs earlier thinking once, the first
+/// time a tool appended after it is found and used.
+fn referenced_tool_names(wire_messages: &[serde_json::Value]) -> std::collections::BTreeSet<String> {
+    fn walk(value: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
+        match value {
+            serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, out)),
+            serde_json::Value::Object(map) => {
+                let named = match map.get("type").and_then(|t| t.as_str()) {
+                    Some("tool_reference") => map.get("tool_name"),
+                    Some("tool_use") => map.get("name"),
+                    _ => None,
+                };
+                if let Some(name) = named.and_then(|n| n.as_str()) {
+                    out.insert(name.to_string());
+                }
+                map.values().for_each(|v| walk(v, out));
+            }
+            _ => {}
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    wire_messages.iter().for_each(|m| walk(m, &mut out));
+    out
+}
+
+/// The inputs a thinking block's stored digest is checked against.
+struct DigestCheck<'a> {
+    system: &'a str,
+    tools: &'a [serde_json::Value],
+    referenced: std::collections::BTreeSet<String>,
+}
+
+impl DigestCheck<'_> {
+    fn counted_tools(&self) -> impl Iterator<Item = &serde_json::Value> {
+        self.tools.iter().filter(|t| {
+            t.get("defer_loading") != Some(&serde_json::Value::Bool(true))
+                || t.get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|n| self.referenced.contains(n))
+        })
+    }
+
+    /// The digest to store for a block produced after `messages`.
+    fn current(&self, messages: &[serde_json::Value]) -> String {
+        format!(
+            "{PREFIX_DIGEST_V2}{}",
+            canonical_prefix_digest(self.system, self.counted_tools(), messages)
+        )
+    }
+
+    /// Whether `stored` still describes `messages`, under its own scheme.
+    fn matches(&self, stored: &str, messages: &[serde_json::Value]) -> Result<bool, ProviderError> {
+        Ok(match parse_stored_digest(stored)? {
+            StoredDigest::AllTools(hex) => canonical_prefix_digest(self.system, self.tools, messages) == hex,
+            StoredDigest::ReferencedDeferred(hex) => {
+                canonical_prefix_digest(self.system, self.counted_tools(), messages) == hex
+            }
+        })
+    }
 }
 
 struct SerializedAnthropicMessages {
@@ -143,7 +244,7 @@ impl AnthropicMessagesProvider {
 
     #[cfg(test)]
     fn serialize_messages(messages: &[ChatMessage], model: &str) -> Result<Vec<serde_json::Value>, ProviderError> {
-        Self::serialize_messages_marking_user(messages, model, None, false, "", &[]).map(|s| s.wire_messages)
+        Self::serialize_messages_marking_user(messages, model, None, false, None).map(|s| s.wire_messages)
     }
 
     /// The wire messages, the index of the last persisted user message
@@ -152,18 +253,18 @@ impl AnthropicMessagesProvider {
     /// breakpoint may land there.
     ///
     /// Also validates Anthropic's GA Preserved Thinking prefix binding when an
-    /// assistant row carries a recorded `prefix_digest`: if the canonical
-    /// `system` + `tools` + preceding `wire_messages` digest mismatches (or an
-    /// earlier turn in the chain already broke), only `thinking` /
-    /// `redacted_thinking` blocks are stripped from that turn and subsequent
-    /// turns while `text` and `tool_use` blocks are preserved.
+    /// assistant row carries a recorded `prefix_digest` and `check` is given:
+    /// if the digest of `system` + `tools` + preceding `wire_messages` under
+    /// the stored digest's own scheme mismatches (or an earlier turn in the
+    /// chain already broke), only `thinking` / `redacted_thinking` blocks are
+    /// stripped from that turn and subsequent turns while `text` and
+    /// `tool_use` blocks are preserved.
     fn serialize_messages_marking_user(
         messages: &[ChatMessage],
         model: &str,
         provider_id: Option<&str>,
         use_client_tool_reference: bool,
-        system: &str,
-        canonical_tools: &[serde_json::Value],
+        check: Option<&DigestCheck<'_>>,
     ) -> Result<SerializedAnthropicMessages, ProviderError> {
         let mut out: Vec<serde_json::Value> = Vec::new();
         let mut tail_cacheable: Vec<bool> = Vec::new();
@@ -251,13 +352,13 @@ impl AnthropicMessagesProvider {
                 let mut strip_thinking = thinking_chain_broken;
                 if has_thinking
                     && !strip_thinking
+                    && let Some(check) = check
                     && let Some(stored_digest) = m
                         .provider_state
                         .as_ref()
                         .and_then(|s| s.anthropic_prefix_digest(model, provider_id))
                 {
-                    let current_digest = canonical_prefix_digest(system, canonical_tools, &out);
-                    if stored_digest != current_digest {
+                    if !check.matches(stored_digest, &out)? {
                         strip_thinking = true;
                         thinking_chain_broken = true;
                         tracing::warn!(
@@ -639,6 +740,26 @@ impl AnthropicMessagesProvider {
             }));
         }
 
+        // Two passes. Which deferred tools a digest counts depends on what the
+        // whole request refers to, so the messages are serialized once to
+        // find that out, then again checking each block against it. Stripping
+        // only ever removes thinking blocks, which refer to no tool, so the
+        // first pass sees the same references as the second.
+        let referenced = referenced_tool_names(
+            &Self::serialize_messages_marking_user(
+                messages,
+                &params.model,
+                self.provider_id.as_deref(),
+                use_client_tool_reference,
+                None,
+            )?
+            .wire_messages,
+        );
+        let check = DigestCheck {
+            system: &system,
+            tools: &wire_tools,
+            referenced,
+        };
         let SerializedAnthropicMessages {
             mut wire_messages,
             last_user,
@@ -648,10 +769,9 @@ impl AnthropicMessagesProvider {
             &params.model,
             self.provider_id.as_deref(),
             use_client_tool_reference,
-            &system,
-            &wire_tools,
+            Some(&check),
         )?;
-        let request_prefix_digest = canonical_prefix_digest(&system, &wire_tools, &wire_messages);
+        let request_prefix_digest = check.current(&wire_messages);
 
         if let Some(i) = last_user {
             Self::mark_block_cacheable(&mut wire_messages[i], params.cache_ttl);
@@ -3060,8 +3180,7 @@ mod tests {
             "claude-opus-5",
             Some("prov-anth"),
             false,
-            "",
-            &[],
+            None,
         )
         .unwrap()
         .wire_messages;
@@ -3104,8 +3223,7 @@ mod tests {
             "claude-opus-5",
             Some("prov-a"),
             false,
-            "",
-            &[],
+            None,
         )
         .unwrap()
         .wire_messages;
@@ -3117,8 +3235,7 @@ mod tests {
             "claude-opus-5",
             Some("prov-b"),
             false,
-            "",
-            &[],
+            None,
         )
         .unwrap()
         .wire_messages;
@@ -3130,16 +3247,10 @@ mod tests {
             "claude-opus-5",
             &[(0, r#"{"type":"thinking","thinking":"hm","signature":"sig"}"#)],
         ));
-        let replayed_legacy = AnthropicProvider::serialize_messages_marking_user(
-            &[legacy],
-            "claude-opus-5",
-            Some("prov-b"),
-            false,
-            "",
-            &[],
-        )
-        .unwrap()
-        .wire_messages;
+        let replayed_legacy =
+            AnthropicProvider::serialize_messages_marking_user(&[legacy], "claude-opus-5", Some("prov-b"), false, None)
+                .unwrap()
+                .wire_messages;
         assert_eq!(replayed_legacy[0]["content"][0]["type"], "thinking");
     }
 }
@@ -3558,5 +3669,179 @@ mod prefix_digest_tests {
             body.get("output_config").is_none(),
             "output_config.effort must not be sent alongside thinking: disabled: {body}"
         );
+    }
+
+    /// Client tool references add no search tool to `tools`, so the only
+    /// difference between two requests is the deferred declarations.
+    fn deferred_params(deferred: &[&str]) -> ChatParams {
+        ChatParams {
+            deferred_tool_mode: crate::DeferredToolMode::AnthropicDeferred,
+            anthropic_tool_search_strategy: crate::AnthropicToolSearchStrategy::ClientToolReference,
+            deferred_tool_names: deferred.iter().map(|s| s.to_string()).collect(),
+            ..params_for("claude-opus-5-5", None)
+        }
+    }
+
+    fn digest_after(
+        provider: &AnthropicMessagesProvider,
+        msgs: &[ChatMessage],
+        tools: &[ToolDefinition],
+        params: &ChatParams,
+    ) -> String {
+        provider
+            .build_request_with_digest(msgs, Some(tools), params, true)
+            .unwrap()
+            .1
+    }
+
+    /// Whether the assistant message at `index` went out with its thinking.
+    fn kept_thinking(
+        provider: &AnthropicMessagesProvider,
+        msgs: &[ChatMessage],
+        tools: &[ToolDefinition],
+        params: &ChatParams,
+        index: usize,
+    ) -> bool {
+        let (req, _) = provider
+            .build_request_with_digest(msgs, Some(tools), params, true)
+            .unwrap();
+        body_json(&req)["messages"][index]["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "thinking"))
+    }
+
+    fn call(id: &str, name: &str) -> Vec<ToolCall> {
+        vec![ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: "{}".into(),
+        }]
+    }
+
+    #[test]
+    fn an_appended_deferred_tool_nothing_refers_to_keeps_earlier_thinking() {
+        let provider = AnthropicMessagesProvider::new("https://api.anthropic.com", "k");
+        let first = vec![system_msg("You are helpful."), ChatMessage::user("hi")];
+        let digest = digest_after(&provider, &first, &[tool("read_file")], &deferred_params(&[]));
+        assert!(digest.starts_with("v2:"), "new digests name their scheme: {digest}");
+
+        let replay = vec![
+            system_msg("You are helpful."),
+            ChatMessage::user("hi"),
+            assistant_with_thinking("claude-opus-5-5", "hello!", None, digest),
+            ChatMessage::user("next"),
+        ];
+        assert!(kept_thinking(
+            &provider,
+            &replay,
+            &[tool("read_file"), tool("mcp_late")],
+            &deferred_params(&["mcp_late"]),
+            1,
+        ));
+    }
+
+    #[test]
+    fn a_changed_deferred_tool_that_was_referred_to_strips_thinking() {
+        let provider = AnthropicMessagesProvider::new("https://api.anthropic.com", "k");
+        let params = deferred_params(&["mcp_a"]);
+        let before = vec![
+            system_msg("You are helpful."),
+            ChatMessage::user("hi"),
+            ChatMessage::assistant_with_tools("", None, call("toolu_1", "mcp_a")),
+            ChatMessage::tool_result("toolu_1", "done"),
+        ];
+        let digest = digest_after(&provider, &before, &[tool("read_file"), tool("mcp_a")], &params);
+
+        let mut replay = before;
+        replay.push(assistant_with_thinking("claude-opus-5-5", "ok", None, digest));
+        replay.push(ChatMessage::user("next"));
+        let index = 3; // user, assistant call, tool result, then the block
+        assert!(kept_thinking(
+            &provider,
+            &replay,
+            &[tool("read_file"), tool("mcp_a")],
+            &params,
+            index
+        ));
+        let mut changed = tool("mcp_a");
+        changed.description = "Run mcp_a, reworded".into();
+        assert!(
+            !kept_thinking(&provider, &replay, &[tool("read_file"), changed], &params, index),
+            "a referred-to deferred tool is part of the prefix"
+        );
+    }
+
+    #[test]
+    fn a_reference_anywhere_in_the_request_counts_for_every_block() {
+        // Conservative until judgment experiment E3: a tool appended after a
+        // block and then used puts that block's thinking out of date.
+        let provider = AnthropicMessagesProvider::new("https://api.anthropic.com", "k");
+        let first = vec![system_msg("You are helpful."), ChatMessage::user("hi")];
+        let digest = digest_after(&provider, &first, &[tool("read_file")], &deferred_params(&[]));
+
+        let replay = vec![
+            system_msg("You are helpful."),
+            ChatMessage::user("hi"),
+            assistant_with_thinking("claude-opus-5-5", "hello!", None, digest),
+            ChatMessage::user("use the new tool"),
+            ChatMessage::assistant_with_tools("", None, call("toolu_2", "mcp_late")),
+            ChatMessage::tool_result("toolu_2", "done"),
+        ];
+        assert!(!kept_thinking(
+            &provider,
+            &replay,
+            &[tool("read_file"), tool("mcp_late")],
+            &deferred_params(&["mcp_late"]),
+            1,
+        ));
+    }
+
+    #[test]
+    fn a_bare_digest_is_checked_against_every_tool() {
+        let provider = AnthropicMessagesProvider::new("https://api.anthropic.com", "k");
+        let first = vec![system_msg("You are helpful."), ChatMessage::user("hi")];
+        let v2 = digest_after(&provider, &first, &[tool("read_file")], &deferred_params(&[]));
+        // With no deferred tools the two schemes hash the same bytes.
+        let legacy = v2.strip_prefix("v2:").unwrap().to_string();
+        let replay = |digest: String| {
+            vec![
+                system_msg("You are helpful."),
+                ChatMessage::user("hi"),
+                assistant_with_thinking("claude-opus-5-5", "hello!", None, digest),
+                ChatMessage::user("next"),
+            ]
+        };
+        assert!(kept_thinking(
+            &provider,
+            &replay(legacy.clone()),
+            &[tool("read_file")],
+            &deferred_params(&[]),
+            1
+        ));
+        assert!(
+            !kept_thinking(
+                &provider,
+                &replay(legacy),
+                &[tool("read_file"), tool("mcp_late")],
+                &deferred_params(&["mcp_late"]),
+                1,
+            ),
+            "a digest stored before v2 counted every tool, so an appended one changes it"
+        );
+    }
+
+    #[test]
+    fn a_digest_of_an_unknown_scheme_is_an_error() {
+        let provider = AnthropicMessagesProvider::new("https://api.anthropic.com", "k");
+        let replay = vec![
+            system_msg("You are helpful."),
+            ChatMessage::user("hi"),
+            assistant_with_thinking("claude-opus-5-5", "hello!", None, format!("v3:{}", "0".repeat(64))),
+            ChatMessage::user("next"),
+        ];
+        let err = provider
+            .build_request_with_digest(&replay, Some(&[tool("read_file")]), &deferred_params(&[]), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown scheme"), "{err}");
     }
 }
