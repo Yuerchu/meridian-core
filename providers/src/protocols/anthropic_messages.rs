@@ -613,12 +613,7 @@ impl AnthropicMessagesProvider {
     /// Anthropic forbids placing `cache_control` directly on `thinking` or
     /// `redacted_thinking` blocks (400 validation error).
     fn is_cacheable_block(block: &serde_json::Value) -> bool {
-        block.as_object().is_some_and(|obj| {
-            !matches!(
-                obj.get("type").and_then(|t| t.as_str()),
-                Some("thinking" | "redacted_thinking")
-            )
-        })
+        block.is_object() && !Self::is_thinking_block(block)
     }
 
     /// Put a breakpoint on the last cacheable persisted/tool-result block of
