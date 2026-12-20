@@ -378,19 +378,20 @@ impl OpenAIResponsesProvider {
                 );
             }
             if omit_deferred {
-                let mut search_tool = serde_json::json!({
+                // Both fields are required for client execution, and both are
+                // core's to choose: they are frozen with the conversation's
+                // tools, so a guess here would be a declaration nobody froze.
+                let search = params.client_tool_search.as_ref().ok_or_else(|| {
+                    ProviderError::InvalidRequest(
+                        "client tool search was enabled without its declaration (description and parameters)".into(),
+                    )
+                })?;
+                wire_tools.push(serde_json::json!({
                     "type": "tool_search",
                     "execution": "client",
-                });
-                if let Some(desc) = params
-                    .client_tool_search_description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    search_tool["description"] = serde_json::json!(desc);
-                }
-                wire_tools.push(search_tool);
+                    "description": search.description,
+                    "parameters": search.parameters,
+                }));
             }
             if !wire_tools.is_empty() {
                 body["tools"] = serde_json::Value::Array(wire_tools);
@@ -550,6 +551,13 @@ fn wire_function(tool: &ToolDefinition) -> serde_json::Value {
         "parameters": tool.parameters,
         "strict": false,
     })
+}
+
+/// A deferred tool as a client `tool_search_output` hands it over.
+fn loaded_function(tool: &ToolDefinition) -> serde_json::Value {
+    let mut function = wire_function(tool);
+    function["defer_loading"] = serde_json::Value::Bool(true);
+    function
 }
 
 /// A deterministic id for a prefix item, in Codex's `{prefix}_{uuid}` form.
@@ -788,10 +796,16 @@ fn serialize_responses_input_with_tool_search(
                                     serde_json::from_str(&tc.arguments).map_err(|e| {
                                         ProviderError::Parse(format!("invalid tool_search_call arguments JSON: {e}"))
                                     })?;
+                                // The documented client-mode shapes, field for
+                                // field: the call as the model emitted it,
+                                // the output with the same `execution`, and the
+                                // loaded tools marked `defer_loading` so they
+                                // join the deferred set rather than the prefix.
                                 input.push(serde_json::json!({
                                     "type": "tool_search_call",
                                     "call_id": tc.id,
                                     "execution": "client",
+                                    "status": "completed",
                                     "arguments": arguments,
                                 }));
                             } else {
@@ -814,8 +828,9 @@ fn serialize_responses_input_with_tool_search(
                             input.push(serde_json::json!({
                                 "type": "tool_search_output",
                                 "call_id": call_id,
+                                "execution": "client",
                                 "status": "completed",
-                                "tools": frozen.tools.iter().map(wire_function).collect::<Vec<_>>(),
+                                "tools": frozen.tools.iter().map(loaded_function).collect::<Vec<_>>(),
                             }));
                         } else {
                             input.push(serde_json::json!({
@@ -3474,7 +3489,10 @@ mod tests {
             model: "gpt-5.4".into(),
             deferred_tool_mode: crate::DeferredToolMode::ResponsesClientSearch,
             deferred_tool_names: vec!["mcp__luckin__order_coffee".into()],
-            client_tool_search_description: Some("Search MCP tools".into()),
+            client_tool_search: Some(crate::ClientToolSearch {
+                description: "Search MCP tools".into(),
+                parameters: serde_json::json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+            }),
             ..Default::default()
         };
         let req = provider
@@ -3488,11 +3506,29 @@ mod tests {
         assert_eq!(tools[0]["name"], "read_file");
         assert_eq!(tools[1]["type"], "tool_search");
         assert_eq!(tools[1]["execution"], "client");
+        // The API refuses a client tool_search without either of these.
+        assert_eq!(tools[1]["description"], "Search MCP tools");
+        assert_eq!(tools[1]["parameters"]["properties"]["query"]["type"], "string");
         let input = body["input"].as_array().unwrap();
         assert_eq!(input[1]["type"], "tool_search_call");
         assert_eq!(input[1]["call_id"], "ts_1");
+        assert_eq!(input[1]["execution"], "client");
+        assert_eq!(input[1]["status"], "completed");
         assert_eq!(input[2]["type"], "tool_search_output");
+        assert_eq!(input[2]["execution"], "client");
         assert_eq!(input[2]["tools"][0]["name"], "mcp__luckin__order_coffee");
+        assert_eq!(input[2]["tools"][0]["defer_loading"], true);
+
+        // Without its declaration the search is a request error, not a guess.
+        let undeclared = ChatParams {
+            client_tool_search: None,
+            ..params.clone()
+        };
+        assert!(
+            provider
+                .build_request(&messages, Some(&[eager.clone(), deferred.clone()]), &undeclared, true)
+                .is_err()
+        );
 
         // 2. Mid-conversation switch onto non-deferred Responses model (e.g. deepseek-v4-pro):
         // must degrade cleanly to function_call + function_call_output without 400s.

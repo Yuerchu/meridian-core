@@ -886,9 +886,22 @@ pub struct ChatParams {
     /// adapters (`defer_loading: true` on Anthropic/Gemini; omitted from
     /// top-level `tools` behind `tool_search` on Responses).
     pub deferred_tool_names: Vec<String>,
-    /// Optional catalog hint attached to OpenAI/DeepSeek Responses client
-    /// `{"type":"tool_search","execution":"client"}`.
-    pub client_tool_search_description: Option<String>,
+    /// The declaration of the client-executed Responses `tool_search`, set
+    /// whenever `deferred_tool_mode` is `ResponsesClientSearch`.
+    pub client_tool_search: Option<ClientToolSearch>,
+}
+
+/// What a client-executed Responses `tool_search` is declared with. The API
+/// refuses the declaration without either ("Client-executed tool_search
+/// requires a description" / "… requires parameters"), and both are part of
+/// the frozen `tools` the conversation keeps sending, so core owns them and
+/// the adapter only copies them out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientToolSearch {
+    pub description: String,
+    /// JSON Schema of the arguments the model's `tool_search_call` carries,
+    /// which is what core's search parses.
+    pub parameters: serde_json::Value,
 }
 
 impl ChatParams {

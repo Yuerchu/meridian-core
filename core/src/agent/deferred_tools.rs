@@ -16,8 +16,8 @@ use std::collections::{HashMap, HashSet};
 use crate::db::entity::conversation_tool_set::ToolProjection;
 
 use crate::provider::{
-    AnthropicToolSearchStrategy, ChatParams, DeferredToolMode, FrozenToolSearchResult, TOOL_SEARCH_CALL_SENTINEL,
-    ToolDefinition,
+    AnthropicToolSearchStrategy, ChatParams, ClientToolSearch, DeferredToolMode, FrozenToolSearchResult,
+    TOOL_SEARCH_CALL_SENTINEL, ToolDefinition,
 };
 
 /// Client-side deferred tool search function name.
@@ -287,7 +287,7 @@ impl DeferredToolSession {
         params: &mut ChatParams,
     ) -> Self {
         params.deferred_tool_names.clear();
-        params.client_tool_search_description = None;
+        params.client_tool_search = None;
         let mode = match projection {
             ToolProjection::None => return Self::disabled(),
             ToolProjection::AnthropicServerSearch => DisclosureMode::AnthropicServerSearch,
@@ -313,7 +313,12 @@ impl DeferredToolSession {
                 // The adapter omits deferred tools from top-level `tools` and
                 // emits `{"type":"tool_search","execution":"client"}`.
                 params.deferred_tool_names = sorted_deferred;
-                params.client_tool_search_description = Some(RESPONSES_SEARCH_DESCRIPTION.to_string());
+                params.client_tool_search = Some(ClientToolSearch {
+                    description: RESPONSES_SEARCH_DESCRIPTION.to_string(),
+                    // The same arguments `search_tools` takes, because the
+                    // same `execute_search` answers both.
+                    parameters: search_tools_definition(false).parameters,
+                });
             }
             DisclosureMode::ClientGateway => {
                 // Deferred tools leave the top-level list; `search_tools` and
@@ -584,7 +589,7 @@ mod tests {
                     .filter(|d| d.name == SEARCH_TOOLS_NAME || d.name == CALL_TOOL_NAME)
                     .map(|d| serde_json::to_string(&d).unwrap())
                     .collect();
-                (added, params.client_tool_search_description)
+                (added, params.client_tool_search)
             };
             let few = configure(&["mcp__a__one"]);
             let many = configure(&["mcp__a__one", "mcp__a__two", "mcp__b__three"]);
@@ -674,7 +679,10 @@ mod tests {
         };
         let session = DeferredToolSession::configure(&mut defs, &deferred, &mut params);
         assert_eq!(session.mode(), DisclosureMode::ResponsesClientSearch);
-        assert!(params.client_tool_search_description.is_some());
+        let search = params.client_tool_search.as_ref().expect("client search is declared");
+        // The schema the model fills in is the one `execute_search` reads.
+        assert_eq!(search.parameters, search_tools_definition(false).parameters);
+        assert_eq!(search.parameters["required"], serde_json::json!(["query"]));
         assert!(session.is_search_call(TOOL_SEARCH_CALL_SENTINEL));
 
         // 4. Fallback universal client dual-tool gateway (Chat Completions / deepseek-v4-pro)
