@@ -450,9 +450,9 @@ pub fn parse_gateway_call(arguments: &str) -> Result<(String, String), String> {
 pub fn search_projection(params: &ChatParams) -> ToolProjection {
     match params.deferred_tool_mode {
         DeferredToolMode::AnthropicDeferred => {
-            let is_deepseek = params.model.to_ascii_lowercase().starts_with("deepseek");
-            if is_deepseek || params.anthropic_tool_search_strategy == AnthropicToolSearchStrategy::ClientToolReference
-            {
+            // Already the effective strategy (`AnthropicToolSearchStrategy::
+            // effective`): the adapter sends exactly what this says.
+            if params.anthropic_tool_search_strategy == AnthropicToolSearchStrategy::ClientToolReference {
                 ToolProjection::AnthropicClientReference
             } else {
                 ToolProjection::AnthropicServerSearch
@@ -659,7 +659,8 @@ mod tests {
         assert_eq!(params.deferred_tool_names, vec!["mcp__luckin__order_coffee"]);
         assert!(!defs.iter().any(|d| d.name == SEARCH_TOOLS_NAME));
 
-        // 2. Anthropic client tool_reference (DeepSeek Anthropic or user override)
+        // 2. Anthropic client tool_reference (DeepSeek Anthropic or user override;
+        //    the strategy arrives already effective)
         let mut defs = vec![
             def("read_file", "Read a file"),
             def("mcp__luckin__order_coffee", "Order coffee"),
@@ -667,7 +668,8 @@ mod tests {
         let mut params = ChatParams {
             model: "deepseek-v4-flash".into(),
             deferred_tool_mode: DeferredToolMode::AnthropicDeferred,
-            anthropic_tool_search_strategy: AnthropicToolSearchStrategy::ServerBm25,
+            anthropic_tool_search_strategy: AnthropicToolSearchStrategy::ServerBm25
+                .effective("https://api.deepseek.com/anthropic", "deepseek-v4-flash"),
             ..Default::default()
         };
         let session = DeferredToolSession::configure(&mut defs, &deferred, &mut params);

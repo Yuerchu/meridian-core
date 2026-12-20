@@ -206,6 +206,18 @@ impl AnthropicToolSearchStrategy {
             other => Err(format!("unknown anthropic tool search strategy `{other}`")),
         }
     }
+
+    /// The strategy a request to `base_url` for `model` actually uses.
+    /// DeepSeek's Anthropic endpoint has no server-side tool search, so it
+    /// gets client references whatever was configured. Decided once, where a
+    /// turn's parameters are resolved: the adapter and the tool ledger both
+    /// read the result, and two copies of the test disagreed on an aliased
+    /// model behind a DeepSeek URL.
+    pub fn effective(self, base_url: &str, model: &str) -> Self {
+        let deepseek =
+            base_url.to_ascii_lowercase().contains("deepseek") || model.to_ascii_lowercase().starts_with("deepseek");
+        if deepseek { Self::ClientToolReference } else { self }
+    }
 }
 
 /// Frozen snapshot of a client-executed tool search persisted in history.
@@ -1241,6 +1253,16 @@ pub trait ChatProvider: Send + Sync {
         None
     }
 
+    /// Whether this adapter replays stored Anthropic content blocks: the
+    /// Messages API does, for their own model and provider. The tool ledger
+    /// keeps every tool those blocks refer to declared (`agent::tool_set`),
+    /// and no other adapter sends them, so nothing they name needs to be.
+    /// A wrapper forwards it; left at the default it would say no, and the
+    /// blocks it does replay would name tools nobody declared.
+    fn replays_anthropic_blocks(&self) -> bool {
+        false
+    }
+
     fn switch_impact(&self) -> SwitchImpact {
         SwitchImpact::Stateful {
             breaks_prompt_cache: true,
@@ -1299,6 +1321,10 @@ impl<T: ChatProvider + ?Sized> ChatProvider for Box<T> {
         (**self).local_backend_for_test()
     }
 
+    fn replays_anthropic_blocks(&self) -> bool {
+        (**self).replays_anthropic_blocks()
+    }
+
     fn switch_impact(&self) -> SwitchImpact {
         (**self).switch_impact()
     }
@@ -1350,6 +1376,10 @@ impl<T: ChatProvider + ?Sized> ChatProvider for Arc<T> {
 
     fn local_backend_for_test(&self) -> Option<LocalInferenceBackend> {
         (**self).local_backend_for_test()
+    }
+
+    fn replays_anthropic_blocks(&self) -> bool {
+        (**self).replays_anthropic_blocks()
     }
 
     fn switch_impact(&self) -> SwitchImpact {

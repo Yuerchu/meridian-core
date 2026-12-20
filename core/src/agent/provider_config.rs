@@ -676,7 +676,15 @@ pub async fn resolve_turn_params(db: &Db, input: TurnParamsResolveRequest<'_>) -
         .or_else(|| model_config.as_ref().and_then(|mc| mc.cache_ttl))
         .or(caps.default_cache_ttl);
 
-    let anthropic_tool_search_strategy = crate::agent::deferred_tools::read_anthropic_search_strategy(db).await?;
+    let configured_strategy = crate::agent::deferred_tools::read_anthropic_search_strategy(db).await?;
+    let base_url = match provider_id {
+        Some(pid) => crate::db::sea::ops::provider::get(db, pid)
+            .await
+            .map_err(|e| format!("could not read provider '{pid}': {e}"))?
+            .map(|p| p.base_url),
+        None => None,
+    };
+    let anthropic_tool_search_strategy = configured_strategy.effective(base_url.as_deref().unwrap_or(""), model);
 
     let mut params = ChatParams {
         model: model.to_string(),
@@ -1955,5 +1963,53 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_deepseek_endpoint_gets_client_references_whatever_the_model_is_called() {
+        for (base_url, expected) in [
+            (
+                "https://api.deepseek.com/anthropic",
+                provider::AnthropicToolSearchStrategy::ClientToolReference,
+            ),
+            (
+                "https://api.anthropic.com",
+                provider::AnthropicToolSearchStrategy::ServerBm25,
+            ),
+        ] {
+            let db = sea_test_db().await;
+            seed(
+                &db,
+                provider_row(ProviderType::Anthropic, "Relay", base_url, ApiFormat::ChatCompletions),
+                Some(FlatModelConfig {
+                    model_id: "house-alias",
+                    context_window: 200_000,
+                    compact_threshold: 160_000,
+                    max_output_tokens: Some(64_000),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            let resolved = resolve_turn_params(
+                &db,
+                TurnParamsResolveRequest {
+                    assistant: None,
+                    provider_id: Some("p1"),
+                    provider_type: "anthropic",
+                    api_format: "chat_completions",
+                    transport_profile: "standard",
+                    codex_request_shape: false,
+                    codex_request_kind: provider::codex_metadata::CodexRequestKind::Turn,
+                    codex_thread_source: provider::codex_metadata::CodexThreadSource::User,
+                    model: "house-alias",
+                    thinking_level: None,
+                    fast: false,
+                },
+            )
+            .await
+            .unwrap();
+            // The adapter and the tool ledger both read this one value.
+            assert_eq!(resolved.params.anthropic_tool_search_strategy, expected, "{base_url}");
+        }
     }
 }

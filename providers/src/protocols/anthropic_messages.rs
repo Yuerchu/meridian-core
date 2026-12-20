@@ -731,13 +731,10 @@ impl AnthropicMessagesProvider {
         //      `SystemContext` / `CompactInstruction`).
         // When the last persisted user message is also the last eligible
         // message, markers 3 and 4 land on the same block once (idempotent).
-        let is_deepseek = self.base_url.to_ascii_lowercase().contains("deepseek")
-            || params.model.to_ascii_lowercase().starts_with("deepseek");
-        let effective_strategy = if is_deepseek {
-            crate::AnthropicToolSearchStrategy::ClientToolReference
-        } else {
-            params.anthropic_tool_search_strategy
-        };
+        // The strategy arrives decided (`AnthropicToolSearchStrategy::effective`,
+        // applied where the turn's parameters are resolved): the tool ledger
+        // reads the same value to know which results go back as references.
+        let effective_strategy = params.anthropic_tool_search_strategy;
         let has_deferred = params.deferred_tool_mode == crate::DeferredToolMode::AnthropicDeferred
             && tools.is_some_and(|list| list.iter().any(|t| params.is_tool_deferred(&t.name)));
         let use_client_tool_reference = params.deferred_tool_mode == crate::DeferredToolMode::AnthropicDeferred
@@ -1648,6 +1645,10 @@ fn absorb(
 impl ChatProvider for AnthropicMessagesProvider {
     fn adapter_name(&self) -> &'static str {
         "AnthropicMessagesProvider"
+    }
+
+    fn replays_anthropic_blocks(&self) -> bool {
+        true
     }
 
     async fn stream_chat_with_tools(
@@ -3431,7 +3432,8 @@ mod deferred_tool_tests {
             model: "deepseek-v4-flash".into(),
             max_tokens: Some(4096),
             deferred_tool_mode: crate::DeferredToolMode::AnthropicDeferred,
-            anthropic_tool_search_strategy: crate::AnthropicToolSearchStrategy::ServerBm25,
+            anthropic_tool_search_strategy: crate::AnthropicToolSearchStrategy::ServerBm25
+                .effective("https://api.deepseek.com/anthropic", "deepseek-v4-flash"),
             deferred_tool_names: vec!["mcp__luckin__order_coffee".into()],
             ..Default::default()
         };
