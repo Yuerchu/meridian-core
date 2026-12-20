@@ -553,6 +553,34 @@ fn wire_function(tool: &ToolDefinition) -> serde_json::Value {
     })
 }
 
+/// One stored tool call as an input item, for every Responses path (plain,
+/// reasoning replay, Codex). A search call goes back in the documented
+/// client-mode shape only when this request runs native search; otherwise it
+/// is the `search_tools` function it can be answered as.
+pub(crate) fn tool_call_item(tc: &ToolCall, native_tool_search: bool) -> Result<serde_json::Value, ProviderError> {
+    if tc.name == crate::TOOL_SEARCH_CALL_SENTINEL && native_tool_search {
+        let arguments: serde_json::Value = serde_json::from_str(&tc.arguments)
+            .map_err(|e| ProviderError::Parse(format!("invalid tool_search_call arguments JSON: {e}")))?;
+        // The documented shapes, field for field: the call as the model
+        // emitted it, the output with the same `execution`, and the loaded
+        // tools marked `defer_loading` so they join the deferred set rather
+        // than the prefix.
+        return Ok(serde_json::json!({
+            "type": "tool_search_call",
+            "call_id": tc.id,
+            "execution": "client",
+            "status": "completed",
+            "arguments": arguments,
+        }));
+    }
+    Ok(serde_json::json!({
+        "type": "function_call",
+        "name": crate::wire_tool_call_name(&tc.name),
+        "arguments": tc.arguments,
+        "call_id": tc.id,
+    }))
+}
+
 /// A deferred tool as a client `tool_search_output` hands it over.
 fn loaded_function(tool: &ToolDefinition) -> serde_json::Value {
     let mut function = wire_function(tool);
@@ -747,6 +775,22 @@ fn serialize_responses_input_with_tool_search(
 ) -> Result<(Option<String>, Vec<serde_json::Value>), ProviderError> {
     let mut instructions: Option<String> = None;
     let mut input = Vec::new();
+    // The calls that go out as `tool_search_call` (see `tool_call_item`). A
+    // search result is answered in the kind its call was sent as, not the kind
+    // the current mode would use: a conversation that searched through the
+    // `search_tools` gateway and then moved to a native-search model still has
+    // a `function_call` there, and a `tool_search_output` would answer nothing.
+    let native_search_calls: std::collections::HashSet<&str> = if native_tool_search {
+        messages
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .flat_map(|m| m.tool_calls.iter().flatten())
+            .filter(|tc| tc.name == crate::TOOL_SEARCH_CALL_SENTINEL)
+            .map(|tc| tc.id.as_str())
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
 
     for m in messages {
         match m.role.as_str() {
@@ -791,31 +835,7 @@ fn serialize_responses_input_with_tool_search(
                     }
                     if let Some(ref tool_calls) = m.tool_calls {
                         for tc in tool_calls {
-                            if tc.name == crate::TOOL_SEARCH_CALL_SENTINEL && native_tool_search {
-                                let arguments: serde_json::Value =
-                                    serde_json::from_str(&tc.arguments).map_err(|e| {
-                                        ProviderError::Parse(format!("invalid tool_search_call arguments JSON: {e}"))
-                                    })?;
-                                // The documented client-mode shapes, field for
-                                // field: the call as the model emitted it,
-                                // the output with the same `execution`, and the
-                                // loaded tools marked `defer_loading` so they
-                                // join the deferred set rather than the prefix.
-                                input.push(serde_json::json!({
-                                    "type": "tool_search_call",
-                                    "call_id": tc.id,
-                                    "execution": "client",
-                                    "status": "completed",
-                                    "arguments": arguments,
-                                }));
-                            } else {
-                                input.push(serde_json::json!({
-                                    "type": "function_call",
-                                    "name": crate::wire_tool_call_name(&tc.name),
-                                    "arguments": tc.arguments,
-                                    "call_id": tc.id,
-                                }));
-                            }
+                            input.push(tool_call_item(tc, native_tool_search)?);
                         }
                     }
                 }
@@ -824,7 +844,7 @@ fn serialize_responses_input_with_tool_search(
                 if let Some(ref call_id) = m.tool_call_id {
                     if m.origin == crate::MessageOrigin::ToolSearchResult {
                         let frozen = crate::decode_tool_search_result(&m.content).map_err(ProviderError::Parse)?;
-                        if native_tool_search {
+                        if native_search_calls.contains(call_id.as_str()) {
                             input.push(serde_json::json!({
                                 "type": "tool_search_output",
                                 "call_id": call_id,
@@ -1677,7 +1697,17 @@ pub(crate) fn parse_responses_event(
                             serde_json::Value::Null => "{}".to_string(),
                             other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
                         };
-                        return vec![Ok(StreamEvent::ToolSearchCall { id, call_id, arguments })];
+                        // From the same counter as function calls: both land in
+                        // one list of calls, and a separate count would let
+                        // a later function call take this one's slot.
+                        let index = state.next_index;
+                        state.next_index += 1;
+                        return vec![Ok(StreamEvent::ToolSearchCall {
+                            index,
+                            id,
+                            call_id,
+                            arguments,
+                        })];
                     }
                     if item["type"].as_str() == Some("compaction")
                         && let Some(encrypted) = item["encrypted_content"].as_str()
@@ -3524,11 +3554,10 @@ mod tests {
             client_tool_search: None,
             ..params.clone()
         };
-        assert!(
-            provider
-                .build_request(&messages, Some(&[eager.clone(), deferred.clone()]), &undeclared, true)
-                .is_err()
-        );
+        assert!(matches!(
+            provider.build_request(&messages, Some(&[eager.clone(), deferred.clone()]), &undeclared, true),
+            Err(ProviderError::InvalidRequest(_))
+        ));
 
         // 2. Mid-conversation switch onto non-deferred Responses model (e.g. deepseek-v4-pro):
         // must degrade cleanly to function_call + function_call_output without 400s.
@@ -3558,9 +3587,104 @@ mod tests {
         );
         assert!(matches!(
             events.first(),
-            Some(Ok(StreamEvent::ToolSearchCall { id, call_id, arguments }))
+            Some(Ok(StreamEvent::ToolSearchCall { id, call_id, arguments, .. }))
                 if id == "item_1" && call_id == "call_ts" && arguments.contains("coffee")
         ));
+    }
+
+    fn search_result(call_id: &str) -> ChatMessage {
+        let frozen = crate::FrozenToolSearchResult {
+            format: "responses_client".into(),
+            tool_names: vec!["mcp_x".into()],
+            tools: vec![ToolDefinition {
+                name: "mcp_x".into(),
+                description: "X".into(),
+                parameters: serde_json::json!({"type": "object", "properties": {}}),
+            }],
+            summary: "Loaded mcp_x".into(),
+        };
+        ChatMessage::tool_search_result(call_id, &crate::encode_tool_search_result(&frozen).unwrap())
+    }
+
+    #[test]
+    fn a_search_through_the_gateway_is_answered_as_a_function_after_a_switch_to_native_search() {
+        let messages = vec![
+            ChatMessage::user("find x"),
+            ChatMessage::assistant_with_tools(
+                "",
+                None,
+                vec![ToolCall {
+                    id: "gw_1".into(),
+                    name: "search_tools".into(),
+                    arguments: r#"{"query":"x"}"#.into(),
+                }],
+            ),
+            search_result("gw_1"),
+        ];
+        let (_, input) = serialize_responses_input_with_tool_search(&messages, None, true).unwrap();
+        assert_eq!(input[1]["type"], "function_call");
+        assert_eq!(
+            input[2]["type"], "function_call_output",
+            "paired with the call it answers"
+        );
+        assert_eq!(input[2]["output"], "Loaded mcp_x");
+    }
+
+    #[test]
+    fn every_responses_path_replays_a_search_call_in_the_documented_shape() {
+        let mut searched = ChatMessage::assistant_with_tools(
+            "",
+            None,
+            vec![ToolCall {
+                id: "ts_1".into(),
+                name: crate::TOOL_SEARCH_CALL_SENTINEL.into(),
+                arguments: r#"{"query":"x"}"#.into(),
+            }],
+        );
+        searched.provider_state = None;
+        let messages = vec![ChatMessage::user("find x"), searched, search_result("ts_1")];
+        let plain = serialize_responses_input_with_tool_search(&messages, None, true)
+            .unwrap()
+            .1;
+        let replayed =
+            serialize_responses_input_with_tool_search(&messages, Some(("openai", "responses", "gpt-6")), true)
+                .unwrap()
+                .1;
+        for input in [&plain, &replayed] {
+            let calls: Vec<_> = input.iter().filter(|i| i["type"] == "tool_search_call").collect();
+            assert_eq!(calls.len(), 1, "{input:?}");
+            assert_eq!(calls[0]["status"], "completed");
+            assert_eq!(calls[0]["execution"], "client");
+            assert_eq!(input[2]["type"], "tool_search_output");
+        }
+    }
+
+    #[test]
+    fn a_search_call_and_a_function_call_get_different_slots() {
+        let mut state = StreamState::default();
+        let search = parse_responses_event(
+            "response.output_item.done",
+            r#"{"item":{"type":"tool_search_call","id":"item_1","call_id":"call_ts","arguments":{"query":"x"}}}"#,
+            &mut state,
+        );
+        let function = parse_responses_event(
+            "response.output_item.added",
+            r#"{"item":{"type":"function_call","id":"item_2","call_id":"call_f","name":"read_file"}}"#,
+            &mut state,
+        );
+        let Some(Ok(StreamEvent::ToolSearchCall {
+            index: search_index, ..
+        })) = search.first()
+        else {
+            panic!("{search:?}");
+        };
+        let Some(Ok(StreamEvent::ToolCallStart {
+            index: function_index, ..
+        })) = function.first()
+        else {
+            panic!("{function:?}");
+        };
+        assert_ne!(search_index, function_index);
     }
 
     #[test]

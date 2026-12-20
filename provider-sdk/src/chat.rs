@@ -943,6 +943,9 @@ pub enum StreamEvent {
     },
     /// Native client-executed tool search call emitted by OpenAI / DeepSeek Responses API.
     ToolSearchCall {
+        /// Its slot among the turn's calls, from the same count as
+        /// `ToolCallStart::index`.
+        index: usize,
         id: String,
         call_id: String,
         arguments: String,

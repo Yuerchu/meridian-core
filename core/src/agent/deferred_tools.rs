@@ -313,12 +313,7 @@ impl DeferredToolSession {
                 // The adapter omits deferred tools from top-level `tools` and
                 // emits `{"type":"tool_search","execution":"client"}`.
                 params.deferred_tool_names = sorted_deferred;
-                params.client_tool_search = Some(ClientToolSearch {
-                    description: RESPONSES_SEARCH_DESCRIPTION.to_string(),
-                    // The same arguments `search_tools` takes, because the
-                    // same `execute_search` answers both.
-                    parameters: search_tools_definition(false).parameters,
-                });
+                params.client_tool_search = Some(client_tool_search());
             }
             DisclosureMode::ClientGateway => {
                 // Deferred tools leave the top-level list; `search_tools` and
@@ -487,6 +482,19 @@ pub fn helpers(projection: ToolProjection) -> Vec<ToolDefinition> {
 /// already been sent. An empty query lists what there is.
 const RESPONSES_SEARCH_DESCRIPTION: &str =
     "Search deferred external tools by keyword to load their schemas on demand. Leave the query empty to list them.";
+
+/// The client `tool_search` declaration for Responses. Not a `ToolDefinition`,
+/// so it is not in the `conversation_tools` ledger; the engine puts it in the
+/// epoch's wire shape instead, so a build that changes it opens a new epoch
+/// rather than rewriting one already sent.
+pub fn client_tool_search() -> ClientToolSearch {
+    ClientToolSearch {
+        description: RESPONSES_SEARCH_DESCRIPTION.to_string(),
+        // The same arguments `search_tools` takes, because the same
+        // `execute_search` answers both.
+        parameters: search_tools_definition(false).parameters,
+    }
+}
 
 /// `search_tools`, the same bytes in every conversation and every turn: the
 /// declaration is frozen once sent (`conversation_tools`), so nothing about
