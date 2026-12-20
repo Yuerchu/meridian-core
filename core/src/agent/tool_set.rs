@@ -25,11 +25,16 @@
 //! the disclosure projection changed (another provider shape, or the first
 //! deferred tool in a conversation that had no tool search to find it with).
 //!
+//! A tool a `tool_reference` on the path still names stays declared, wanted
+//! or not: Anthropic expands every reference from `tools` and refuses the whole
+//! request when one is missing. A fresh epoch carries such a tool over from the
+//! ledger as a deferred declaration nobody may call, announced as gone.
+//!
 //! Everything — declarations and notices — is one write transaction, and the
 //! caller sends nothing until it has committed: a turn that crashes either
 //! left no trace or left a ledger the next turn reads back exactly.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::agent::tool_names::{RESERVED, is_valid_wire_name};
 use crate::db::entity::conversation_tool_set::ToolProjection;
@@ -274,6 +279,89 @@ fn notices_hidden_by_compaction(
     Ok(false)
 }
 
+/// Every tool a `tool_reference` on `live` names - a client search's frozen
+/// result, or a server search kept in an assistant row's blocks - and the
+/// definitions the client results carried, for a tool the ledger never held.
+fn referenced_tools(
+    live: &[message_entity::Model],
+) -> Result<(BTreeSet<String>, HashMap<String, ToolDefinition>), String> {
+    let mut names = BTreeSet::new();
+    let mut carried = HashMap::new();
+    for row in live {
+        if row.role == "tool" && row.schema_version == crate::agent::deferred_tools::TOOL_SEARCH_RESULT_SCHEMA_VERSION {
+            let frozen = crate::provider::decode_tool_search_result(&row.content)
+                .map_err(|e| format!("tool message {}: {e}", row.id))?;
+            names.extend(frozen.tool_names);
+            for tool in frozen.tools {
+                carried.entry(tool.name.clone()).or_insert(tool);
+            }
+        } else if row.role == "assistant"
+            && let Some(raw) = row.provider_state.as_deref()
+        {
+            let state = crate::provider::state::ProviderState::from_storage_json(raw)
+                .map_err(|e| format!("message {} has invalid persisted provider_state: {e}", row.id))?;
+            names.extend(
+                state
+                    .anthropic_tool_references()
+                    .map_err(|e| format!("message {}: {e}", row.id))?,
+            );
+        }
+    }
+    Ok((names, carried))
+}
+
+/// Declarations for `names`, which the request still refers to but nobody
+/// wants: the newest definition the ledger holds under that wire name, or else
+/// the one a search result carried. A name found in neither stays missing and
+/// is logged; the request will be refused for it, which no guess would fix.
+async fn carried_declarations(
+    tx: &crate::db::sea::cap::WriteTx,
+    conversation_id: &str,
+    latest_epoch: Option<i32>,
+    names: &[&str],
+    from_results: &HashMap<String, ToolDefinition>,
+) -> Result<Vec<ConversationToolInsert>, DbErr> {
+    let mut found: BTreeMap<&str, ConversationToolInsert> = BTreeMap::new();
+    let mut epoch = latest_epoch.unwrap_or(0);
+    while epoch >= 1 && found.len() < names.len() {
+        for row in ledger::list_tools(tx, conversation_id, epoch).await? {
+            if let Some(name) = names.iter().find(|n| **n == row.wire_name)
+                && !found.contains_key(name)
+            {
+                found.insert(
+                    name,
+                    ConversationToolInsert {
+                        wire_name: row.wire_name.clone(),
+                        definition: row.definition.0.clone(),
+                    },
+                );
+            }
+        }
+        epoch -= 1;
+    }
+    for name in names {
+        if found.contains_key(name) {
+            continue;
+        }
+        match from_results.get(*name) {
+            Some(def) if is_valid_wire_name(name) && !RESERVED.contains(name) => {
+                found.insert(
+                    name,
+                    ConversationToolInsert {
+                        wire_name: (*name).to_owned(),
+                        definition: def.clone(),
+                    },
+                );
+            }
+            _ => tracing::warn!(
+                tool = %name,
+                "a tool the conversation refers to has no definition to declare; the request may be refused"
+            ),
+        }
+    }
+    Ok(found.into_values().collect())
+}
+
 /// The tools of `desired` that can be declared at all, in order, without
 /// duplicates. A name outside the subset every provider accepts was never
 /// going to be callable; it is left out with a warning rather than failing
@@ -331,7 +419,21 @@ pub async fn reconcile(
             None => Vec::new(),
         };
         let has_deferred = wanted.iter().any(|d| desired.deferred.contains(&d.name));
-        let projection_for_new = if has_deferred {
+        let (referenced, from_results) = match referenced_tools(context.live()) {
+            Ok(found) => found,
+            Err(e) => return Ok(Err(e)),
+        };
+        let helper_names: HashSet<&str> = desired.helpers.iter().map(|h| h.name.as_str()).collect();
+        let wanted_names: HashSet<&str> = wanted.iter().map(|d| d.name.as_str()).collect();
+        // Referred to and not wanted: declared anyway, never offered.
+        let unwanted_references: Vec<&str> = referenced
+            .iter()
+            .map(String::as_str)
+            .filter(|n| !wanted_names.contains(n) && !helper_names.contains(n))
+            .collect();
+        // Carried tools are deferred, so an epoch that carries any searches:
+        // under no projection they would be declared eagerly, in full view.
+        let projection_for_new = if has_deferred || !unwanted_references.is_empty() {
             desired.search
         } else {
             ToolProjection::None
@@ -341,6 +443,11 @@ pub async fn reconcile(
             _ => format!("{}{}", desired.wire_shape, desired.search_shape),
         };
         let declared_names: HashSet<&str> = declared.iter().map(|d| d.tool_name.as_str()).collect();
+        let undeclared_references: Vec<&str> = unwanted_references
+            .iter()
+            .copied()
+            .filter(|n| !declared.iter().any(|d| d.wire_name == *n))
+            .collect();
         let reshaped = wanted.iter().any(|d| {
             declared
                 .iter()
@@ -366,7 +473,9 @@ pub async fn reconcile(
             // afresh states the current set in the declarations themselves.
             Some(_) if hidden => true,
             Some(set) if set.projection == ToolProjection::None => {
-                has_deferred || wanted.iter().any(|d| !declared_names.contains(d.name.as_str()))
+                has_deferred
+                    || !undeclared_references.is_empty()
+                    || wanted.iter().any(|d| !declared_names.contains(d.name.as_str()))
             }
             Some(set) => set.projection != desired.search,
         };
@@ -419,6 +528,22 @@ pub async fn reconcile(
                     notice(ChangeKind::Reset, "all", false, None),
                 ));
             }
+            let carried = carried_declarations(
+                tx,
+                conversation_id,
+                latest.as_ref().map(|l| l.epoch),
+                &unwanted_references,
+                &from_results,
+            )
+            .await?;
+            let mut written = written;
+            for tool in &carried {
+                notices.push((
+                    source(set.epoch, ChangeKind::Remove, &tool.wire_name),
+                    notice(ChangeKind::Remove, &tool.wire_name, false, None),
+                ));
+            }
+            written.extend(ledger::append_tools(tx, conversation_id, set.epoch, carried, now).await?);
             (set, written)
         } else {
             let set = latest.expect("an existing epoch");
@@ -438,10 +563,8 @@ pub async fn reconcile(
                 Ok(false) => {}
                 Err(e) => return Ok(Err(e)),
             }
-            let helper_names: HashSet<&str> = desired.helpers.iter().map(|h| h.name.as_str()).collect();
             let by_name: HashMap<&str, &crate::db::entity::conversation_tool::Model> =
                 declared.iter().map(|d| (d.tool_name.as_str(), d)).collect();
-            let wanted_names: HashSet<&str> = wanted.iter().map(|d| d.name.as_str()).collect();
 
             let mut removes: BTreeMap<&str, ()> = BTreeMap::new();
             for name in &folded.available {
@@ -479,9 +602,26 @@ pub async fn reconcile(
                     }
                 }
             }
+            // A reference this epoch does not declare yet (a branch reached
+            // the epoch without the path that carried it): declared now,
+            // announced as gone, never offered.
+            let carried = carried_declarations(
+                tx,
+                conversation_id,
+                Some(set.epoch),
+                &undeclared_references,
+                &from_results,
+            )
+            .await?;
+            let carried_notices: Vec<String> = carried.iter().map(|t| t.wire_name.clone()).collect();
             let mut written = declared.clone();
             written.extend(ledger::append_tools(tx, conversation_id, set.epoch, appended, now).await?);
-            for name in removes.keys() {
+            written.extend(ledger::append_tools(tx, conversation_id, set.epoch, carried, now).await?);
+            for name in removes
+                .keys()
+                .copied()
+                .chain(carried_notices.iter().map(String::as_str))
+            {
                 notices.push((
                     source(set.epoch, ChangeKind::Remove, name),
                     notice(ChangeKind::Remove, name, false, None),
@@ -887,6 +1027,169 @@ mod tests {
         .await
         .unwrap();
         assert!(r5.opened, "a changed declaration is a new epoch, not a rewrite");
+    }
+
+    /// Appends one row after `parent` and returns its id.
+    async fn append_row(db: &Db, parent: &str, row: message_entity::Model) -> String {
+        let id = row.id.clone();
+        db.write(async |tx| crate::db::sea::ops::message::append(tx, row, Some(parent)).await)
+            .await
+            .unwrap();
+        id
+    }
+
+    /// A client search result naming `tool`, as the engine stores one.
+    fn search_result_row(id: &str, tool: &ToolDefinition) -> message_entity::Model {
+        let content = crate::provider::encode_tool_search_result(&crate::provider::FrozenToolSearchResult {
+            format: "anthropic_client_ref".into(),
+            tool_names: vec![tool.name.clone()],
+            tools: vec![tool.clone()],
+            summary: format!("Loaded {}", tool.name),
+        })
+        .unwrap();
+        let mut row = crate::db::sea::ops::message::new_row(id, "c1", "tool", &content, 2);
+        row.tool_call_id = Some("call_search".into());
+        row.schema_version = crate::agent::deferred_tools::TOOL_SEARCH_RESULT_SCHEMA_VERSION;
+        row
+    }
+
+    /// The scenario that made Anthropic refuse a whole conversation: a search
+    /// found an MCP tool, then plan mode (which keeps no MCP tools) opened a
+    /// new epoch. The history still refers to the tool, so it stays declared -
+    /// deferred, never offered, announced as gone.
+    #[tokio::test]
+    async fn a_new_epoch_keeps_declaring_a_tool_the_history_refers_to() {
+        let db = conversation().await;
+        let search = ToolProjection::AnthropicClientReference;
+        let mcp = def("mcp__s__a", "a");
+        let work = [def("read_file", "r"), mcp.clone()];
+        let r1 = turn(&db, "u1", &work, &["mcp__s__a"], "work", search).await.unwrap();
+        let found = append_row(&db, r1.cursor.as_deref().unwrap(), search_result_row("found", &mcp)).await;
+
+        let plan = [def("read_file", "r")];
+        let r2 = turn(&db, &found, &plan, &[], "plan", search).await.unwrap();
+        assert!(r2.opened);
+        assert!(names(&r2.frozen).contains(&"mcp__s__a"), "{:?}", names(&r2.frozen));
+        assert!(r2.frozen.deferred.contains("mcp__s__a"));
+        assert_eq!(
+            r2.frozen.projection, search,
+            "carried tools are deferred, so the epoch searches"
+        );
+        assert!(!r2.available.contains("mcp__s__a"), "declared, never offered");
+        assert!(r2.frozen.searchable.iter().all(|d| d.name != "mcp__s__a"));
+        assert!(
+            r2.notices.iter().any(|n| n.contains("mcp__s__a")),
+            "announced as gone: {:?}",
+            r2.notices
+        );
+
+        // Nothing is said twice on the next turn.
+        let r3 = turn(&db, r2.cursor.as_deref().unwrap(), &plan, &[], "plan", search)
+            .await
+            .unwrap();
+        assert!(!r3.opened && r3.notices.is_empty(), "{:?}", r3.notices);
+    }
+
+    /// A server search keeps its results in the assistant row's blocks, not in
+    /// a tool row; those references count the same.
+    #[tokio::test]
+    async fn a_server_search_in_the_blocks_keeps_its_tool_declared() {
+        let db = conversation().await;
+        let search = ToolProjection::AnthropicServerSearch;
+        let work = [def("read_file", "r"), def("mcp__s__a", "a")];
+        let r1 = turn(&db, "u1", &work, &["mcp__s__a"], "work", search).await.unwrap();
+        let mut acc = crate::provider::state::ProviderStateAccumulator::default();
+        acc.apply(crate::provider::state::ProviderStateUpdate::AnthropicContentBlock {
+            model: "claude-opus-5-5".into(),
+            position: 0,
+            block_json: r#"{"type":"tool_search_tool_result","tool_use_id":"srvtoolu_1","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"mcp__s__a"}]}}"#.into(),
+            provider_id: None,
+            prefix_digest: None,
+        })
+        .unwrap();
+        let mut answer = crate::db::sea::ops::message::new_row("a1", "c1", "assistant", "found it", 2);
+        answer.provider_state = Some(acc.finish().unwrap().to_storage_json().unwrap());
+        let a1 = append_row(&db, r1.cursor.as_deref().unwrap(), answer).await;
+
+        let r2 = turn(&db, &a1, &[def("read_file", "r")], &[], "plan", search)
+            .await
+            .unwrap();
+        assert!(r2.opened);
+        assert!(names(&r2.frozen).contains(&"mcp__s__a"), "{:?}", names(&r2.frozen));
+        assert!(r2.frozen.deferred.contains("mcp__s__a"));
+    }
+
+    /// A branch can continue an epoch that was opened on another path, so the
+    /// epoch may not declare what this path refers to; it is declared then.
+    #[tokio::test]
+    async fn a_reference_the_current_epoch_lacks_is_declared_where_it_stands() {
+        let db = conversation().await;
+        let search = ToolProjection::AnthropicClientReference;
+        let mcp = def("mcp__s__a", "a");
+        let r1 = turn(
+            &db,
+            "u1",
+            &[def("read_file", "r"), mcp.clone()],
+            &["mcp__s__a"],
+            "work",
+            search,
+        )
+        .await
+        .unwrap();
+        // A branch that found the tool...
+        let found = append_row(&db, r1.cursor.as_deref().unwrap(), search_result_row("found", &mcp)).await;
+        // ...and a sibling that opens plan mode's epoch without ever seeing it.
+        // (It searches too, so its epoch can hold a deferred declaration; an
+        // epoch without search cannot, and opens afresh instead.)
+        let plan = [def("read_file", "r"), def("mcp__s__b", "b")];
+        let r2 = turn(
+            &db,
+            r1.cursor.as_deref().unwrap(),
+            &plan,
+            &["mcp__s__b"],
+            "plan",
+            search,
+        )
+        .await
+        .unwrap();
+        assert!(r2.opened && !names(&r2.frozen).contains(&"mcp__s__a"));
+        // The first branch continues plan mode's epoch.
+        let r3 = turn(&db, &found, &plan, &["mcp__s__b"], "plan", search).await.unwrap();
+        assert!(!r3.opened);
+        assert!(names(&r3.frozen).contains(&"mcp__s__a"), "{:?}", names(&r3.frozen));
+        assert!(r3.frozen.deferred.contains("mcp__s__a"));
+        assert!(!r3.available.contains("mcp__s__a"));
+        assert!(r3.notices.iter().any(|n| n.contains("mcp__s__a")), "{:?}", r3.notices);
+    }
+
+    /// An epoch without search cannot hold a deferred declaration: under no
+    /// projection it would go out eagerly. A reference it lacks opens a
+    /// searching epoch instead.
+    #[tokio::test]
+    async fn a_reference_an_epoch_without_search_lacks_opens_one_that_searches() {
+        let db = conversation().await;
+        let search = ToolProjection::AnthropicClientReference;
+        let mcp = def("mcp__s__a", "a");
+        let r1 = turn(
+            &db,
+            "u1",
+            &[def("read_file", "r"), mcp.clone()],
+            &["mcp__s__a"],
+            "work",
+            search,
+        )
+        .await
+        .unwrap();
+        let found = append_row(&db, r1.cursor.as_deref().unwrap(), search_result_row("found", &mcp)).await;
+        let plan = [def("read_file", "r")];
+        let r2 = turn(&db, r1.cursor.as_deref().unwrap(), &plan, &[], "plan", search)
+            .await
+            .unwrap();
+        assert_eq!(r2.frozen.projection, ToolProjection::None);
+        let r3 = turn(&db, &found, &plan, &[], "plan", search).await.unwrap();
+        assert!(r3.opened);
+        assert_eq!(r3.frozen.projection, search);
+        assert!(r3.frozen.deferred.contains("mcp__s__a"));
     }
 
     /// Once compaction hides a notice, the model no longer knows what it said;

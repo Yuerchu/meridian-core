@@ -585,6 +585,42 @@ impl ProviderState {
         }
     }
 
+    /// The tools the stored Anthropic blocks name in a `tool_reference` (a
+    /// server tool search's results). The API expands each one from the
+    /// request's `tools` and refuses a request where one is missing, so every
+    /// name here has to stay declared for as long as these blocks are sent.
+    /// A call's own `input` is the model's arguments and is not looked into.
+    pub fn anthropic_tool_references(&self) -> Result<Vec<String>, String> {
+        fn walk(value: &serde_json::Value, out: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, out)),
+                serde_json::Value::Object(map) => {
+                    let kind = map.get("type").and_then(|t| t.as_str());
+                    if kind == Some("tool_reference")
+                        && let Some(name) = map.get("tool_name").and_then(|n| n.as_str())
+                    {
+                        out.push(name.to_owned());
+                    }
+                    let is_call = matches!(kind, Some("tool_use" | "server_tool_use"));
+                    map.iter()
+                        .filter(|(key, _)| !(is_call && key.as_str() == "input"))
+                        .for_each(|(_, v)| walk(v, out));
+                }
+                _ => {}
+            }
+        }
+        let ProviderStatePayload::AnthropicContentBlocks { blocks, .. } = &self.payload else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for block in blocks {
+            let value: serde_json::Value = serde_json::from_str(&block.block_json)
+                .map_err(|e| format!("stored Anthropic block {} is not JSON: {e}", block.position))?;
+            walk(&value, &mut out);
+        }
+        Ok(out)
+    }
+
     /// Whether this state carries cryptographically prefix-bound thinking
     /// blocks (Anthropic `thinking` / `redacted_thinking` or legacy thinking
     /// signatures). Mutating any message ahead of such a row breaks prefix
@@ -1519,6 +1555,30 @@ fn merge_location(existing: &mut GoogleSignatureLocation, incoming: GoogleSignat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_references_come_from_search_results_not_from_call_arguments() {
+        let mut acc = ProviderStateAccumulator::default();
+        for (position, block_json) in [
+            r#"{"type":"server_tool_use","id":"srvtoolu_1","name":"tool_search_tool_bm25","input":{"query":"x"}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"srvtoolu_1","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"mcp_x"}]}}"#,
+            r#"{"type":"tool_use","id":"toolu_1","name":"write_file","input":{"text":{"type":"tool_reference","tool_name":"not_a_reference"}}}"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            acc.apply(ProviderStateUpdate::AnthropicContentBlock {
+                model: "claude-opus-5-5".into(),
+                position,
+                block_json: block_json.into(),
+                provider_id: None,
+                prefix_digest: None,
+            })
+            .unwrap();
+        }
+        let state = acc.finish().unwrap();
+        assert_eq!(state.anthropic_tool_references().unwrap(), ["mcp_x"]);
+    }
 
     #[test]
     fn storage_round_trip_is_versioned_and_typed() {
