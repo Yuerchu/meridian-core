@@ -413,6 +413,10 @@ impl<P: ChatProvider> ChatProvider for MeteredProvider<P> {
         self.inner.local_backend_for_test()
     }
 
+    fn replays_anthropic_blocks(&self) -> bool {
+        self.inner.replays_anthropic_blocks()
+    }
+
     fn switch_impact(&self) -> SwitchImpact {
         self.inner.switch_impact()
     }
@@ -1001,5 +1005,20 @@ mod tests {
         let inner: Box<dyn ChatProvider> = Box::new(ScriptedStreamProvider::new(|| unreachable!()));
         let wrapped = wrap_provider(inner, Arc::new(NoopMetering));
         assert_eq!(wrapped.adapter_name(), "scripted");
+    }
+
+    /// The tool ledger asks the provider it was handed whether stored
+    /// Anthropic blocks go back; every wrapper has to pass the question on,
+    /// or the blocks it does replay name tools nobody declared.
+    #[test]
+    fn every_wrapper_forwards_whether_anthropic_blocks_are_replayed() {
+        let messages = || crate::provider::anthropic::AnthropicMessagesProvider::new("https://api.anthropic.com", "k");
+        let metering: Arc<dyn Metering> = Arc::new(RecordingMetering::default());
+        let boxed = wrap_provider(Box::new(messages()), metering.clone());
+        let shared = wrap_provider_arc(Arc::new(messages()), metering);
+        assert!(boxed.replays_anthropic_blocks());
+        assert!(shared.replays_anthropic_blocks());
+        let other: Box<dyn ChatProvider> = Box::new(ScriptedStreamProvider::new(|| unreachable!()));
+        assert!(!other.replays_anthropic_blocks());
     }
 }

@@ -1647,6 +1647,10 @@ impl ChatProvider for AnthropicMessagesProvider {
         "AnthropicMessagesProvider"
     }
 
+    fn replays_anthropic_blocks(&self) -> bool {
+        true
+    }
+
     async fn stream_chat_with_tools(
         &self,
         messages: Vec<ChatMessage>,

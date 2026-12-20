@@ -1253,6 +1253,16 @@ pub trait ChatProvider: Send + Sync {
         None
     }
 
+    /// Whether this adapter replays stored Anthropic content blocks: the
+    /// Messages API does, for their own model and provider. The tool ledger
+    /// keeps every tool those blocks refer to declared (`agent::tool_set`),
+    /// and no other adapter sends them, so nothing they name needs to be.
+    /// A wrapper forwards it; left at the default it would say no, and the
+    /// blocks it does replay would name tools nobody declared.
+    fn replays_anthropic_blocks(&self) -> bool {
+        false
+    }
+
     fn switch_impact(&self) -> SwitchImpact {
         SwitchImpact::Stateful {
             breaks_prompt_cache: true,
@@ -1311,6 +1321,10 @@ impl<T: ChatProvider + ?Sized> ChatProvider for Box<T> {
         (**self).local_backend_for_test()
     }
 
+    fn replays_anthropic_blocks(&self) -> bool {
+        (**self).replays_anthropic_blocks()
+    }
+
     fn switch_impact(&self) -> SwitchImpact {
         (**self).switch_impact()
     }
@@ -1362,6 +1376,10 @@ impl<T: ChatProvider + ?Sized> ChatProvider for Arc<T> {
 
     fn local_backend_for_test(&self) -> Option<LocalInferenceBackend> {
         (**self).local_backend_for_test()
+    }
+
+    fn replays_anthropic_blocks(&self) -> bool {
+        (**self).replays_anthropic_blocks()
     }
 
     fn switch_impact(&self) -> SwitchImpact {
