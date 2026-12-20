@@ -383,6 +383,9 @@ struct DesiredTools<'a> {
     tool_defs: &'a [ToolDefinition],
     deferred: &'a HashSet<String>,
     mode: &'static str,
+    /// Which stored Anthropic blocks go back with this request, and so which
+    /// tool references the ledger must keep declared.
+    provider_id: Option<&'a str>,
 }
 
 /// What, besides the declarations themselves, decides the bytes of `tools`:
@@ -451,6 +454,8 @@ async fn declare_tools(
             search,
             helpers: &helpers,
             wire_shape: &wire_shape,
+            model: &params.model,
+            provider_id: desired.provider_id,
             search_shape: &search_shape,
         },
     )
@@ -778,6 +783,7 @@ async fn run(
                 tool_defs: &tool_defs,
                 deferred: &deferred_tools,
                 mode: mode.id,
+                provider_id: provider_id.as_deref(),
             },
             &params,
             &mut chat_messages,
@@ -2283,6 +2289,7 @@ async fn run(
                     tool_defs: &next.tool_defs,
                     deferred: &next.deferred_tools,
                     mode: mode.id,
+                    provider_id: provider_id.as_deref(),
                 },
                 &params,
                 &mut chat_messages,
@@ -3975,6 +3982,7 @@ mod tests {
                 tool_defs: &defs,
                 deferred: &none,
                 mode: "work",
+                provider_id: None,
             },
             &params,
             &mut sent,
@@ -3991,6 +3999,7 @@ mod tests {
                 tool_defs: &defs,
                 deferred: &none,
                 mode: "work",
+                provider_id: None,
             },
             &params,
             &mut sent,

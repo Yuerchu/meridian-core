@@ -586,11 +586,13 @@ impl ProviderState {
     }
 
     /// The tools the stored Anthropic blocks name in a `tool_reference` (a
-    /// server tool search's results). The API expands each one from the
-    /// request's `tools` and refuses a request where one is missing, so every
-    /// name here has to stay declared for as long as these blocks are sent.
-    /// A call's own `input` is the model's arguments and is not looked into.
-    pub fn anthropic_tool_references(&self) -> Result<Vec<String>, String> {
+    /// server tool search's results), when those blocks are replayed to
+    /// `model` on `provider_id` (`anthropic_blocks_for_provider`, the same
+    /// test the adapter applies). The API expands each one from the request's
+    /// `tools` and refuses a request where one is missing, so every name here
+    /// has to stay declared for as long as these blocks are sent. A call's own
+    /// `input` is the model's arguments and is not looked into.
+    pub fn anthropic_tool_references(&self, model: &str, provider_id: Option<&str>) -> Result<Vec<String>, String> {
         fn walk(value: &serde_json::Value, out: &mut Vec<String>) {
             match value {
                 serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, out)),
@@ -609,7 +611,7 @@ impl ProviderState {
                 _ => {}
             }
         }
-        let ProviderStatePayload::AnthropicContentBlocks { blocks, .. } = &self.payload else {
+        let Some(blocks) = self.anthropic_blocks_for_provider(model, provider_id) else {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
@@ -1577,7 +1579,17 @@ mod tests {
             .unwrap();
         }
         let state = acc.finish().unwrap();
-        assert_eq!(state.anthropic_tool_references().unwrap(), ["mcp_x"]);
+        assert_eq!(
+            state.anthropic_tool_references("claude-opus-5-5", None).unwrap(),
+            ["mcp_x"]
+        );
+        assert!(
+            state
+                .anthropic_tool_references("claude-sonnet-5-5", None)
+                .unwrap()
+                .is_empty(),
+            "blocks another model will not be sent refer to nothing"
+        );
     }
 
     #[test]

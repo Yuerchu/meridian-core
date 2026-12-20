@@ -106,6 +106,22 @@ pub async fn list_tools(
         .await
 }
 
+/// Every declaration under one of `wire_names`, in any epoch, newest first:
+/// the latest definition a name was declared with comes before older ones.
+pub async fn list_by_wire_names_newest_first(
+    db: &impl Read,
+    conversation_id: &str,
+    wire_names: &[&str],
+) -> Result<Vec<conversation_tool::Model>, DbErr> {
+    conversation_tool::Entity::find()
+        .filter(conversation_tool::Column::ConversationId.eq(conversation_id))
+        .filter(conversation_tool::Column::WireName.is_in(wire_names.iter().copied()))
+        .order_by_desc(conversation_tool::Column::Epoch)
+        .order_by_desc(conversation_tool::Column::Seq)
+        .all(db.conn()?)
+        .await
+}
+
 /// Appends `tools` to the end of an existing epoch as deferred declarations,
 /// in the order given, and returns the rows written. Sequence numbers continue
 /// from the last declaration; allocating them here, inside the caller's write
