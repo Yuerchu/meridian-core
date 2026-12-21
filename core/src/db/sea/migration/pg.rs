@@ -207,14 +207,6 @@ async fn sweep() {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn lock_key_for(schema: &str) -> i64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    schema.hash(&mut hasher);
-    hasher.finish() as i64
-}
-
-#[cfg(any(test, feature = "test-support"))]
 async fn connect(schema: &str, max: u32) -> DatabaseConnection {
     let options = PgConnectOptions::from_str(&url().unwrap())
         .unwrap()
@@ -281,7 +273,15 @@ pub async fn fresh_with_extensions(tables: TableSet, extensions: Vec<String>, ma
         .expect("create test schema");
     admin.close().await.ok();
 
-    let conn = connect(&schema, max).await;
+    // Built the way a host builds it: migrated on a connection of its own,
+    // then served from a shared pool whose connections see no schema until a
+    // transaction scopes them. Every PostgreSQL test therefore runs through
+    // the scope, and one that escapes it fails instead of passing.
+    let pool = shared(max).await;
+    let conn = pool
+        .migration_connection(&schema)
+        .await
+        .expect("open the migration connection");
     migrate(&conn, tables)
         .await
         .unwrap_or_else(|error| panic!("migrating {schema}: {error}"));
@@ -291,7 +291,42 @@ pub async fn fresh_with_extensions(tables: TableSet, extensions: Vec<String>, ma
             .await
             .unwrap_or_else(|error| panic!("extension DDL in {schema}: {error}\n{statement}"));
     }
-    super::super::cap::Db::new_postgres(conn, lock_key_for(&schema))
+    conn.close().await.ok();
+    pool.scoped(&schema)
+        .unwrap_or_else(|error| panic!("scoping {schema}: {error}"))
+}
+
+/// A shared pool on the test database, as a host opens one.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn shared(max: u32) -> super::super::pg_pool::SharedPgPool {
+    let options = PgConnectOptions::from_str(&url().unwrap()).unwrap();
+    super::super::pg_pool::SharedPgPool::connect(options, max)
+        .await
+        .expect("connect the shared test pool")
+}
+
+/// A migrated, empty schema by name, for tests that scope several `Db`s onto
+/// one shared pool. Nothing in it beyond what the migrator builds.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn fresh_schema(tables: TableSet) -> String {
+    sweep().await;
+    let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
+    let admin = admin().await;
+    admin
+        .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .expect("create test schema");
+    admin.close().await.ok();
+    let conn = shared(1)
+        .await
+        .migration_connection(&schema)
+        .await
+        .expect("open the migration connection");
+    migrate(&conn, tables)
+        .await
+        .unwrap_or_else(|error| panic!("migrating {schema}: {error}"));
+    conn.close().await.ok();
+    schema
 }
 
 #[cfg(test)]
@@ -331,16 +366,17 @@ mod tests {
         }
     }
 
-    /// The lock is a constructor invariant, not a convention. Without this,
-    /// `Db::new(pg_connection)` is a quiet way back to READ COMMITTED writes.
+    /// The scope is a constructor invariant, not a convention. Without this,
+    /// `Db::new(pg_connection)` is a quiet way back to unscoped, unlocked
+    /// READ COMMITTED writes.
     #[tokio::test]
-    async fn postgres_pool_cannot_be_constructed_without_a_writer_lock_key() {
+    async fn postgres_pool_cannot_be_constructed_without_a_user_schema() {
         if url().is_none() {
             return;
         }
         let conn = admin().await;
         let bypass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::db::sea::cap::Db::new(conn)));
-        assert!(bypass.is_err(), "Db::new accepted PostgreSQL without a lock key");
+        assert!(bypass.is_err(), "Db::new accepted PostgreSQL without a user schema");
     }
 
     async fn sqlite_final_schema() -> crate::db::sea::introspect::Schema {
@@ -363,7 +399,8 @@ mod tests {
         crate::db::sea::migration::introspect_pg::assert_equivalent(&expected, &actual);
 
         // A second run is an upgrade check, not a request to recreate objects.
-        migrate(conn, TableSet::All).await.unwrap();
+        let again = connect(db.schema().unwrap(), 1).await;
+        migrate(&again, TableSet::All).await.unwrap();
     }
 
     #[tokio::test]

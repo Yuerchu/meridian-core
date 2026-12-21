@@ -411,24 +411,51 @@ pub async fn query_all(db: &impl Read, sql: ReadOnly, values: Vec<Value>) -> Res
     conn.query_all_raw(statement).await
 }
 
+/// Points a PostgreSQL transaction at one user schema: the first statement of
+/// every transaction a scoped `Db` begins, and of every statement it runs on
+/// the pool.
+///
+/// `is_local = true` is the point: the setting ends with the transaction,
+/// committed or rolled back, and the connection goes back to the shared pool
+/// with nothing but `pg_catalog` on its path. `quote_ident` keeps the bound
+/// name an identifier rather than a list.
+#[cfg(feature = "postgres")]
+pub async fn scope_postgres(tx: &sea_orm::DatabaseTransaction, schema: &str) -> Result<(), DbErr> {
+    tx.query_one_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)",
+        [schema.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
 /// Takes PostgreSQL's transaction-scoped writer lock for this capability.
 ///
 /// The SQL stays in this registry rather than in `cap::Db::write`; the lock is
 /// what preserves SQLite `BEGIN IMMEDIATE`'s one-writer-at-a-time contract on
-/// the second backend. `key` is bound, not interpolated.
+/// the second backend. The key is derived by PostgreSQL from the schema name,
+/// so every process and every build computes the same one: a key hashed in
+/// Rust with `DefaultHasher` is not promised to survive a toolchain upgrade,
+/// and two builds of the server running side by side would then both write.
 #[cfg(feature = "postgres")]
-pub async fn lock_postgres_writer(tx: &crate::db::sea::cap::WriteTx, key: i64) -> Result<(), DbErr> {
+pub async fn lock_postgres_writer(tx: &crate::db::sea::cap::WriteTx, schema: &str) -> Result<(), DbErr> {
     use crate::db::sea::cap::sealed::Access;
 
     tx.conn()?
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "SELECT pg_advisory_xact_lock($1)",
-            [key.into()],
+            POSTGRES_WRITER_LOCK,
+            [schema.into()],
         ))
         .await?;
     Ok(())
 }
+
+/// The writer lock, by schema name. Public to the tests that pin the key.
+#[cfg(feature = "postgres")]
+pub(crate) const POSTGRES_WRITER_LOCK: &str =
+    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('meridian_writer:' || $1, 0))";
 
 #[cfg(test)]
 mod tests {

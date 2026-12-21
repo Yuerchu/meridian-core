@@ -123,7 +123,7 @@ jobs:
         # compares the schema CHECK with the Rust predicate — it caught a
         # 63-vs-64 bound divergence when added here.
         run: |
-          cargo test -p meridian-core --features postgres --lib -- db::sea::ops agent:: db::sql db::sea::migration::pg db::sea::migration::introspect_pg the_check_and_is_valid_slug_agree
+          cargo test -p meridian-core --features postgres --lib -- db::sea::ops agent:: db::sql db::sea::migration::pg db::sea::pg_pool db::sea::migration::introspect_pg the_check_and_is_valid_slug_agree
       # S0d: the same suite over a schema that also carries server extension
       # columns. Every core table gains `x_note TEXT` and `x_tier BIGINT NOT
       # NULL DEFAULT 0`, so no test may notice them; removing that DEFAULT in
@@ -133,4 +133,4 @@ jobs:
           MERIDIAN_PG_URL: postgres://postgres:probe@localhost:5432/postgres
           MERIDIAN_PG_TEST_X_COLUMNS: "1"
         run: |
-          cargo test -p meridian-core --features postgres --lib -- db::sea::ops agent:: db::sql db::sea::migration::pg db::sea::migration::introspect_pg the_check_and_is_valid_slug_agree
+          cargo test -p meridian-core --features postgres --lib -- db::sea::ops agent:: db::sql db::sea::migration::pg db::sea::pg_pool db::sea::migration::introspect_pg the_check_and_is_valid_slug_agree

@@ -11,6 +11,8 @@ pub mod cap;
 pub mod legacy;
 pub mod migration;
 pub mod ops;
+#[cfg(feature = "postgres")]
+pub mod pg_pool;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod baseline_gen;
@@ -112,17 +114,14 @@ pub async fn sea_test_db() -> Db {
         return migration::pg::fresh(2).await;
     }
 
-    use self::cap::sealed::Access;
-
-    let db = Db::new(memory_connection().await);
-    let conn = db.conn().expect("no transaction is open yet");
+    let conn = memory_connection().await;
     // As in production: the migration connection has foreign keys off.
     conn.execute_unprepared("PRAGMA foreign_keys = OFF").await.unwrap();
-    bridge::migrate(conn)
+    bridge::migrate(&conn)
         .await
         .expect("failed to migrate the test database");
     conn.execute_unprepared("PRAGMA foreign_keys = ON").await.unwrap();
-    db
+    Db::new(conn)
 }
 
 /// A private in-memory database with nothing in it, on a single connection
