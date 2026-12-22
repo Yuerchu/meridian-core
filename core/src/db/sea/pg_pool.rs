@@ -63,6 +63,11 @@ impl SharedPgPool {
     /// `options` may carry anything else the host wants on every session
     /// (`statement_timeout`, an application name); `search_path` is set last
     /// and so wins over one the host passed.
+    ///
+    /// Do set a `statement_timeout`. Closing a connection whose query was
+    /// cancelled frees its place here and not on the server, and for a read
+    /// that setting is all that ends the query there. A `lock_timeout` is
+    /// replaced inside `Db::write` by its own.
     pub async fn connect(options: PgConnectOptions, max: u32) -> Result<Self, DbErr> {
         let options = options.options([("search_path", UNSCOPED_SEARCH_PATH)]);
         let sqlx = PgPoolOptions::new()
@@ -86,6 +91,10 @@ impl SharedPgPool {
     /// The same pool, for a host's own queries. Every one of them has to name
     /// its schema: unqualified, it sees only `pg_catalog`. Session state set on
     /// a connection lasts until it is returned, and no longer.
+    ///
+    /// Not for `DISCARD ALL` or `DEALLOCATE ALL`: they drop the prepared
+    /// statements sqlx still has cached, and each of those then fails once
+    /// (`26000`) before sqlx prepares it again.
     pub fn sqlx(&self) -> &PgPool {
         &self.sqlx
     }
