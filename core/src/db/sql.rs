@@ -411,23 +411,103 @@ pub async fn query_all(db: &impl Read, sql: ReadOnly, values: Vec<Value>) -> Res
     conn.query_all_raw(statement).await
 }
 
+/// Points a PostgreSQL transaction at one user schema, before anything in the
+/// transaction names a table: in every transaction a scoped `Db` begins, and
+/// around every statement it runs on the pool.
+///
+/// `is_local = true` is the point: the setting ends with the transaction,
+/// committed or rolled back, and the connection goes back to the shared pool
+/// with nothing but `pg_catalog` on its path. `quote_ident` keeps the bound
+/// name an identifier rather than a list.
+#[cfg(feature = "postgres")]
+pub async fn scope_postgres(tx: &sea_orm::DatabaseTransaction, schema: &str) -> Result<(), DbErr> {
+    tx.query_one_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)",
+        [schema.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
 /// Takes PostgreSQL's transaction-scoped writer lock for this capability.
 ///
 /// The SQL stays in this registry rather than in `cap::Db::write`; the lock is
 /// what preserves SQLite `BEGIN IMMEDIATE`'s one-writer-at-a-time contract on
-/// the second backend. `key` is bound, not interpolated.
+/// the second backend. The key is derived by PostgreSQL from the schema name,
+/// so every process and every build computes the same one: a key hashed in
+/// Rust with `DefaultHasher` is not promised to survive a toolchain upgrade,
+/// and two builds of the server running side by side would then both write.
+///
+/// It waits as long as SQLite waits for its write lock and then fails, and so
+/// does any other lock this transaction meets: a writer holds a connection of
+/// the shared pool, and a caller that gives up does not end the wait on the
+/// server.
 #[cfg(feature = "postgres")]
-pub async fn lock_postgres_writer(tx: &crate::db::sea::cap::WriteTx, key: i64) -> Result<(), DbErr> {
+pub async fn lock_postgres_writer(tx: &crate::db::sea::cap::WriteTx, schema: &str) -> Result<(), DbErr> {
     use crate::db::sea::cap::sealed::Access;
 
-    tx.conn()?
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT pg_advisory_xact_lock($1)",
-            [key.into()],
-        ))
+    let conn = tx.conn()?;
+    conn.execute_unprepared(&format!("SET LOCAL lock_timeout = {}", crate::db::BUSY_TIMEOUT_MS))
         .await?;
+    conn.query_one_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        POSTGRES_WRITER_LOCK,
+        [schema.into()],
+    ))
+    .await?;
     Ok(())
+}
+
+/// The writer lock, by schema name.
+#[cfg(feature = "postgres")]
+pub(in crate::db) const POSTGRES_WRITER_LOCK: &str =
+    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('meridian_writer:' || $1, 0))";
+
+/// Undoes whatever a borrower left on a session before the next one gets it.
+/// `false`, like an error, means the connection has to be closed instead.
+///
+/// The `ROLLBACK` is for a transaction a host opened with a bare `BEGIN`: sqlx
+/// does not know of it and would hand the connection on with it open, so that
+/// the next borrower's `COMMIT` committed both. It is sent every time because
+/// nothing sqlx exposes says whether one is open. PostgreSQL warns when none
+/// is, which is every ordinary release, hence `client_min_messages` around it.
+/// A transaction that has already failed refuses even that `SET`; the error
+/// closes the connection.
+///
+/// The rest is what PostgreSQL documents `DISCARD ALL` to do, without its
+/// `DEALLOCATE ALL` and `DISCARD PLANS`: sqlx keeps prepared statements by name
+/// on the connection, and dropping them behind its back would break the next
+/// query that uses one. Resetting everything rather than looking for known
+/// leftovers is the point. A role, a replication mode, a temporary table that
+/// shadows a user's own, a held advisory lock: each is a different way to reach
+/// another user's rows or block their writes, and a list of checks would have to
+/// name them all. (`RESET SESSION AUTHORIZATION` restores the role as well.)
+///
+/// What is left out is the one thing checked for: a statement a host named
+/// itself with SQL `PREPARE`, which the next borrower could `EXECUTE`.
+///
+/// `RESET` goes back to what the connection was opened with, so the pool's own
+/// `search_path` and a host's `statement_timeout` survive it.
+#[cfg(feature = "postgres")]
+pub(in crate::db) async fn reset_postgres_session(conn: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
+    use sqlx::Row;
+
+    let row = sqlx::raw_sql(
+        "SET client_min_messages = error; \
+         ROLLBACK; \
+         RESET SESSION AUTHORIZATION; \
+         RESET ALL; \
+         CLOSE ALL; \
+         UNLISTEN *; \
+         DISCARD TEMP; \
+         DISCARD SEQUENCES; \
+         SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.pg_prepared_statements WHERE from_sql), \
+                pg_catalog.pg_advisory_unlock_all()",
+    )
+    .fetch_one(conn)
+    .await?;
+    row.try_get(0)
 }
 
 #[cfg(test)]

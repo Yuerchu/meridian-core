@@ -47,6 +47,8 @@ pub mod m0029_model_profile_derived_capabilities;
 pub mod m0030_conversation_tools;
 #[cfg(feature = "postgres")]
 pub mod pg;
+#[cfg(all(feature = "postgres", test))]
+pub(in crate::db) mod pg_probe;
 #[cfg(feature = "postgres")]
 mod pg_text;
 

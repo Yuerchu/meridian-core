@@ -27,7 +27,8 @@
 //! capture statically.
 
 use sea_orm::{
-    DatabaseConnection, DatabaseTransaction, DbErr, SqliteTransactionMode, TransactionOptions, TransactionTrait,
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr, ExecResult, QueryResult,
+    SqliteTransactionMode, Statement, TransactionOptions, TransactionTrait,
 };
 
 /// Which kind of transaction the current task is inside, for the guard and its
@@ -87,16 +88,51 @@ pub trait Snapshot: Read {}
 
 /// The pool.
 ///
-/// `lock_key` is PostgreSQL-only: [`Db::write`] takes
-/// `pg_advisory_xact_lock` with it so one writer runs at a time, matching
-/// SQLite `BEGIN IMMEDIATE`. SQLite ignores it. The field is named `pool`
-/// rather than `conn`: a field with the sealed accessor's name would change
-/// the compile-fail contract from "method not found" to "private field".
+/// The field is named `pool` rather than `conn`: a field with the sealed
+/// accessor's name would change the compile-fail contract from "method not
+/// found" to "private field".
 #[derive(Clone, Debug)]
 pub struct Db {
-    pool: DatabaseConnection,
+    pool: PoolConn,
+}
+
+/// What [`Db`] hands to an op that reads straight from the pool.
+///
+/// On SQLite it is the pool. On PostgreSQL it is a pool shared by every user
+/// of the instance, whose connections have no user schema on their
+/// `search_path` (see `pg_pool`); `schema` names the one this `Db` is for.
+/// Each statement then runs in a transaction of its own that sets the path
+/// first, so a statement that escapes the scope finds no table instead of
+/// another user's, and nothing about the scope outlives the transaction.
+/// That is still one snapshot per statement, as autocommit was.
+#[derive(Clone, Debug)]
+pub struct PoolConn {
+    inner: DatabaseConnection,
     #[cfg(feature = "postgres")]
-    lock_key: Option<i64>,
+    scope: Option<PgScope>,
+}
+
+/// Which user schema a PostgreSQL [`Db`] is for.
+#[cfg(feature = "postgres")]
+#[derive(Clone, Debug)]
+struct PgScope {
+    schema: std::sync::Arc<str>,
+    /// Writers of this `Db` and its clones line up here before they borrow a
+    /// connection. The database lock is what makes them exclusive; without
+    /// this each would wait for it holding a connection of the shared pool,
+    /// and one user's backlog would leave none for the others.
+    writers: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+#[cfg(feature = "postgres")]
+impl PgScope {
+    /// A turn to write, or a pool timeout. The limit is this wait's own: the
+    /// connection and the database lock that follow have theirs.
+    async fn writer_turn(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, DbErr> {
+        tokio::time::timeout(crate::db::POOL_ACQUIRE_TIMEOUT, self.writers.lock())
+            .await
+            .map_err(|_| DbErr::ConnectionAcquire(sea_orm::ConnAcquireErr::Timeout))
+    }
 }
 
 /// A deferred transaction. Reads only.
@@ -108,31 +144,47 @@ pub struct ReadTx(DatabaseTransaction);
 pub struct WriteTx(DatabaseTransaction);
 
 impl Db {
+    /// SQLite only. The check does not depend on the `postgres` feature: sea-orm
+    /// can hand over a PostgreSQL connection without it, when another crate in
+    /// the build turns its driver on, and that connection would have neither a
+    /// schema nor a writer lock.
     pub fn new(conn: DatabaseConnection) -> Self {
-        #[cfg(feature = "postgres")]
         assert_ne!(
             conn.get_database_backend(),
-            sea_orm::DbBackend::Postgres,
-            "PostgreSQL needs a writer lock key: construct it with Db::new_postgres"
+            DbBackend::Postgres,
+            "PostgreSQL needs a user schema: construct it with SharedPgPool::scoped"
         );
         Self {
-            pool: conn,
-            #[cfg(feature = "postgres")]
-            lock_key: None,
+            pool: PoolConn {
+                inner: conn,
+                #[cfg(feature = "postgres")]
+                scope: None,
+            },
         }
     }
 
-    /// A PostgreSQL pool whose writes serialize on `lock_key`.
-    ///
-    /// One key per user schema: writers of different users do not block each
-    /// other. The key is an `i64` because that is what `pg_advisory_xact_lock`
-    /// takes.
+    /// A PostgreSQL `Db` for one user schema on the shared pool. Every
+    /// transaction it begins sets `search_path` to `schema` first, and its
+    /// writes serialize on a lock derived from the schema name, so writers of
+    /// different users do not block each other. `pg_pool::SharedPgPool::scoped`
+    /// is the only caller, and it has checked the name.
     #[cfg(feature = "postgres")]
-    pub fn new_postgres(conn: DatabaseConnection, lock_key: i64) -> Self {
+    pub(in crate::db) fn scoped_postgres(conn: DatabaseConnection, schema: std::sync::Arc<str>) -> Self {
         Self {
-            pool: conn,
-            lock_key: Some(lock_key),
+            pool: PoolConn {
+                inner: conn,
+                scope: Some(PgScope {
+                    schema,
+                    writers: std::sync::Arc::default(),
+                }),
+            },
         }
+    }
+
+    /// The user schema this `Db` is scoped to; `None` on SQLite.
+    #[cfg(feature = "postgres")]
+    pub fn schema(&self) -> Option<&str> {
+        self.pool.scope.as_ref().map(|scope| &*scope.schema)
     }
 
     /// Runs `f` inside `BEGIN IMMEDIATE`: committed on `Ok`, rolled back on `Err`.
@@ -141,14 +193,27 @@ impl Db {
         E: From<DbErr>,
     {
         refuse_inside_transaction("Db::write")?;
+        #[cfg(feature = "postgres")]
+        let _turn = match &self.pool.scope {
+            Some(scope) => Some(scope.writer_turn().await?),
+            None => None,
+        };
         let options = TransactionOptions {
             sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            // Named rather than left to the server: under a database whose
+            // `default_transaction_isolation` is REPEATABLE READ the snapshot
+            // is fixed by the first statement, which is the wait for the
+            // writer lock. The writer would then hold the lock and still not
+            // see what the previous holder committed.
+            #[cfg(feature = "postgres")]
+            isolation_level: self.pool.scope.as_ref().map(|_| sea_orm::IsolationLevel::ReadCommitted),
             ..Default::default()
         };
-        let tx = WriteTx(self.pool.begin_with_options(options).await?);
+        let tx = WriteTx(self.pool.inner.begin_with_options(options).await?);
         #[cfg(feature = "postgres")]
-        if let Some(key) = self.lock_key {
-            crate::db::sql::lock_postgres_writer(&tx, key).await?;
+        if let Some(scope) = &self.pool.scope {
+            crate::db::sql::lock_postgres_writer(&tx, &scope.schema).await?;
+            crate::db::sql::scope_postgres(&tx.0, &scope.schema).await?;
         }
         let out = ACTIVE_TX.scope(TxMode::Write, f(&tx)).await;
         settle(tx.0, out).await
@@ -163,10 +228,18 @@ impl Db {
         let options = TransactionOptions {
             sqlite_transaction_mode: Some(SqliteTransactionMode::Deferred),
             #[cfg(feature = "postgres")]
-            isolation_level: self.lock_key.map(|_| sea_orm::IsolationLevel::RepeatableRead),
+            isolation_level: self
+                .pool
+                .scope
+                .as_ref()
+                .map(|_| sea_orm::IsolationLevel::RepeatableRead),
             ..Default::default()
         };
-        let tx = ReadTx(self.pool.begin_with_options(options).await?);
+        let tx = ReadTx(self.pool.inner.begin_with_options(options).await?);
+        #[cfg(feature = "postgres")]
+        if let Some(scope) = &self.pool.scope {
+            crate::db::sql::scope_postgres(&tx.0, &scope.schema).await?;
+        }
         let out = ACTIVE_TX.scope(TxMode::Read, f(&tx)).await;
         settle(tx.0, out).await
     }
@@ -199,10 +272,64 @@ async fn settle<T, E: From<DbErr>>(tx: DatabaseTransaction, out: Result<T, E>) -
 }
 
 impl sealed::Access for Db {
-    type Conn = DatabaseConnection;
-    fn conn(&self) -> Result<&DatabaseConnection, DbErr> {
+    type Conn = PoolConn;
+    fn conn(&self) -> Result<&PoolConn, DbErr> {
         refuse_inside_transaction("a pool connection")?;
         Ok(&self.pool)
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl PoolConn {
+    /// A transaction on the pool with this `Db`'s schema set, or `None` on
+    /// SQLite, where the statement goes to the pool as it is.
+    async fn scope(&self) -> Result<Option<DatabaseTransaction>, DbErr> {
+        let Some(scope) = &self.scope else {
+            return Ok(None);
+        };
+        let tx = self.inner.begin().await?;
+        crate::db::sql::scope_postgres(&tx, &scope.schema).await?;
+        Ok(Some(tx))
+    }
+}
+
+/// One statement on the pool. On PostgreSQL it runs in a transaction of its
+/// own with the schema set; see [`PoolConn`].
+macro_rules! on_pool {
+    ($self:ident, $method:ident($arg:expr)) => {{
+        #[cfg(feature = "postgres")]
+        if let Some(tx) = $self.scope().await? {
+            let out = tx.$method($arg).await;
+            return settle(tx, out).await;
+        }
+        $self.inner.$method($arg).await
+    }};
+}
+
+#[async_trait::async_trait]
+impl ConnectionTrait for PoolConn {
+    fn get_database_backend(&self) -> DbBackend {
+        self.inner.get_database_backend()
+    }
+
+    async fn execute_raw(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
+        on_pool!(self, execute_raw(stmt))
+    }
+
+    async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
+        on_pool!(self, execute_unprepared(sql))
+    }
+
+    async fn query_one_raw(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
+        on_pool!(self, query_one_raw(stmt))
+    }
+
+    async fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
+        on_pool!(self, query_all_raw(stmt))
+    }
+
+    fn support_returning(&self) -> bool {
+        self.inner.support_returning()
     }
 }
 
@@ -222,7 +349,8 @@ impl sealed::Access for WriteTx {
 
 // `ConnectionTrait` is deliberately implemented for none of the three: that
 // trait is how SeaORM writes, and implementing it would hand writing back to
-// whoever holds a `Db` or a `ReadTx`.
+// whoever holds a `Db` or a `ReadTx`. `PoolConn` has it, as the pool did, and
+// is reachable only through the sealed accessor.
 impl Read for Db {}
 impl Read for ReadTx {}
 impl Read for WriteTx {}

@@ -206,27 +206,6 @@ async fn sweep() {
         .await;
 }
 
-#[cfg(any(test, feature = "test-support"))]
-fn lock_key_for(schema: &str) -> i64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    schema.hash(&mut hasher);
-    hasher.finish() as i64
-}
-
-#[cfg(any(test, feature = "test-support"))]
-async fn connect(schema: &str, max: u32) -> DatabaseConnection {
-    let options = PgConnectOptions::from_str(&url().unwrap())
-        .unwrap()
-        .options([("search_path", schema)]);
-    let pool = PgPoolOptions::new()
-        .max_connections(max)
-        .connect_with(options)
-        .await
-        .expect("connect test pool");
-    sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool(pool)
-}
-
 /// Adds the S0d compatibility columns to every application table when the
 /// PostgreSQL CI job sets `MERIDIAN_PG_TEST_X_COLUMNS=1`.
 #[cfg(any(test, feature = "test-support"))]
@@ -272,6 +251,42 @@ pub async fn fresh(max: u32) -> super::super::cap::Db {
 
 #[cfg(any(test, feature = "test-support"))]
 pub async fn fresh_with_extensions(tables: TableSet, extensions: Vec<String>, max: u32) -> super::super::cap::Db {
+    // Built the way a host builds it: migrated on a connection of its own,
+    // then served from a shared pool whose connections see no schema until a
+    // transaction scopes them. Every PostgreSQL test therefore runs through
+    // the scope, and one that escapes it fails instead of passing.
+    let pool = shared(max).await;
+    let schema = new_schema(&pool, tables, extensions).await;
+    pool.scoped(&schema)
+        .unwrap_or_else(|error| panic!("scoping {schema}: {error}"))
+}
+
+/// A shared pool on the test database, as a host opens one.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn shared(max: u32) -> super::super::pg_pool::SharedPgPool {
+    shared_with_defaults(max, &[]).await
+}
+
+/// [`shared`], with session defaults a deployment may have set on its server.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn shared_with_defaults(max: u32, defaults: &[(&str, &str)]) -> super::super::pg_pool::SharedPgPool {
+    let options = PgConnectOptions::from_str(&url().unwrap())
+        .unwrap()
+        .options(defaults.iter().copied());
+    super::super::pg_pool::SharedPgPool::connect(options, max)
+        .await
+        .expect("connect the shared test pool")
+}
+
+/// A migrated, empty schema by name, for tests that scope several `Db`s onto
+/// one shared pool. The same schema [`fresh`] builds, `x_` columns included.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn fresh_schema(tables: TableSet) -> String {
+    new_schema(&shared(1).await, tables, Vec::new()).await
+}
+
+#[cfg(any(test, feature = "test-support"))]
+async fn new_schema(pool: &super::super::pg_pool::SharedPgPool, tables: TableSet, extensions: Vec<String>) -> String {
     sweep().await;
     let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
     let admin = admin().await;
@@ -281,7 +296,10 @@ pub async fn fresh_with_extensions(tables: TableSet, extensions: Vec<String>, ma
         .expect("create test schema");
     admin.close().await.ok();
 
-    let conn = connect(&schema, max).await;
+    let conn = pool
+        .migration_connection(&schema)
+        .await
+        .expect("open the migration connection");
     migrate(&conn, tables)
         .await
         .unwrap_or_else(|error| panic!("migrating {schema}: {error}"));
@@ -291,7 +309,8 @@ pub async fn fresh_with_extensions(tables: TableSet, extensions: Vec<String>, ma
             .await
             .unwrap_or_else(|error| panic!("extension DDL in {schema}: {error}\n{statement}"));
     }
-    super::super::cap::Db::new_postgres(conn, lock_key_for(&schema))
+    conn.close().await.ok();
+    schema
 }
 
 #[cfg(test)]
@@ -331,16 +350,17 @@ mod tests {
         }
     }
 
-    /// The lock is a constructor invariant, not a convention. Without this,
-    /// `Db::new(pg_connection)` is a quiet way back to READ COMMITTED writes.
+    /// The scope is a constructor invariant, not a convention. Without this,
+    /// `Db::new(pg_connection)` is a quiet way back to unscoped, unlocked
+    /// READ COMMITTED writes.
     #[tokio::test]
-    async fn postgres_pool_cannot_be_constructed_without_a_writer_lock_key() {
+    async fn postgres_pool_cannot_be_constructed_without_a_user_schema() {
         if url().is_none() {
             return;
         }
         let conn = admin().await;
         let bypass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::db::sea::cap::Db::new(conn)));
-        assert!(bypass.is_err(), "Db::new accepted PostgreSQL without a lock key");
+        assert!(bypass.is_err(), "Db::new accepted PostgreSQL without a user schema");
     }
 
     async fn sqlite_final_schema() -> crate::db::sea::introspect::Schema {
@@ -363,7 +383,13 @@ mod tests {
         crate::db::sea::migration::introspect_pg::assert_equivalent(&expected, &actual);
 
         // A second run is an upgrade check, not a request to recreate objects.
-        migrate(conn, TableSet::All).await.unwrap();
+        let again = shared(1)
+            .await
+            .migration_connection(db.schema().unwrap())
+            .await
+            .unwrap();
+        migrate(&again, TableSet::All).await.unwrap();
+        again.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -475,11 +501,12 @@ mod tests {
         if url().is_none() {
             return;
         }
-        use crate::db::sea::cap::sealed::Access;
         use crate::db::sea::equivalence_tests::{ACCEPTED, REFUSED, REFUSED_BY_A_KEY};
 
-        let db = fresh(1).await;
-        let conn = db.conn().unwrap();
+        // One session throughout, because the fixtures turn a session setting
+        // on and off; the shared pool resets those between statements.
+        let schema = fresh_schema(TableSet::All).await;
+        let conn = shared(1).await.migration_connection(&schema).await.unwrap();
         // The SQLite fixture suite runs these rows with foreign_keys=OFF so a
         // CHECK failure cannot be masked by an unrelated missing parent. The
         // disposable CI database's superuser can establish the same premise.

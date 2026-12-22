@@ -6,11 +6,11 @@
 
 use std::collections::BTreeMap;
 
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, Statement};
+use sea_orm::{ConnectionTrait, DbErr, Statement};
 
 use super::super::introspect::{Column, ForeignKey, Index, IndexColumn, Schema, Table, Trigger, affinity};
 
-async fn rows(conn: &DatabaseConnection, sql: &str) -> Result<Vec<sea_orm::QueryResult>, DbErr> {
+async fn rows(conn: &impl ConnectionTrait, sql: &str) -> Result<Vec<sea_orm::QueryResult>, DbErr> {
     conn.query_all_raw(Statement::from_string(sea_orm::DbBackend::Postgres, sql))
         .await
 }
@@ -113,7 +113,7 @@ fn predicate(text: &str) -> String {
 
 /// Reads the current PostgreSQL schema into the same vocabulary as SQLite's
 /// introspector. Constraint-backed indexes are excluded, like sqlite_autoindex.
-pub async fn read(conn: &DatabaseConnection) -> Result<Schema, DbErr> {
+pub async fn read(conn: &impl ConnectionTrait) -> Result<Schema, DbErr> {
     let mut tables = BTreeMap::<String, Table>::new();
     for row in rows(
         conn,
