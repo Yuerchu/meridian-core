@@ -35,6 +35,7 @@ pub const PLAN_REVIEW_UPDATED_CHANNEL: &str = "plan-review-updated";
 pub const MEDIA_GENERATION_UPDATED_CHANNEL: &str = "media-generation-updated";
 pub const ACP_AUTH_REQUIRED_CHANNEL: &str = "acp-auth-required";
 pub const ACP_TERMINAL_AUTH_CHANNEL: &str = "acp-terminal-auth";
+pub const CREDITS_UPDATED_CHANNEL: &str = "credits-updated";
 
 /// A conversation row changed and every client must re-read it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +181,22 @@ pub enum CompactOutcome {
     RemoteCompacted,
     Fallback,
     Failed,
+}
+
+/// A user's credit balance changed (grant, adjustment, hold, or settlement).
+///
+/// Emitted on the affected user's event bus (`credits-updated`). Carries only
+/// member-safe fields (never upstream `cost_*` values) and encodes monetary
+/// balance as an exact base-10 [`crate::decimal::Decimal`] string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreditsUpdatedEvent {
+    pub user_id: String,
+    pub currency: String,
+    pub sale_balance: crate::decimal::Decimal,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub transaction_id: Option<String>,
+    pub updated_at: i64,
 }
 
 /// A compaction pass began. Every producer sends the same three fields; manual
@@ -1411,5 +1428,39 @@ mod tests {
         assert_eq!(stop["message_id"], serde_json::Value::Null);
         assert_eq!(stop["input_tokens"], serde_json::Value::Null);
         assert_eq!(stop["output_tokens"], serde_json::Value::Null);
+
+        let credits = serde_json::to_value(CreditsUpdatedEvent {
+            user_id: "u_1".into(),
+            currency: "USD".into(),
+            sale_balance: "42.50".parse().unwrap(),
+            transaction_id: None,
+            updated_at: 1_700_000_000_000,
+        })
+        .unwrap();
+        assert_eq!(credits["sale_balance"], "42.5");
+        assert_eq!(credits["transaction_id"], serde_json::Value::Null);
+        let round_trip: CreditsUpdatedEvent = serde_json::from_value(credits).unwrap();
+        assert_eq!(round_trip.transaction_id, None);
+        assert!(
+            serde_json::from_value::<CreditsUpdatedEvent>(serde_json::json!({
+                "user_id": "u_1",
+                "currency": "USD",
+                "sale_balance": 42.5,
+                "transaction_id": null,
+                "updated_at": 1_700_000_000_000_i64
+            }))
+            .is_err(),
+            "CreditsUpdatedEvent must reject JSON numbers for sale_balance"
+        );
+        assert!(
+            serde_json::from_value::<CreditsUpdatedEvent>(serde_json::json!({
+                "user_id": "u_1",
+                "currency": "USD",
+                "sale_balance": "42.50",
+                "updated_at": 1_700_000_000_000_i64
+            }))
+            .is_err(),
+            "CreditsUpdatedEvent must reject omitted transaction_id"
+        );
     }
 }
