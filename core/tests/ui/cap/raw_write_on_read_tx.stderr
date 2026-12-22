@@ -7,10 +7,10 @@ error[E0277]: the trait bound `ReadTx: ConnectionTrait` is not satisfied
   |             required by a bound introduced by this call
   |
 help: the following other types implement trait `ConnectionTrait`
- --> $CARGO/sea-orm-$VERSION/src/database/db_connection.rs
+ --> src/db/sea/cap.rs
   |
-  | impl ConnectionTrait for DatabaseConnection {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `DatabaseConnection`
+  | impl ConnectionTrait for PoolConn {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `PoolConn`
   |
  ::: $CARGO/sea-orm-$VERSION/src/database/executor.rs
   |
@@ -21,3 +21,8 @@ help: the following other types implement trait `ConnectionTrait`
   |
   | impl ConnectionTrait for DatabaseTransaction {
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `DatabaseTransaction`
+  |
+ ::: $CARGO/sea-orm-$VERSION/src/database/db_connection.rs
+  |
+  | impl ConnectionTrait for DatabaseConnection {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `DatabaseConnection`

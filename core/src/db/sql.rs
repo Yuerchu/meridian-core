@@ -411,9 +411,9 @@ pub async fn query_all(db: &impl Read, sql: ReadOnly, values: Vec<Value>) -> Res
     conn.query_all_raw(statement).await
 }
 
-/// Points a PostgreSQL transaction at one user schema: the first statement of
-/// every transaction a scoped `Db` begins, and of every statement it runs on
-/// the pool.
+/// Points a PostgreSQL transaction at one user schema, before anything in the
+/// transaction names a table: in every transaction a scoped `Db` begins, and
+/// around every statement it runs on the pool.
 ///
 /// `is_local = true` is the point: the setting ends with the transaction,
 /// committed or rolled back, and the connection goes back to the shared pool
@@ -452,10 +452,32 @@ pub async fn lock_postgres_writer(tx: &crate::db::sea::cap::WriteTx, schema: &st
     Ok(())
 }
 
-/// The writer lock, by schema name. Public to the tests that pin the key.
+/// The writer lock, by schema name.
 #[cfg(feature = "postgres")]
-pub(crate) const POSTGRES_WRITER_LOCK: &str =
+pub(in crate::db) const POSTGRES_WRITER_LOCK: &str =
     "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('meridian_writer:' || $1, 0))";
+
+/// Whether a connection may go back to the shared pool: its session
+/// `search_path` is still the unscoped one and it has no temporary schema.
+///
+/// Both are session state that a scope does not undo. A `SET search_path` left
+/// behind would let the next unscoped statement find one user's tables, and
+/// PostgreSQL looks in the temporary schema before anything on `search_path`,
+/// so a leftover temporary `messages` would shadow the real one even inside
+/// another user's scope.
+#[cfg(feature = "postgres")]
+pub(in crate::db) async fn postgres_session_is_unscoped(
+    conn: &mut sqlx::PgConnection,
+    unscoped: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT pg_catalog.current_setting('search_path') OPERATOR(pg_catalog.=) $1 \
+         AND pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.=) 0::pg_catalog.oid",
+    )
+    .bind(unscoped)
+    .fetch_one(conn)
+    .await
+}
 
 #[cfg(test)]
 mod tests {

@@ -113,7 +113,11 @@ jobs:
         shell: bash
         run: bash .github/scripts/require-sherpa-libs.sh
       - name: Clippy (postgres)
-        run: cargo clippy -p meridian-core --all-targets --features postgres -- -D warnings
+        # The second line is what a host's tests build: `test-support` without
+        # `cfg(test)`, where a helper only the unit tests call is dead code.
+        run: |
+          cargo clippy -p meridian-core --all-targets --features postgres -- -D warnings
+          cargo clippy -p meridian-core --lib --features postgres,test-support -- -D warnings
       - name: Postgres ops, agent and registered SQL tests
         env:
           MERIDIAN_PG_URL: postgres://postgres:probe@localhost:5432/postgres

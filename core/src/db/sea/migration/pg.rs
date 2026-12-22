@@ -206,19 +206,6 @@ async fn sweep() {
         .await;
 }
 
-#[cfg(any(test, feature = "test-support"))]
-async fn connect(schema: &str, max: u32) -> DatabaseConnection {
-    let options = PgConnectOptions::from_str(&url().unwrap())
-        .unwrap()
-        .options([("search_path", schema)]);
-    let pool = PgPoolOptions::new()
-        .max_connections(max)
-        .connect_with(options)
-        .await
-        .expect("connect test pool");
-    sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool(pool)
-}
-
 /// Adds the S0d compatibility columns to every application table when the
 /// PostgreSQL CI job sets `MERIDIAN_PG_TEST_X_COLUMNS=1`.
 #[cfg(any(test, feature = "test-support"))]
@@ -264,6 +251,42 @@ pub async fn fresh(max: u32) -> super::super::cap::Db {
 
 #[cfg(any(test, feature = "test-support"))]
 pub async fn fresh_with_extensions(tables: TableSet, extensions: Vec<String>, max: u32) -> super::super::cap::Db {
+    // Built the way a host builds it: migrated on a connection of its own,
+    // then served from a shared pool whose connections see no schema until a
+    // transaction scopes them. Every PostgreSQL test therefore runs through
+    // the scope, and one that escapes it fails instead of passing.
+    let pool = shared(max).await;
+    let schema = new_schema(&pool, tables, extensions).await;
+    pool.scoped(&schema)
+        .unwrap_or_else(|error| panic!("scoping {schema}: {error}"))
+}
+
+/// A shared pool on the test database, as a host opens one.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn shared(max: u32) -> super::super::pg_pool::SharedPgPool {
+    shared_with_defaults(max, &[]).await
+}
+
+/// [`shared`], with session defaults a deployment may have set on its server.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn shared_with_defaults(max: u32, defaults: &[(&str, &str)]) -> super::super::pg_pool::SharedPgPool {
+    let options = PgConnectOptions::from_str(&url().unwrap())
+        .unwrap()
+        .options(defaults.iter().copied());
+    super::super::pg_pool::SharedPgPool::connect(options, max)
+        .await
+        .expect("connect the shared test pool")
+}
+
+/// A migrated, empty schema by name, for tests that scope several `Db`s onto
+/// one shared pool. The same schema [`fresh`] builds, `x_` columns included.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn fresh_schema(tables: TableSet) -> String {
+    new_schema(&shared(1).await, tables, Vec::new()).await
+}
+
+#[cfg(any(test, feature = "test-support"))]
+async fn new_schema(pool: &super::super::pg_pool::SharedPgPool, tables: TableSet, extensions: Vec<String>) -> String {
     sweep().await;
     let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
     let admin = admin().await;
@@ -273,11 +296,6 @@ pub async fn fresh_with_extensions(tables: TableSet, extensions: Vec<String>, ma
         .expect("create test schema");
     admin.close().await.ok();
 
-    // Built the way a host builds it: migrated on a connection of its own,
-    // then served from a shared pool whose connections see no schema until a
-    // transaction scopes them. Every PostgreSQL test therefore runs through
-    // the scope, and one that escapes it fails instead of passing.
-    let pool = shared(max).await;
     let conn = pool
         .migration_connection(&schema)
         .await
@@ -291,40 +309,6 @@ pub async fn fresh_with_extensions(tables: TableSet, extensions: Vec<String>, ma
             .await
             .unwrap_or_else(|error| panic!("extension DDL in {schema}: {error}\n{statement}"));
     }
-    conn.close().await.ok();
-    pool.scoped(&schema)
-        .unwrap_or_else(|error| panic!("scoping {schema}: {error}"))
-}
-
-/// A shared pool on the test database, as a host opens one.
-#[cfg(any(test, feature = "test-support"))]
-pub async fn shared(max: u32) -> super::super::pg_pool::SharedPgPool {
-    let options = PgConnectOptions::from_str(&url().unwrap()).unwrap();
-    super::super::pg_pool::SharedPgPool::connect(options, max)
-        .await
-        .expect("connect the shared test pool")
-}
-
-/// A migrated, empty schema by name, for tests that scope several `Db`s onto
-/// one shared pool. Nothing in it beyond what the migrator builds.
-#[cfg(any(test, feature = "test-support"))]
-pub async fn fresh_schema(tables: TableSet) -> String {
-    sweep().await;
-    let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
-    let admin = admin().await;
-    admin
-        .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
-        .await
-        .expect("create test schema");
-    admin.close().await.ok();
-    let conn = shared(1)
-        .await
-        .migration_connection(&schema)
-        .await
-        .expect("open the migration connection");
-    migrate(&conn, tables)
-        .await
-        .unwrap_or_else(|error| panic!("migrating {schema}: {error}"));
     conn.close().await.ok();
     schema
 }
@@ -399,8 +383,13 @@ mod tests {
         crate::db::sea::migration::introspect_pg::assert_equivalent(&expected, &actual);
 
         // A second run is an upgrade check, not a request to recreate objects.
-        let again = connect(db.schema().unwrap(), 1).await;
+        let again = shared(1)
+            .await
+            .migration_connection(db.schema().unwrap())
+            .await
+            .unwrap();
         migrate(&again, TableSet::All).await.unwrap();
+        again.close().await.unwrap();
     }
 
     #[tokio::test]

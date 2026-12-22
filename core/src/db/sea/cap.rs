@@ -121,11 +121,14 @@ pub struct ReadTx(DatabaseTransaction);
 pub struct WriteTx(DatabaseTransaction);
 
 impl Db {
+    /// SQLite only. The check does not depend on the `postgres` feature: sea-orm
+    /// can hand over a PostgreSQL connection without it, when another crate in
+    /// the build turns its driver on, and that connection would have neither a
+    /// schema nor a writer lock.
     pub fn new(conn: DatabaseConnection) -> Self {
-        #[cfg(feature = "postgres")]
         assert_ne!(
             conn.get_database_backend(),
-            sea_orm::DbBackend::Postgres,
+            DbBackend::Postgres,
             "PostgreSQL needs a user schema: construct it with SharedPgPool::scoped"
         );
         Self {
@@ -166,13 +169,24 @@ impl Db {
         refuse_inside_transaction("Db::write")?;
         let options = TransactionOptions {
             sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            // Named rather than left to the server: under a database whose
+            // `default_transaction_isolation` is REPEATABLE READ the snapshot
+            // is fixed by the first statement, which is the wait for the
+            // writer lock. The writer would then hold the lock and still not
+            // see what the previous holder committed.
+            #[cfg(feature = "postgres")]
+            isolation_level: self
+                .pool
+                .schema
+                .as_ref()
+                .map(|_| sea_orm::IsolationLevel::ReadCommitted),
             ..Default::default()
         };
         let tx = WriteTx(self.pool.inner.begin_with_options(options).await?);
         #[cfg(feature = "postgres")]
         if let Some(schema) = &self.pool.schema {
-            crate::db::sql::scope_postgres(&tx.0, schema).await?;
             crate::db::sql::lock_postgres_writer(&tx, schema).await?;
+            crate::db::sql::scope_postgres(&tx.0, schema).await?;
         }
         let out = ACTIVE_TX.scope(TxMode::Write, f(&tx)).await;
         settle(tx.0, out).await
