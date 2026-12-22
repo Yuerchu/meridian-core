@@ -1,7 +1,7 @@
 //! What the shared-pool tests ask PostgreSQL directly. The statements are here
 //! because native SQL stays under `db/sql.rs` and `db/sea/migration/`.
 
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::{AssertSqlSafe, Connection, PgPool, Row};
 
 use crate::db::sea::pg_pool::SharedPgPool;
 use crate::db::sql::POSTGRES_WRITER_LOCK;
@@ -53,21 +53,101 @@ pub async fn unscoped_create(pool: &SharedPgPool) -> Result<(), String> {
         .map_err(code)
 }
 
-/// A host that sets the session's `search_path` and gives the connection back.
-pub async fn leave_search_path(pool: &SharedPgPool, schema: &str) {
-    sqlx::query("SELECT pg_catalog.set_config('search_path', $1, false)")
-        .bind(schema)
-        .execute(pool.sqlx())
-        .await
-        .unwrap();
+/// The session state one borrower could leave for the next, as it is now.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Session {
+    pub search_path: String,
+    pub statement_timeout: String,
+    pub session_replication_role: String,
+    pub session_user: String,
+    pub current_user: String,
+    pub has_temp_tables: bool,
+    pub advisory_locks: i64,
+    pub in_a_transaction: bool,
 }
 
-/// A host that makes a temporary `preferences` and gives the connection back.
-pub async fn leave_temporary_preferences(pool: &SharedPgPool) {
-    sqlx::query("CREATE TEMPORARY TABLE preferences (key text, value text, updated_at bigint)")
-        .execute(pool.sqlx())
-        .await
-        .unwrap();
+pub async fn session(pool: &SharedPgPool) -> Session {
+    session_of(pool.sqlx()).await
+}
+
+pub async fn session_of(pool: &PgPool) -> Session {
+    // The simple protocol, as in `reset_postgres_session`. A prepared statement
+    // is parsed in one message and run in a later one, so its transaction is
+    // always older than the statement and `in_a_transaction` would always hold.
+    let row = sqlx::raw_sql(
+        "SELECT pg_catalog.current_setting('search_path') AS search_path, \
+                pg_catalog.current_setting('statement_timeout') AS statement_timeout, \
+                pg_catalog.current_setting('session_replication_role') AS session_replication_role, \
+                session_user::text AS session_user, \
+                current_user::text AS current_user, \
+                EXISTS (SELECT 1 FROM pg_catalog.pg_class \
+                        WHERE relnamespace = pg_catalog.pg_my_temp_schema()) AS has_temp_tables, \
+                (SELECT count(*) FROM pg_catalog.pg_locks \
+                 WHERE locktype = 'advisory' AND pid = pg_catalog.pg_backend_pid()) AS advisory_locks, \
+                pg_catalog.transaction_timestamp() <> pg_catalog.statement_timestamp() AS in_a_transaction",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    Session {
+        search_path: row.get("search_path"),
+        statement_timeout: row.get("statement_timeout"),
+        session_replication_role: row.get("session_replication_role"),
+        session_user: row.get("session_user"),
+        current_user: row.get("current_user"),
+        has_temp_tables: row.get("has_temp_tables"),
+        advisory_locks: row.get("advisory_locks"),
+        in_a_transaction: row.get("in_a_transaction"),
+    }
+}
+
+/// What a host's own query can leave on a connection it gives back.
+#[derive(Clone, Copy, Debug)]
+pub enum Leftover {
+    SearchPath,
+    ReplicationRole,
+    Role,
+    SessionAuthorization,
+    TemporaryTable,
+    WriterLock,
+    OpenTransaction,
+}
+
+impl Leftover {
+    pub const ALL: [Self; 7] = [
+        Self::SearchPath,
+        Self::ReplicationRole,
+        Self::Role,
+        Self::SessionAuthorization,
+        Self::TemporaryTable,
+        Self::WriterLock,
+        Self::OpenTransaction,
+    ];
+}
+
+/// Borrows a connection, leaves `left` on it and gives it back. `mine` is a
+/// schema the leftover points at, `theirs` the one it could harm.
+pub async fn leave(pool: &SharedPgPool, left: Leftover, mine: &str, theirs: &str) {
+    let sql = match left {
+        Leftover::SearchPath => format!("SET search_path = {mine}"),
+        Leftover::ReplicationRole => "SET session_replication_role = replica".into(),
+        Leftover::Role => "SET ROLE pg_monitor".into(),
+        Leftover::SessionAuthorization => "SET SESSION AUTHORIZATION pg_monitor".into(),
+        Leftover::TemporaryTable => {
+            "CREATE TEMPORARY TABLE preferences (key text, value text, updated_at bigint)".into()
+        }
+        Leftover::WriterLock => {
+            format!(
+                "SELECT pg_catalog.pg_advisory_lock({})",
+                KEY.replace("$1", &format!("'{theirs}'"))
+            )
+        }
+        Leftover::OpenTransaction => format!("BEGIN; SET LOCAL search_path = {mine}"),
+    };
+    let mut conn = pool.sqlx().acquire().await.unwrap();
+    sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut *conn).await.unwrap();
+    // Round trip, so that what follows is the state after `sql` and not a race.
+    conn.ping().await.unwrap();
 }
 
 /// Runs the lock statement `Db::write` runs and reads back which advisory keys

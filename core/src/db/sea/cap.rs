@@ -109,7 +109,30 @@ pub struct Db {
 pub struct PoolConn {
     inner: DatabaseConnection,
     #[cfg(feature = "postgres")]
-    schema: Option<std::sync::Arc<str>>,
+    scope: Option<PgScope>,
+}
+
+/// Which user schema a PostgreSQL [`Db`] is for.
+#[cfg(feature = "postgres")]
+#[derive(Clone, Debug)]
+struct PgScope {
+    schema: std::sync::Arc<str>,
+    /// Writers of this `Db` and its clones line up here before they borrow a
+    /// connection. The database lock is what makes them exclusive; without
+    /// this each would wait for it holding a connection of the shared pool,
+    /// and one user's backlog would leave none for the others.
+    writers: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+#[cfg(feature = "postgres")]
+impl PgScope {
+    /// A turn to write. Waits as long as for a pool connection and no longer:
+    /// it stands in for that wait.
+    async fn writer_turn(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, DbErr> {
+        tokio::time::timeout(crate::db::POOL_ACQUIRE_TIMEOUT, self.writers.lock())
+            .await
+            .map_err(|_| DbErr::ConnectionAcquire(sea_orm::ConnAcquireErr::Timeout))
+    }
 }
 
 /// A deferred transaction. Reads only.
@@ -135,7 +158,7 @@ impl Db {
             pool: PoolConn {
                 inner: conn,
                 #[cfg(feature = "postgres")]
-                schema: None,
+                scope: None,
             },
         }
     }
@@ -150,7 +173,10 @@ impl Db {
         Self {
             pool: PoolConn {
                 inner: conn,
-                schema: Some(schema),
+                scope: Some(PgScope {
+                    schema,
+                    writers: std::sync::Arc::default(),
+                }),
             },
         }
     }
@@ -158,7 +184,7 @@ impl Db {
     /// The user schema this `Db` is scoped to; `None` on SQLite.
     #[cfg(feature = "postgres")]
     pub fn schema(&self) -> Option<&str> {
-        self.pool.schema.as_deref()
+        self.pool.scope.as_ref().map(|scope| &*scope.schema)
     }
 
     /// Runs `f` inside `BEGIN IMMEDIATE`: committed on `Ok`, rolled back on `Err`.
@@ -167,6 +193,11 @@ impl Db {
         E: From<DbErr>,
     {
         refuse_inside_transaction("Db::write")?;
+        #[cfg(feature = "postgres")]
+        let _turn = match &self.pool.scope {
+            Some(scope) => Some(scope.writer_turn().await?),
+            None => None,
+        };
         let options = TransactionOptions {
             sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
             // Named rather than left to the server: under a database whose
@@ -175,18 +206,14 @@ impl Db {
             // writer lock. The writer would then hold the lock and still not
             // see what the previous holder committed.
             #[cfg(feature = "postgres")]
-            isolation_level: self
-                .pool
-                .schema
-                .as_ref()
-                .map(|_| sea_orm::IsolationLevel::ReadCommitted),
+            isolation_level: self.pool.scope.as_ref().map(|_| sea_orm::IsolationLevel::ReadCommitted),
             ..Default::default()
         };
         let tx = WriteTx(self.pool.inner.begin_with_options(options).await?);
         #[cfg(feature = "postgres")]
-        if let Some(schema) = &self.pool.schema {
-            crate::db::sql::lock_postgres_writer(&tx, schema).await?;
-            crate::db::sql::scope_postgres(&tx.0, schema).await?;
+        if let Some(scope) = &self.pool.scope {
+            crate::db::sql::lock_postgres_writer(&tx, &scope.schema).await?;
+            crate::db::sql::scope_postgres(&tx.0, &scope.schema).await?;
         }
         let out = ACTIVE_TX.scope(TxMode::Write, f(&tx)).await;
         settle(tx.0, out).await
@@ -203,15 +230,15 @@ impl Db {
             #[cfg(feature = "postgres")]
             isolation_level: self
                 .pool
-                .schema
+                .scope
                 .as_ref()
                 .map(|_| sea_orm::IsolationLevel::RepeatableRead),
             ..Default::default()
         };
         let tx = ReadTx(self.pool.inner.begin_with_options(options).await?);
         #[cfg(feature = "postgres")]
-        if let Some(schema) = &self.pool.schema {
-            crate::db::sql::scope_postgres(&tx.0, schema).await?;
+        if let Some(scope) = &self.pool.scope {
+            crate::db::sql::scope_postgres(&tx.0, &scope.schema).await?;
         }
         let out = ACTIVE_TX.scope(TxMode::Read, f(&tx)).await;
         settle(tx.0, out).await
@@ -257,11 +284,11 @@ impl PoolConn {
     /// A transaction on the pool with this `Db`'s schema set, or `None` on
     /// SQLite, where the statement goes to the pool as it is.
     async fn scope(&self) -> Result<Option<DatabaseTransaction>, DbErr> {
-        let Some(schema) = &self.schema else {
+        let Some(scope) = &self.scope else {
             return Ok(None);
         };
         let tx = self.inner.begin().await?;
-        crate::db::sql::scope_postgres(&tx, schema).await?;
+        crate::db::sql::scope_postgres(&tx, &scope.schema).await?;
         Ok(Some(tx))
     }
 }

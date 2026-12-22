@@ -14,10 +14,13 @@
 //! transaction's end undoes whether it committed or not.
 //!
 //! A host's own queries go through [`SharedPgPool::sqlx`] and are not held to
-//! that: a session-level `SET search_path` or a temporary table would outlive
-//! the borrower. So every connection is checked as it comes back
-//! (`db::sql::postgres_session_is_unscoped`), and one that carries either is
-//! closed rather than handed to the next user.
+//! that: a session-level `SET`, a role, a temporary table or an advisory lock
+//! would outlive the borrower. So every connection has its session reset as it
+//! comes back (`db::sql::reset_postgres_session`), and is closed if that fails.
+//!
+//! One pool also means one user could take all of it. Writers of one schema
+//! run one at a time, and each would wait for its turn holding a connection, so
+//! `Db::write` queues them before they borrow one.
 //!
 //! Migrations do not run here. They create objects, and the migrator expects a
 //! connection whose session `search_path` already names the target schema:
@@ -31,7 +34,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 use super::cap::Db;
 use crate::db::POOL_ACQUIRE_TIMEOUT;
-use crate::db::sql::postgres_session_is_unscoped;
+use crate::db::sql::reset_postgres_session;
 
 /// What a connection's `search_path` is outside any scope.
 const UNSCOPED_SEARCH_PATH: &str = "pg_catalog";
@@ -57,11 +60,11 @@ impl SharedPgPool {
             // `Ok(false)` and an error both close the connection.
             .after_release(|conn, _| {
                 Box::pin(async move {
-                    let clean = postgres_session_is_unscoped(conn, UNSCOPED_SEARCH_PATH).await?;
-                    if !clean {
-                        tracing::warn!("closed a pooled PostgreSQL connection that came back with session state");
+                    let reusable = reset_postgres_session(conn).await?;
+                    if !reusable {
+                        tracing::warn!("closed a pooled PostgreSQL connection that came back inside a transaction");
                     }
-                    Ok(clean)
+                    Ok(reusable)
                 })
             })
             .connect_with(options)
@@ -72,8 +75,8 @@ impl SharedPgPool {
     }
 
     /// The same pool, for a host's own queries. Every one of them has to name
-    /// its schema: unqualified, it sees only `pg_catalog`. A connection left
-    /// with a different `search_path` or a temporary table is closed on return.
+    /// its schema: unqualified, it sees only `pg_catalog`. Session state set on
+    /// a connection lasts until it is returned, and no longer.
     pub fn sqlx(&self) -> &PgPool {
         &self.sqlx
     }
@@ -82,6 +85,10 @@ impl SharedPgPool {
     ///
     /// Only the name is checked here, not that the schema exists: the first
     /// statement says so if it does not.
+    ///
+    /// Keep one per schema and clone it. Clones share the queue their writers
+    /// wait in; two `Db`s made here for the same schema still write one at a
+    /// time, but the second waits holding a connection.
     pub fn scoped(&self, schema: &str) -> Result<Db, DbErr> {
         let schema = checked_schema_name(schema)?;
         Ok(Db::scoped_postgres(self.sea.clone(), Arc::from(schema)))
@@ -90,11 +97,15 @@ impl SharedPgPool {
     /// A one-connection pool whose session `search_path` is `schema`, for
     /// running `migration::pg::migrate` on it. The caller closes it when the
     /// migration is done; it is not part of this pool and not counted in it.
+    ///
+    /// A `statement_timeout` the host set for its queries does not apply here:
+    /// it bounds what one request may cost, and DDL that rewrites a large table
+    /// or waits for a lock would be cut off half way through an upgrade.
     pub async fn migration_connection(&self, schema: &str) -> Result<DatabaseConnection, DbErr> {
         let schema = checked_schema_name(schema)?;
         let options = (*self.sqlx.connect_options())
             .clone()
-            .options([("search_path", schema)]);
+            .options([("search_path", schema), ("statement_timeout", "0")]);
         let pool = PgPoolOptions::new()
             .max_connections(1)
             .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
@@ -183,47 +194,149 @@ mod tests {
         assert_eq!(probe::search_path(&pool).await, "pg_catalog");
     }
 
-    /// What a host's own query leaves on the session does not reach the next
+    /// Nothing a host's own query leaves on the session reaches the next
     /// borrower. One connection, so the next borrower would get exactly it.
     #[tokio::test]
-    async fn a_connection_with_session_state_is_not_handed_on() {
+    async fn session_state_does_not_reach_the_next_borrower() {
+        if url().is_none() {
+            return;
+        }
+        let pool = shared_with_defaults(1, &[("statement_timeout", "54321")]).await;
+        let schema_a = fresh_schema(TableSet::Server).await;
+        let schema_b = fresh_schema(TableSet::Server).await;
+        let b = pool.scoped(&schema_b).unwrap();
+        b.write(async |tx| preference::set(tx, "who", "b", 1).await)
+            .await
+            .unwrap();
+        let observer = shared(1).await;
+        let clean = probe::session(&pool).await;
+        assert_eq!(clean.search_path, "pg_catalog");
+        assert_eq!(clean.statement_timeout, "54321ms");
+        assert!(!clean.in_a_transaction);
+
+        for left in probe::Leftover::ALL {
+            probe::leave(&pool, left, &schema_a, &schema_b).await;
+            assert_eq!(probe::session(&pool).await, clean, "{left:?}");
+            assert_eq!(probe::unscoped_read(&pool).await, Err("42P01".into()), "{left:?}");
+            assert!(probe::writer_lock_is_free(&observer, &schema_b).await, "{left:?}");
+            assert_eq!(
+                preference::get(&b, "who").await.unwrap().as_deref(),
+                Some("b"),
+                "{left:?}"
+            );
+        }
+    }
+
+    /// The reset keeps the connection: closing one per release would make the
+    /// pool a queue for new connections.
+    #[tokio::test]
+    async fn an_ordinary_release_keeps_the_connection() {
         if url().is_none() {
             return;
         }
         let pool = shared(1).await;
-        let schema_a = fresh_schema(TableSet::Server).await;
-        let b = pool.scoped(&fresh_schema(TableSet::Server).await).unwrap();
-        b.write(async |tx| preference::set(tx, "who", "b", 1).await)
+        let db = pool.scoped(&fresh_schema(TableSet::Server).await).unwrap();
+        let backend = probe::backend_pid(&pool).await;
+        db.write(async |tx| preference::set(tx, "k", "v", 1).await)
             .await
             .unwrap();
+        preference::get(&db, "k").await.unwrap();
+        assert_eq!(probe::backend_pid(&pool).await, backend);
+    }
 
-        let clean = probe::backend_pid(&pool).await;
-        assert_eq!(
-            probe::backend_pid(&pool).await,
-            clean,
-            "an unmarked connection is reused"
-        );
+    /// Writers of one schema wait for each other before they borrow, so a user
+    /// whose writes pile up cannot take the connections others need.
+    #[tokio::test]
+    async fn queued_writers_do_not_hold_connections() {
+        if url().is_none() {
+            return;
+        }
+        let pool = shared(2).await;
+        let busy = pool.scoped(&fresh_schema(TableSet::Server).await).unwrap();
+        let other = pool.scoped(&fresh_schema(TableSet::Server).await).unwrap();
 
-        probe::leave_search_path(&pool, &schema_a).await;
-        assert_eq!(probe::unscoped_read(&pool).await, Err("42P01".into()));
-        assert_eq!(probe::search_path(&pool).await, "pg_catalog");
-        let second = probe::backend_pid(&pool).await;
-        assert_ne!(second, clean, "the marked connection was reused");
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let holder = tokio::spawn({
+            let busy = busy.clone();
+            async move {
+                busy.write(async |tx| {
+                    preference::set(tx, "n", "0", 1).await?;
+                    held_tx.send(()).unwrap();
+                    release_rx.await.unwrap();
+                    Ok::<_, DbErr>(())
+                })
+                .await
+            }
+        });
+        held_rx.await.unwrap();
+        let queued = (0..4)
+            .map(|n| {
+                let busy = busy.clone();
+                tokio::spawn(async move {
+                    busy.write(async |tx| preference::set(tx, "n", &n.to_string(), 2).await)
+                        .await
+                })
+            })
+            .collect::<Vec<_>>();
+        // One connection is held and one is left. Every round has to get it; a
+        // queued writer that took it would keep it until the release below.
+        for round in 0..20 {
+            other
+                .write(async |tx| preference::set(tx, "r", &round.to_string(), 1).await)
+                .await
+                .unwrap_or_else(|error| panic!("round {round}: {error}"));
+        }
+        assert!(queued.iter().all(|writer| !writer.is_finished()));
+        release_tx.send(()).unwrap();
+        holder.await.unwrap().unwrap();
+        for writer in queued {
+            writer.await.unwrap().unwrap();
+        }
+    }
 
-        // Shadows `preferences` for whoever holds the session, scoped or not.
-        probe::leave_temporary_preferences(&pool).await;
-        assert_eq!(preference::get(&b, "who").await.unwrap().as_deref(), Some("b"));
-        assert_ne!(
-            probe::backend_pid(&pool).await,
-            second,
-            "the marked connection was reused"
-        );
+    /// The host's `statement_timeout` is for its queries, not for migrations.
+    #[tokio::test]
+    async fn a_migration_connection_has_no_statement_timeout() {
+        if url().is_none() {
+            return;
+        }
+        let pool = shared_with_defaults(1, &[("statement_timeout", "54321")]).await;
+        let schema = fresh_schema(TableSet::Server).await;
+        let conn = pool.migration_connection(&schema).await.unwrap();
+        let session = probe::session_of(conn.get_postgres_connection_pool()).await;
+        assert_eq!(session.search_path, schema);
+        assert_eq!(session.statement_timeout, "0");
+        conn.close().await.unwrap();
+    }
+
+    /// `scope_postgres` on its own, where no reset on release can undo a
+    /// setting that outlived the transaction.
+    #[tokio::test]
+    async fn a_scope_is_local_to_its_transaction() {
+        use sea_orm::TransactionTrait;
+
+        if url().is_none() {
+            return;
+        }
+        let home = fresh_schema(TableSet::Server).await;
+        let conn = shared(1).await.migration_connection(&home).await.unwrap();
+        for commit in [true, false] {
+            let tx = conn.begin().await.unwrap();
+            crate::db::sql::scope_postgres(&tx, "u_elsewhere").await.unwrap();
+            if commit {
+                tx.commit().await.unwrap();
+            } else {
+                tx.rollback().await.unwrap();
+            }
+            let session = probe::session_of(conn.get_postgres_connection_pool()).await;
+            assert_eq!(session.search_path, home, "commit: {commit}");
+        }
+        conn.close().await.unwrap();
     }
 
     /// The scope ends with the transaction, whichever way it ends, and with
-    /// the one-statement transaction a pool read opens. On the same backend
-    /// throughout: a scope that outlived its transaction would be caught by the
-    /// check on release, which hides it here and costs a connection each time.
+    /// the one-statement transaction a pool read opens.
     #[tokio::test]
     async fn the_scope_ends_with_the_transaction() {
         if url().is_none() {
@@ -231,8 +344,6 @@ mod tests {
         }
         let pool = shared(1).await;
         let db = pool.scoped(&fresh_schema(TableSet::Server).await).unwrap();
-
-        let backend = probe::backend_pid(&pool).await;
 
         db.write(async |tx| preference::set(tx, "k", "v", 1).await)
             .await
@@ -253,11 +364,6 @@ mod tests {
         assert_eq!(probe::search_path(&pool).await, "pg_catalog", "after a read");
         preference::get(&db, "k").await.unwrap();
         assert_eq!(probe::search_path(&pool).await, "pg_catalog", "after a pool read");
-        assert_eq!(
-            probe::backend_pid(&pool).await,
-            backend,
-            "a scope cost the pool a connection"
-        );
     }
 
     /// The writer lock's key is computed by PostgreSQL from the schema name,

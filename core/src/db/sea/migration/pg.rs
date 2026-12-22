@@ -501,11 +501,12 @@ mod tests {
         if url().is_none() {
             return;
         }
-        use crate::db::sea::cap::sealed::Access;
         use crate::db::sea::equivalence_tests::{ACCEPTED, REFUSED, REFUSED_BY_A_KEY};
 
-        let db = fresh(1).await;
-        let conn = db.conn().unwrap();
+        // One session throughout, because the fixtures turn a session setting
+        // on and off; the shared pool resets those between statements.
+        let schema = fresh_schema(TableSet::All).await;
+        let conn = shared(1).await.migration_connection(&schema).await.unwrap();
         // The SQLite fixture suite runs these rows with foreign_keys=OFF so a
         // CHECK failure cannot be masked by an unrelated missing parent. The
         // disposable CI database's superuser can establish the same premise.

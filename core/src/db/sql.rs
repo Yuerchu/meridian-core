@@ -457,26 +457,42 @@ pub async fn lock_postgres_writer(tx: &crate::db::sea::cap::WriteTx, schema: &st
 pub(in crate::db) const POSTGRES_WRITER_LOCK: &str =
     "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('meridian_writer:' || $1, 0))";
 
-/// Whether a connection may go back to the shared pool: its session
-/// `search_path` is still the unscoped one and it has no temporary schema.
+/// Undoes whatever a borrower left on a session before the next one gets it.
+/// `false` means the connection cannot be reused and has to be closed.
 ///
-/// Both are session state that a scope does not undo. A `SET search_path` left
-/// behind would let the next unscoped statement find one user's tables, and
-/// PostgreSQL looks in the temporary schema before anything on `search_path`,
-/// so a leftover temporary `messages` would shadow the real one even inside
-/// another user's scope.
+/// This is what PostgreSQL documents `DISCARD ALL` to do, without its
+/// `DEALLOCATE ALL` and `DISCARD PLANS`: sqlx keeps prepared statements by name
+/// on the connection, and dropping them behind its back would break the next
+/// query that uses one. Resetting everything rather than looking for known
+/// leftovers is the point. A role, a replication mode, a temporary table that
+/// shadows a user's own, a held advisory lock: each is a different way to reach
+/// another user's rows or block their writes, and a list of checks would have to
+/// name them all. (`RESET SESSION AUTHORIZATION` restores the role as well.)
+///
+/// `RESET` goes back to what the connection was opened with, so the pool's own
+/// `search_path` and a host's `statement_timeout` survive it.
+///
+/// The first column is the one state nothing here can reset. A transaction
+/// opened with a bare `BEGIN` is unknown to sqlx, which would hand the
+/// connection on with it still open. Outside a transaction this statement
+/// starts its own, and the two times are the same by definition.
 #[cfg(feature = "postgres")]
-pub(in crate::db) async fn postgres_session_is_unscoped(
-    conn: &mut sqlx::PgConnection,
-    unscoped: &str,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT pg_catalog.current_setting('search_path') OPERATOR(pg_catalog.=) $1 \
-         AND pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.=) 0::pg_catalog.oid",
+pub(in crate::db) async fn reset_postgres_session(conn: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
+    use sqlx::Row;
+
+    let rows = sqlx::raw_sql(
+        "SELECT pg_catalog.transaction_timestamp() OPERATOR(pg_catalog.=) pg_catalog.statement_timestamp(), \
+                pg_catalog.pg_advisory_unlock_all(); \
+         RESET SESSION AUTHORIZATION; \
+         RESET ALL; \
+         CLOSE ALL; \
+         UNLISTEN *; \
+         DISCARD TEMP; \
+         DISCARD SEQUENCES",
     )
-    .bind(unscoped)
-    .fetch_one(conn)
-    .await
+    .fetch_all(conn)
+    .await?;
+    rows.first().ok_or(sqlx::Error::RowNotFound)?.try_get(0)
 }
 
 #[cfg(test)]
