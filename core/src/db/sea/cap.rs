@@ -126,8 +126,8 @@ struct PgScope {
 
 #[cfg(feature = "postgres")]
 impl PgScope {
-    /// A turn to write. Waits as long as for a pool connection and no longer:
-    /// it stands in for that wait.
+    /// A turn to write, or a pool timeout. The limit is this wait's own: the
+    /// connection and the database lock that follow have theirs.
     async fn writer_turn(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, DbErr> {
         tokio::time::timeout(crate::db::POOL_ACQUIRE_TIMEOUT, self.writers.lock())
             .await

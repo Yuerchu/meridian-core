@@ -63,7 +63,7 @@ pub struct Session {
     pub current_user: String,
     pub has_temp_tables: bool,
     pub advisory_locks: i64,
-    pub in_a_transaction: bool,
+    pub named_statements: i64,
 }
 
 pub async fn session(pool: &SharedPgPool) -> Session {
@@ -71,10 +71,7 @@ pub async fn session(pool: &SharedPgPool) -> Session {
 }
 
 pub async fn session_of(pool: &PgPool) -> Session {
-    // The simple protocol, as in `reset_postgres_session`. A prepared statement
-    // is parsed in one message and run in a later one, so its transaction is
-    // always older than the statement and `in_a_transaction` would always hold.
-    let row = sqlx::raw_sql(
+    let row = sqlx::query(
         "SELECT pg_catalog.current_setting('search_path') AS search_path, \
                 pg_catalog.current_setting('statement_timeout') AS statement_timeout, \
                 pg_catalog.current_setting('session_replication_role') AS session_replication_role, \
@@ -84,7 +81,7 @@ pub async fn session_of(pool: &PgPool) -> Session {
                         WHERE relnamespace = pg_catalog.pg_my_temp_schema()) AS has_temp_tables, \
                 (SELECT count(*) FROM pg_catalog.pg_locks \
                  WHERE locktype = 'advisory' AND pid = pg_catalog.pg_backend_pid()) AS advisory_locks, \
-                pg_catalog.transaction_timestamp() <> pg_catalog.statement_timestamp() AS in_a_transaction",
+                (SELECT count(*) FROM pg_catalog.pg_prepared_statements WHERE from_sql) AS named_statements",
     )
     .fetch_one(pool)
     .await
@@ -97,7 +94,7 @@ pub async fn session_of(pool: &PgPool) -> Session {
         current_user: row.get("current_user"),
         has_temp_tables: row.get("has_temp_tables"),
         advisory_locks: row.get("advisory_locks"),
-        in_a_transaction: row.get("in_a_transaction"),
+        named_statements: row.get("named_statements"),
     }
 }
 
@@ -110,18 +107,22 @@ pub enum Leftover {
     SessionAuthorization,
     TemporaryTable,
     WriterLock,
+    NamedStatement,
     OpenTransaction,
+    FailedTransaction,
 }
 
 impl Leftover {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::SearchPath,
         Self::ReplicationRole,
         Self::Role,
         Self::SessionAuthorization,
         Self::TemporaryTable,
         Self::WriterLock,
+        Self::NamedStatement,
         Self::OpenTransaction,
+        Self::FailedTransaction,
     ];
 }
 
@@ -142,12 +143,41 @@ pub async fn leave(pool: &SharedPgPool, left: Leftover, mine: &str, theirs: &str
                 KEY.replace("$1", &format!("'{theirs}'"))
             )
         }
-        Leftover::OpenTransaction => format!("BEGIN; SET LOCAL search_path = {mine}"),
+        Leftover::NamedStatement => format!("PREPARE whose AS SELECT value FROM {mine}.preferences"),
+        Leftover::OpenTransaction => format!("BEGIN; {}", leftover_row(theirs)),
+        Leftover::FailedTransaction => format!("BEGIN; {}; SELECT 1 / 0", leftover_row(theirs)),
     };
     let mut conn = pool.sqlx().acquire().await.unwrap();
-    sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut *conn).await.unwrap();
+    let ran = sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut *conn).await;
+    assert_eq!(ran.is_err(), matches!(left, Leftover::FailedTransaction), "{ran:?}");
     // Round trip, so that what follows is the state after `sql` and not a race.
     conn.ping().await.unwrap();
+}
+
+fn leftover_row(schema: &str) -> String {
+    format!("INSERT INTO {schema}.preferences (key, value, updated_at) VALUES ('leftover', 'x', 1)")
+}
+
+/// Whether the row an abandoned transaction wrote was committed by anybody.
+pub async fn leftover_row_exists(pool: &SharedPgPool, schema: &str) -> bool {
+    sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM {schema}.preferences WHERE key = 'leftover')"
+    )))
+    .fetch_one(pool.sqlx())
+    .await
+    .unwrap()
+}
+
+/// Takes a schema's writer lock as another process would, until the returned
+/// transaction ends.
+pub async fn hold_writer_lock(pool: &SharedPgPool, schema: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.sqlx().begin().await.unwrap();
+    sqlx::query(POSTGRES_WRITER_LOCK)
+        .bind(schema)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx
 }
 
 /// Runs the lock statement `Db::write` runs and reads back which advisory keys
@@ -181,23 +211,22 @@ pub async fn writer_lock_is_free(pool: &SharedPgPool, schema: &str) -> bool {
     .unwrap()
 }
 
-/// Returns once PostgreSQL shows a session queued on this schema's writer lock.
-pub async fn until_a_writer_waits(pool: &SharedPgPool, schema: &str) {
-    let waits = async |pool: &PgPool| -> bool {
-        sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
-             WHERE locktype = 'advisory' AND NOT granted AND {HELD_KEY} = {KEY})"
+/// Returns once PostgreSQL shows `count` sessions queued on this schema's
+/// writer lock.
+pub async fn until_writers_wait(pool: &SharedPgPool, schema: &str, count: i64) {
+    for _ in 0..200 {
+        let waiting: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT count(*) FROM pg_catalog.pg_locks \
+             WHERE locktype = 'advisory' AND NOT granted AND {HELD_KEY} = {KEY}"
         )))
         .bind(schema)
-        .fetch_one(pool)
+        .fetch_one(pool.sqlx())
         .await
-        .unwrap()
-    };
-    for _ in 0..200 {
-        if waits(pool.sqlx()).await {
+        .unwrap();
+        if waiting >= count {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    panic!("no writer queued on {schema}");
+    panic!("fewer than {count} writers queued on {schema}");
 }

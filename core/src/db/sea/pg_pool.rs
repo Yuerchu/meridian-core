@@ -16,7 +16,8 @@
 //! A host's own queries go through [`SharedPgPool::sqlx`] and are not held to
 //! that: a session-level `SET`, a role, a temporary table or an advisory lock
 //! would outlive the borrower. So every connection has its session reset as it
-//! comes back (`db::sql::reset_postgres_session`), and is closed if that fails.
+//! comes back (`db::sql::reset_postgres_session`), and is closed if that fails
+//! or takes too long.
 //!
 //! One pool also means one user could take all of it. Writers of one schema
 //! run one at a time, and each would wait for its turn holding a connection, so
@@ -27,6 +28,7 @@
 //! [`SharedPgPool::migration_connection`] opens one for that and nothing else.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use sea_orm::{DatabaseConnection, DbErr, SqlxPostgresConnector};
 use sqlx::PgPool;
@@ -35,6 +37,15 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use super::cap::Db;
 use crate::db::POOL_ACQUIRE_TIMEOUT;
 use crate::db::sql::reset_postgres_session;
+
+/// How long a returned connection may take to become clean.
+///
+/// A borrower that was cancelled in the middle of a query leaves it running, and
+/// the reset cannot start before it ends. Until then the connection counts
+/// against the pool, so a few cancelled waits for a lock would take it all.
+/// Closing it frees the place at once; the server ends the query by its own
+/// `lock_timeout` or `statement_timeout`.
+const RESET_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What a connection's `search_path` is outside any scope.
 const UNSCOPED_SEARCH_PATH: &str = "pg_catalog";
@@ -60,11 +71,9 @@ impl SharedPgPool {
             // `Ok(false)` and an error both close the connection.
             .after_release(|conn, _| {
                 Box::pin(async move {
-                    let reusable = reset_postgres_session(conn).await?;
-                    if !reusable {
-                        tracing::warn!("closed a pooled PostgreSQL connection that came back inside a transaction");
-                    }
-                    Ok(reusable)
+                    tokio::time::timeout(RESET_TIMEOUT, reset_postgres_session(conn))
+                        .await
+                        .map_err(|_| sqlx::Error::PoolTimedOut)?
                 })
             })
             .connect_with(options)
@@ -212,10 +221,15 @@ mod tests {
         let clean = probe::session(&pool).await;
         assert_eq!(clean.search_path, "pg_catalog");
         assert_eq!(clean.statement_timeout, "54321ms");
-        assert!(!clean.in_a_transaction);
 
         for left in probe::Leftover::ALL {
             probe::leave(&pool, left, &schema_a, &schema_b).await;
+            // First of all, before a refused statement could abort what is left:
+            // the next borrower's commit commits nothing of the last one's.
+            b.write(async |tx| preference::set(tx, "after", "b", 1).await)
+                .await
+                .unwrap();
+            assert!(!probe::leftover_row_exists(&observer, &schema_b).await, "{left:?}");
             assert_eq!(probe::session(&pool).await, clean, "{left:?}");
             assert_eq!(probe::unscoped_read(&pool).await, Err("42P01".into()), "{left:?}");
             assert!(probe::writer_lock_is_free(&observer, &schema_b).await, "{left:?}");
@@ -293,6 +307,61 @@ mod tests {
         for writer in queued {
             writer.await.unwrap().unwrap();
         }
+    }
+
+    /// A writer that waits for another process gives up, as on SQLite.
+    #[tokio::test]
+    async fn a_writer_does_not_wait_for_the_lock_forever() {
+        if url().is_none() {
+            return;
+        }
+        let schema = fresh_schema(TableSet::Server).await;
+        let elsewhere = shared(1).await;
+        let held = probe::hold_writer_lock(&elsewhere, &schema).await;
+        let db = shared(1).await.scoped(&schema).unwrap();
+        let limit = Duration::from_millis(u64::from(crate::db::BUSY_TIMEOUT_MS)) + Duration::from_secs(3);
+        let refused = tokio::time::timeout(limit, db.write(async |tx| preference::set(tx, "k", "v", 1).await))
+            .await
+            .expect("still waiting for the lock");
+        let error = refused.expect_err("wrote without the lock").to_string();
+        assert!(error.contains("lock timeout"), "{error}");
+        held.rollback().await.unwrap();
+        db.write(async |tx| preference::set(tx, "k", "v", 1).await)
+            .await
+            .unwrap();
+    }
+
+    /// Writers cancelled while they wait on another process give their
+    /// connections back long before the server stops waiting for them.
+    #[tokio::test]
+    async fn cancelled_writers_do_not_keep_the_pool() {
+        if url().is_none() {
+            return;
+        }
+        let busy_schema = fresh_schema(TableSet::Server).await;
+        let elsewhere = shared(1).await;
+        let held = probe::hold_writer_lock(&elsewhere, &busy_schema).await;
+        let observer = shared(1).await;
+        let pool = shared(2).await;
+        let busy = pool.scoped(&busy_schema).unwrap();
+        let other = pool.scoped(&fresh_schema(TableSet::Server).await).unwrap();
+
+        for queued in 1..=2 {
+            let writer = tokio::spawn({
+                let busy = busy.clone();
+                async move { busy.write(async |tx| preference::set(tx, "k", "v", 1).await).await }
+            });
+            probe::until_writers_wait(&observer, &busy_schema, queued).await;
+            writer.abort();
+            assert!(writer.await.unwrap_err().is_cancelled());
+        }
+        let limit = RESET_TIMEOUT + Duration::from_secs(2);
+        assert!(limit < Duration::from_millis(u64::from(crate::db::BUSY_TIMEOUT_MS)));
+        tokio::time::timeout(limit, other.write(async |tx| preference::set(tx, "k", "v", 1).await))
+            .await
+            .expect("cancelled writers still hold every connection")
+            .unwrap();
+        held.rollback().await.unwrap();
     }
 
     /// The host's `statement_timeout` is for its queries, not for migrations.
@@ -429,7 +498,7 @@ mod tests {
             });
             // Not a sleep: PostgreSQL itself reports the second writer queued
             // on this schema's key.
-            probe::until_a_writer_waits(&observer, &schema).await;
+            probe::until_writers_wait(&observer, &schema, 1).await;
             assert!(!waiting.is_finished(), "{isolation}");
             release_tx.send(()).unwrap();
             holder.await.unwrap().unwrap();
