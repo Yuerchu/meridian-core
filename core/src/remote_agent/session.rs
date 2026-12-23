@@ -58,6 +58,13 @@ struct ActiveTurn {
     /// Tool call IDs already announced via `ToolCall` event so late chunks
     /// emit `ToolCallRevised` rather than duplicating cards.
     announced_calls: HashSet<String>,
+    /// Maps each announced `tool_call_id` to the local `assistant` message ID
+    /// that owns its card, so `ChatStreamEvent::ToolResult` always targets the
+    /// assistant bubble rather than the newly inserted `role = "tool"` row.
+    tool_call_owners: HashMap<String, String>,
+    /// Most recent local `assistant` message ID created in this turn (fallback
+    /// if a server tool result arrives for an unannounced call ID).
+    last_assistant_message_id: Option<String>,
     /// Latest completed assistant round awaiting pause dispatch.
     last_completed_round: Option<CompletedRound>,
     /// Last persisted message ID on the active path (parent cursor).
@@ -266,6 +273,8 @@ impl RemoteAgentSession {
                 pending_user_request: Some((append_req_id.clone(), user_msg_id.clone())),
                 open_round: None,
                 announced_calls: HashSet::new(),
+                tool_call_owners: HashMap::new(),
+                last_assistant_message_id: None,
                 last_completed_round: None,
                 parent_id: Some(user_msg_id),
                 input_tokens: None,
@@ -425,6 +434,7 @@ impl RemoteAgentSession {
                     if let Some(delta) = arguments_delta {
                         entry.1.push_str(&delta);
                     }
+                    turn.tool_call_owners.insert(call_id.clone(), local_id.clone());
                     let first = turn.announced_calls.insert(call_id.clone());
                     (entry.0.clone(), entry.1.clone(), first)
                 };
@@ -656,6 +666,7 @@ impl RemoteAgentSession {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(turn) = guard.active_turn.as_mut() {
             turn.parent_id = Some(local_id.clone());
+            turn.last_assistant_message_id = Some(local_id.clone());
             turn.open_round = Some(OpenRound {
                 remote_message_id: remote_message_id.to_owned(),
                 local_message_id: local_id.clone(),
@@ -691,10 +702,10 @@ impl RemoteAgentSession {
                 .unwrap_or_else(|| tc.name.clone());
             let first = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .active_turn
-                    .as_mut()
-                    .is_some_and(|t| t.announced_calls.insert(tc.id.clone()))
+                guard.active_turn.as_mut().is_some_and(|t| {
+                    t.tool_call_owners.insert(tc.id.clone(), local_id.clone());
+                    t.announced_calls.insert(tc.id.clone())
+                })
             };
             let ev = if first {
                 ChatStreamEvent::ToolCall {
@@ -778,12 +789,18 @@ impl RemoteAgentSession {
         content: &str,
         is_error: bool,
     ) {
-        let (turn_id, parent_id) = {
+        let (turn_id, parent_id, owner_assistant_id) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(turn) = guard.active_turn.as_ref() else {
                 return;
             };
-            (turn.turn_id.clone(), turn.parent_id.clone())
+            let owner = turn
+                .tool_call_owners
+                .get(tool_call_id)
+                .cloned()
+                .or_else(|| turn.open_round.as_ref().map(|r| r.local_message_id.clone()))
+                .or_else(|| turn.last_assistant_message_id.clone());
+            (turn.turn_id.clone(), turn.parent_id.clone(), owner)
         };
         let outcome = if is_error {
             ToolOutcome::Error
@@ -840,7 +857,7 @@ impl RemoteAgentSession {
                 result: content.to_owned(),
                 media: Vec::new(),
                 outcome,
-                message_id: local_id,
+                message_id: owner_assistant_id.unwrap_or(local_id),
                 conversation_id: self.conversation_id.clone(),
             });
         }
@@ -969,7 +986,10 @@ impl RemoteAgentSession {
                     is_success,
                     denied,
                 };
-                if let Err(error) = session.persist_and_send_client_result(&turn_id, &result).await {
+                if let Err(error) = session
+                    .persist_and_send_client_result(&turn_id, &assistant_message_id, &result)
+                    .await
+                {
                     session.finish_turn(ChatStopReason::Error, Some(error)).await;
                     return;
                 }
@@ -1000,7 +1020,10 @@ impl RemoteAgentSession {
                 )
                 .await;
 
-                if let Err(error) = session.persist_and_send_client_result(&turn_id, &result).await {
+                if let Err(error) = session
+                    .persist_and_send_client_result(&turn_id, &assistant_message_id, &result)
+                    .await
+                {
                     session.finish_turn(ChatStopReason::Error, Some(error)).await;
                     return;
                 }
@@ -1030,6 +1053,7 @@ impl RemoteAgentSession {
     async fn persist_and_send_client_result(
         &self,
         turn_id: &str,
+        assistant_message_id: &str,
         result: &super::adapter::ClientToolExecutionResult,
     ) -> Result<(), String> {
         let outcome = if result.denied {
@@ -1066,7 +1090,7 @@ impl RemoteAgentSession {
                 result: result.content.clone(),
                 media: Vec::new(),
                 outcome,
-                message_id: local_id,
+                message_id: assistant_message_id.to_owned(),
                 conversation_id: self.conversation_id.clone(),
             });
         }
@@ -1479,6 +1503,269 @@ mod tests {
         assert_eq!(parsed_calls.len(), 1);
         assert_eq!(parsed_calls[0].name, "read_file");
         assert_eq!(persisted[3].content, "File says: hello!");
+
+        // ToolResult stream events must target the owning assistant row, not the
+        // newly inserted `role = "tool"` row, otherwise the frontend leaves the
+        // tool card stuck in `running` and marks subsequent tools as `queued`.
+        {
+            let events = captured_events.lock().unwrap();
+            let tool_result = events
+                .iter()
+                .find(|ev| {
+                    ev.get("type").and_then(|v| v.as_str()) == Some("tool_result")
+                        && ev.get("call_id").and_then(|v| v.as_str()) == Some("call-1")
+                })
+                .expect("client tool should emit ChatStreamEvent::ToolResult");
+            assert_eq!(
+                tool_result.get("message_id").and_then(|v| v.as_str()),
+                Some(persisted[1].id.as_str())
+            );
+            assert_ne!(
+                tool_result.get("message_id").and_then(|v| v.as_str()),
+                Some(persisted[2].id.as_str())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn server_and_client_tool_results_target_their_owning_assistant_message() {
+        struct MixedRoundConn {
+            tx: mpsc::Sender<RemoteAgentEvent>,
+            calls: Mutex<usize>,
+        }
+        #[async_trait]
+        impl RemoteAgentConnection for MixedRoundConn {
+            async fn send_user_message(&self, _req: &str, _content: &str) -> Result<(), String> {
+                Ok(())
+            }
+            async fn request_completion(&self, _req: &str, _tools: &[ExposedToolSpec]) -> Result<(), String> {
+                let n = {
+                    let mut c = self.calls.lock().unwrap();
+                    *c += 1;
+                    *c
+                };
+                if n == 1 {
+                    // Round 1: server-side `code_interpreter` tool call + server result.
+                    let _ = self
+                        .tx
+                        .send(RemoteAgentEvent::ToolCallDelta {
+                            remote_message_id: "rm-a1".into(),
+                            call_id: "call-srv-1".into(),
+                            name: Some("code_interpreter".into()),
+                            arguments_delta: Some(r#"{"code":"print(1)"}"#.into()),
+                            client_tool_ref: None,
+                            confirmation_state: RemoteToolConfirmationState::None,
+                        })
+                        .await;
+                    let _ = self
+                        .tx
+                        .send(RemoteAgentEvent::AssistantRoundComplete {
+                            remote_message_id: "rm-a1".into(),
+                            remote_sequence: Some(2),
+                            content: String::new(),
+                            reasoning: None,
+                            tool_calls: vec![RemoteToolCall {
+                                id: "call-srv-1".into(),
+                                name: "code_interpreter".into(),
+                                arguments: r#"{"code":"print(1)"}"#.into(),
+                                confirmation_state: RemoteToolConfirmationState::None,
+                                client_tool_ref: None,
+                            }],
+                            input_tokens: Some(10),
+                            output_tokens: Some(4),
+                        })
+                        .await;
+                    let _ = self
+                        .tx
+                        .send(RemoteAgentEvent::ServerToolResult {
+                            remote_message_id: Some("rm-t1".into()),
+                            remote_sequence: Some(3),
+                            tool_call_id: "call-srv-1".into(),
+                            content: "1\n".into(),
+                            is_error: false,
+                        })
+                        .await;
+                    // Round 2: client-side `read_file` tool call + TurnPaused.
+                    let _ = self
+                        .tx
+                        .send(RemoteAgentEvent::AssistantRoundComplete {
+                            remote_message_id: "rm-a2".into(),
+                            remote_sequence: Some(4),
+                            content: String::new(),
+                            reasoning: None,
+                            tool_calls: vec![RemoteToolCall {
+                                id: "call-cli-1".into(),
+                                name: "mcp_meridian_read_file".into(),
+                                arguments: r#"{"path":"note.txt"}"#.into(),
+                                confirmation_state: RemoteToolConfirmationState::AwaitingInput,
+                                client_tool_ref: Some(RemoteClientToolRef {
+                                    label: "meridian".into(),
+                                    original_tool_name: "read_file".into(),
+                                }),
+                            }],
+                            input_tokens: Some(15),
+                            output_tokens: Some(5),
+                        })
+                        .await;
+                    let _ = self.tx.send(RemoteAgentEvent::TurnPaused).await;
+                } else {
+                    // Round 3: final text answer.
+                    let _ = self
+                        .tx
+                        .send(RemoteAgentEvent::AssistantRoundComplete {
+                            remote_message_id: "rm-a3".into(),
+                            remote_sequence: Some(6),
+                            content: "All done.".into(),
+                            reasoning: None,
+                            tool_calls: Vec::new(),
+                            input_tokens: Some(20),
+                            output_tokens: Some(3),
+                        })
+                        .await;
+                    let _ = self
+                        .tx
+                        .send(RemoteAgentEvent::TurnFinished {
+                            reason: RemoteTurnFinishReason::Stop,
+                            message: None,
+                        })
+                        .await;
+                }
+                Ok(())
+            }
+            async fn send_tool_result(&self, _req: &str, _res: &ClientToolExecutionResult) -> Result<(), String> {
+                Ok(())
+            }
+            async fn send_tool_confirmation(
+                &self,
+                _req: &str,
+                _dec: &RemoteToolConfirmationDecision,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            async fn stop_completion(&self, _req: &str) -> Result<(), String> {
+                Ok(())
+            }
+            async fn close(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("workspace");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("note.txt"), "ok").unwrap();
+
+        let services = crate::services::bare_services(dir.path()).await;
+        services
+            .db
+            .write(async |tx| {
+                let conv = crate::db::entity::conversation::Model {
+                    id: "c-mixed".into(),
+                    title: Some("Mixed".into()),
+                    assistant_id: None,
+                    is_pinned: SqlBool::FALSE,
+                    is_archived: SqlBool::FALSE,
+                    message_count: 0,
+                    created_at: 1,
+                    updated_at: 1,
+                    project_id: None,
+                    thinking_level: None,
+                    fast_mode: SqlBool::FALSE,
+                    mode: None,
+                    head_message_id: None,
+                    accept_edits: SqlBool::FALSE,
+                    parent_conversation_id: None,
+                    spawned_by_message_id: None,
+                    spawned_by_call_id: None,
+                    spawned_turn_id: None,
+                    agent_kind: Some(crate::remote_agent::AGENT_KIND.into()),
+                    agent_provider_id: None,
+                    agent_model_id: None,
+                    logical_model_id: None,
+                    deployment_id: None,
+                };
+                conversation_ops::insert(tx, conv).await?;
+                session_ops::upsert(
+                    tx,
+                    RemoteAgentSessionUpsert {
+                        conversation_id: "c-mixed".into(),
+                        adapter_kind: "dummy".into(),
+                        remote_session_id: "rs-mixed".into(),
+                        remote_agent_id: "a1".into(),
+                        remote_agent_name: "Agent".into(),
+                        cwd: work.to_string_lossy().into_owned(),
+                        adapter_state_json: None,
+                    },
+                    1,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        struct Sink(Arc<Mutex<Vec<serde_json::Value>>>);
+        impl crate::events::EventSink for Sink {
+            fn emit(&self, channel: &str, payload: &serde_json::Value) -> Result<(), String> {
+                if channel == "chat-stream" {
+                    self.0.lock().unwrap().push(payload.clone());
+                }
+                Ok(())
+            }
+        }
+        let _reg = services.events.register(Arc::new(Sink(captured.clone())), false);
+
+        let (tx, rx) = mpsc::channel(32);
+        let tools = build_exposed_workspace_tools(&services);
+        let session = RemoteAgentSession::spawn(
+            services.clone(),
+            &DummyAdapter,
+            "c-mixed".into(),
+            "rs-mixed".into(),
+            "Agent".into(),
+            work.to_string_lossy().into_owned(),
+            tools,
+            Box::new(MixedRoundConn {
+                tx,
+                calls: Mutex::new(0),
+            }),
+            rx,
+        );
+
+        let done = session.send_prompt("run both tools", None).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), done)
+            .await
+            .expect("turn should complete")
+            .expect("done channel should resolve")
+            .expect("turn should succeed");
+
+        // Persisted order: user(0), assistant1(1), tool1(2), assistant2(3), tool2(4), assistant3(5)
+        let persisted = message_ops::list(&services.db, "c-mixed").await.unwrap();
+        assert_eq!(persisted.len(), 6);
+
+        let events = captured.lock().unwrap();
+        let find_event_msg_id = |ev_type: &str, call_id: &str| -> String {
+            events
+                .iter()
+                .find(|ev| {
+                    ev.get("type").and_then(|v| v.as_str()) == Some(ev_type)
+                        && ev.get("call_id").and_then(|v| v.as_str()) == Some(call_id)
+                })
+                .and_then(|ev| ev.get("message_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("missing {ev_type} for {call_id}"))
+                .to_owned()
+        };
+
+        // Server tool result targets assistant1 (same message_id as its ToolCall), NOT tool1.
+        assert_eq!(find_event_msg_id("tool_call", "call-srv-1"), persisted[1].id);
+        assert_eq!(find_event_msg_id("tool_result", "call-srv-1"), persisted[1].id);
+        assert_ne!(find_event_msg_id("tool_result", "call-srv-1"), persisted[2].id);
+
+        // Client tool result targets assistant2 (same message_id as its ToolCall), NOT tool2.
+        assert_eq!(find_event_msg_id("tool_call", "call-cli-1"), persisted[3].id);
+        assert_eq!(find_event_msg_id("tool_result", "call-cli-1"), persisted[3].id);
+        assert_ne!(find_event_msg_id("tool_result", "call-cli-1"), persisted[4].id);
     }
 
     #[tokio::test]
