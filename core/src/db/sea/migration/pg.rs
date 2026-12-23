@@ -102,6 +102,7 @@ pub(super) const MIGRATION_NAMES: &[&str] = &[
     "m0028_model_profile_pricing_source",
     "m0029_model_profile_derived_capabilities",
     "m0030_conversation_tools",
+    "m0031_board_review_provider",
 ];
 
 struct PgMigration {

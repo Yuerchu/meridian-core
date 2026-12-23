@@ -38,6 +38,7 @@ pub struct Model {
     pub status: BoardReviewStatus,
     pub agent_kind: BoardAgentKind,
     pub acp_agent_id: Option<String>,
+    pub provider_id: Option<String>,
     pub model_id: Option<String>,
     pub worktree_path: String,
     pub mutation_worktree_path: Option<String>,
@@ -69,6 +70,13 @@ pub enum Relation {
         on_delete = "SetNull"
     )]
     AcpAgent,
+    #[sea_orm(
+        belongs_to = "super::provider::Entity",
+        from = "Column::ProviderId",
+        to = "super::provider::Column::Id",
+        on_delete = "SetNull"
+    )]
+    Provider,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

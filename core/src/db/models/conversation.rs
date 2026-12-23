@@ -13,17 +13,25 @@ impl crate::db::entity::conversation::Model {
     /// that is easy to miss: `resolve_turn_params` prefers a non-zero value on
     /// the assistant to anything the model says, so leaving the parent's number
     /// here would make the swap look done while changing nothing that matters.
+    /// The pinned `(provider_id, model_id)` pair stored on the conversation
+    /// row, if both halves are present and non-blank.
+    pub fn pinned_model(&self) -> Option<(&str, &str)> {
+        match (&self.agent_provider_id, &self.agent_model_id) {
+            (Some(p), Some(m)) if !p.trim().is_empty() && !m.trim().is_empty() => Some((p.as_str(), m.as_str())),
+            _ => None,
+        }
+    }
+
     pub fn pin_model(
         &self,
         assistant: Option<crate::db::entity::assistant::Model>,
     ) -> Option<crate::db::entity::assistant::Model> {
-        let (provider, model) = match (&self.agent_provider_id, &self.agent_model_id) {
-            (Some(p), Some(m)) if !p.trim().is_empty() && !m.trim().is_empty() => (p, m),
-            _ => return assistant,
+        let Some((provider, model)) = self.pinned_model() else {
+            return assistant;
         };
         assistant.map(|mut a| {
-            a.provider_id = Some(provider.clone());
-            a.model_id = Some(model.clone());
+            a.provider_id = Some(provider.to_owned());
+            a.model_id = Some(model.to_owned());
             a.context_limit = 0;
             a
         })

@@ -19,9 +19,11 @@ pub struct Model {
     pub project_id: Option<String>,
     pub pair_agent_kind: Option<BoardAgentKind>,
     pub pair_acp_agent_id: Option<String>,
+    pub pair_provider_id: Option<String>,
     pub pair_model: Option<String>,
     pub final_agent_kind: Option<BoardAgentKind>,
     pub final_acp_agent_id: Option<String>,
+    pub final_provider_id: Option<String>,
     pub final_model: Option<String>,
     pub lark_notify_enabled: SqlBool,
     pub lark_notify_receive_id: Option<String>,
@@ -52,6 +54,20 @@ pub enum Relation {
         on_delete = "SetNull"
     )]
     FinalAcpAgent,
+    #[sea_orm(
+        belongs_to = "super::provider::Entity",
+        from = "Column::PairProviderId",
+        to = "super::provider::Column::Id",
+        on_delete = "SetNull"
+    )]
+    PairProvider,
+    #[sea_orm(
+        belongs_to = "super::provider::Entity",
+        from = "Column::FinalProviderId",
+        to = "super::provider::Column::Id",
+        on_delete = "SetNull"
+    )]
+    FinalProvider,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

@@ -20,6 +20,7 @@ pub struct BoardTaskReviewInsert<'a> {
     pub status: BoardReviewStatus,
     pub agent_kind: BoardAgentKind,
     pub acp_agent_id: Option<&'a str>,
+    pub provider_id: Option<&'a str>,
     pub model_id: Option<&'a str>,
     pub worktree_path: &'a str,
     pub mutation_worktree_path: Option<&'a str>,
@@ -31,9 +32,11 @@ pub struct BoardReviewConfigUpsert<'a> {
     pub project_id: Option<&'a str>,
     pub pair_agent_kind: Option<BoardAgentKind>,
     pub pair_acp_agent_id: Option<&'a str>,
+    pub pair_provider_id: Option<&'a str>,
     pub pair_model: Option<&'a str>,
     pub final_agent_kind: Option<BoardAgentKind>,
     pub final_acp_agent_id: Option<&'a str>,
+    pub final_provider_id: Option<&'a str>,
     pub final_model: Option<&'a str>,
     pub lark_notify_enabled: bool,
     pub lark_notify_receive_id: Option<&'a str>,
@@ -47,6 +50,7 @@ pub struct BoardReviewConfigUpsert<'a> {
 pub struct EffectiveReviewRunner {
     pub agent_kind: BoardAgentKind,
     pub acp_agent_id: Option<String>,
+    pub provider_id: Option<String>,
     pub model: Option<String>,
 }
 
@@ -71,6 +75,7 @@ pub async fn insert_review(tx: &WriteTx, row: &BoardTaskReviewInsert<'_>) -> Res
         status: Set(row.status),
         agent_kind: Set(row.agent_kind),
         acp_agent_id: Set(row.acp_agent_id.map(str::to_owned)),
+        provider_id: Set(row.provider_id.map(str::to_owned)),
         model_id: Set(row.model_id.map(str::to_owned)),
         worktree_path: Set(row.worktree_path.to_owned()),
         mutation_worktree_path: Set(row.mutation_worktree_path.map(str::to_owned)),
@@ -176,6 +181,10 @@ pub async fn upsert_config(
                 Expr::value(row.pair_acp_agent_id.map(str::to_owned)),
             )
             .col_expr(
+                board_review_config::Column::PairProviderId,
+                Expr::value(row.pair_provider_id.map(str::to_owned)),
+            )
+            .col_expr(
                 board_review_config::Column::PairModel,
                 Expr::value(row.pair_model.map(str::to_owned)),
             )
@@ -186,6 +195,10 @@ pub async fn upsert_config(
             .col_expr(
                 board_review_config::Column::FinalAcpAgentId,
                 Expr::value(row.final_acp_agent_id.map(str::to_owned)),
+            )
+            .col_expr(
+                board_review_config::Column::FinalProviderId,
+                Expr::value(row.final_provider_id.map(str::to_owned)),
             )
             .col_expr(
                 board_review_config::Column::FinalModel,
@@ -217,9 +230,11 @@ pub async fn upsert_config(
             project_id: Set(row.project_id.map(str::to_owned)),
             pair_agent_kind: Set(row.pair_agent_kind),
             pair_acp_agent_id: Set(row.pair_acp_agent_id.map(str::to_owned)),
+            pair_provider_id: Set(row.pair_provider_id.map(str::to_owned)),
             pair_model: Set(row.pair_model.map(str::to_owned)),
             final_agent_kind: Set(row.final_agent_kind),
             final_acp_agent_id: Set(row.final_acp_agent_id.map(str::to_owned)),
+            final_provider_id: Set(row.final_provider_id.map(str::to_owned)),
             final_model: Set(row.final_model.map(str::to_owned)),
             lark_notify_enabled: Set(SqlBool::from(row.lark_notify_enabled)),
             lark_notify_receive_id: Set(row.lark_notify_receive_id.map(str::to_owned)),
@@ -239,75 +254,70 @@ pub async fn delete_project_override(tx: &WriteTx, project_id: &str) -> Result<u
     Ok(done.rows_affected)
 }
 
+fn pair_runner_of(row: &board_review_config::Model) -> Option<EffectiveReviewRunner> {
+    row.pair_agent_kind.map(|agent_kind| EffectiveReviewRunner {
+        agent_kind,
+        acp_agent_id: row.pair_acp_agent_id.clone(),
+        provider_id: row.pair_provider_id.clone(),
+        model: row.pair_model.clone(),
+    })
+}
+
+fn final_runner_of(row: &board_review_config::Model) -> Option<EffectiveReviewRunner> {
+    row.final_agent_kind.map(|agent_kind| EffectiveReviewRunner {
+        agent_kind,
+        acp_agent_id: row.final_acp_agent_id.clone(),
+        provider_id: row.final_provider_id.clone(),
+        model: row.final_model.clone(),
+    })
+}
+
+fn default_runner() -> EffectiveReviewRunner {
+    EffectiveReviewRunner {
+        agent_kind: BoardAgentKind::Native,
+        acp_agent_id: None,
+        provider_id: None,
+        model: None,
+    }
+}
+
+/// Resolve the effective global default configuration from the optional
+/// `global` row (`project_id IS NULL`).
+pub fn resolve_global_config(global: Option<&board_review_config::Model>) -> EffectiveBoardReviewConfig {
+    let pair = global.and_then(pair_runner_of).unwrap_or_else(default_runner);
+    let final_gate = global
+        .and_then(final_runner_of)
+        .or_else(|| global.and_then(pair_runner_of))
+        .unwrap_or_else(default_runner);
+    EffectiveBoardReviewConfig {
+        pair,
+        final_gate,
+        lark_notify_enabled: global.is_some_and(|g| bool::from(g.lark_notify_enabled)),
+        lark_notify_receive_id: global.and_then(|g| g.lark_notify_receive_id.clone()),
+        lark_notify_after_secs: global.map_or(180, |g| g.lark_notify_after_secs),
+    }
+}
+
 /// Resolve the effective reviewer & Lark notification config for a project:
-/// project override takes precedence per field over the global default.
+/// each runner (`pair` / `final_gate`) is selected as one atomic unit so a
+/// provider id and model name from different layers can never be mixed.
 pub async fn resolve_effective_config(db: &impl Read, project_id: &str) -> Result<EffectiveBoardReviewConfig, DbErr> {
     let global = get_config(db, None).await?;
     let project = get_config(db, Some(project_id)).await?;
 
-    let pick_runner = |proj_kind: Option<BoardAgentKind>,
-                       proj_acp: Option<&String>,
-                       proj_model: Option<&String>,
-                       glob_kind: Option<BoardAgentKind>,
-                       glob_acp: Option<&String>,
-                       glob_model: Option<&String>|
-     -> EffectiveReviewRunner {
-        if let Some(kind) = proj_kind {
-            EffectiveReviewRunner {
-                agent_kind: kind,
-                acp_agent_id: proj_acp.cloned(),
-                model: proj_model.cloned(),
-            }
-        } else if let Some(kind) = glob_kind {
-            EffectiveReviewRunner {
-                agent_kind: kind,
-                acp_agent_id: glob_acp.cloned(),
-                model: glob_model.cloned(),
-            }
-        } else {
-            EffectiveReviewRunner {
-                agent_kind: BoardAgentKind::Native,
-                acp_agent_id: None,
-                model: None,
-            }
-        }
-    };
+    let pair = project
+        .as_ref()
+        .and_then(pair_runner_of)
+        .or_else(|| global.as_ref().and_then(pair_runner_of))
+        .unwrap_or_else(default_runner);
 
-    let pair = pick_runner(
-        project.as_ref().and_then(|p| p.pair_agent_kind),
-        project.as_ref().and_then(|p| p.pair_acp_agent_id.as_ref()),
-        project.as_ref().and_then(|p| p.pair_model.as_ref()),
-        global.as_ref().and_then(|g| g.pair_agent_kind),
-        global.as_ref().and_then(|g| g.pair_acp_agent_id.as_ref()),
-        global.as_ref().and_then(|g| g.pair_model.as_ref()),
-    );
-
-    let final_gate = pick_runner(
-        project
-            .as_ref()
-            .and_then(|p| p.final_agent_kind)
-            .or_else(|| project.as_ref().and_then(|p| p.pair_agent_kind)),
-        project
-            .as_ref()
-            .and_then(|p| p.final_acp_agent_id.as_ref())
-            .or_else(|| project.as_ref().and_then(|p| p.pair_acp_agent_id.as_ref())),
-        project
-            .as_ref()
-            .and_then(|p| p.final_model.as_ref())
-            .or_else(|| project.as_ref().and_then(|p| p.pair_model.as_ref())),
-        global
-            .as_ref()
-            .and_then(|g| g.final_agent_kind)
-            .or_else(|| global.as_ref().and_then(|g| g.pair_agent_kind)),
-        global
-            .as_ref()
-            .and_then(|g| g.final_acp_agent_id.as_ref())
-            .or_else(|| global.as_ref().and_then(|g| g.pair_acp_agent_id.as_ref())),
-        global
-            .as_ref()
-            .and_then(|g| g.final_model.as_ref())
-            .or_else(|| global.as_ref().and_then(|g| g.pair_model.as_ref())),
-    );
+    let final_gate = project
+        .as_ref()
+        .and_then(final_runner_of)
+        .or_else(|| global.as_ref().and_then(final_runner_of))
+        .or_else(|| project.as_ref().and_then(pair_runner_of))
+        .or_else(|| global.as_ref().and_then(pair_runner_of))
+        .unwrap_or_else(default_runner);
 
     let (lark_notify_enabled, lark_notify_receive_id, lark_notify_after_secs) = if let Some(proj) = &project {
         (
@@ -340,13 +350,15 @@ pub async fn resolve_effective_config(db: &impl Read, project_id: &str) -> Resul
 mod tests {
     use super::*;
     use crate::db::entity::project::{self, ProjectSource};
-    use crate::db::sea::ops::project as project_ops;
+    use crate::db::sea::ops::{project as project_ops, provider as provider_ops};
     use crate::db::sea::sea_test_db;
 
     #[tokio::test]
     async fn project_override_wins_over_global_default_and_can_disable_lark() {
         let db = sea_test_db().await;
         db.write(async |tx| {
+            provider_ops::create(tx, provider_ops::tests::provider_row("prov-a", 0)).await?;
+            provider_ops::create(tx, provider_ops::tests::provider_row("prov-b", 1)).await?;
             project_ops::create(
                 tx,
                 project::Model {
@@ -369,9 +381,11 @@ mod tests {
                     project_id: None,
                     pair_agent_kind: Some(BoardAgentKind::Native),
                     pair_acp_agent_id: None,
+                    pair_provider_id: Some("prov-a"),
                     pair_model: Some("global-pair"),
                     final_agent_kind: Some(BoardAgentKind::Native),
                     final_acp_agent_id: None,
+                    final_provider_id: Some("prov-b"),
                     final_model: Some("global-final"),
                     lark_notify_enabled: true,
                     lark_notify_receive_id: Some("ou_global"),
@@ -386,12 +400,15 @@ mod tests {
         .unwrap();
 
         let eff = resolve_effective_config(&db, "p1").await.unwrap();
+        assert_eq!(eff.pair.provider_id.as_deref(), Some("prov-a"));
         assert_eq!(eff.pair.model.as_deref(), Some("global-pair"));
+        assert_eq!(eff.final_gate.provider_id.as_deref(), Some("prov-b"));
         assert_eq!(eff.final_gate.model.as_deref(), Some("global-final"));
         assert!(eff.lark_notify_enabled);
         assert_eq!(eff.lark_notify_receive_id.as_deref(), Some("ou_global"));
 
-        // Project overrides pair model and explicitly disables Lark alert.
+        // Project overrides pair runner while inheriting global final_gate
+        // cleanly (never mixing project pair's provider/model into final_gate).
         db.write(async |tx| {
             upsert_config(
                 tx,
@@ -399,9 +416,11 @@ mod tests {
                     project_id: Some("p1"),
                     pair_agent_kind: Some(BoardAgentKind::Native),
                     pair_acp_agent_id: None,
+                    pair_provider_id: Some("prov-b"),
                     pair_model: Some("proj-pair"),
                     final_agent_kind: None,
                     final_acp_agent_id: None,
+                    final_provider_id: None,
                     final_model: None,
                     lark_notify_enabled: false,
                     lark_notify_receive_id: None,
@@ -416,7 +435,10 @@ mod tests {
         .unwrap();
 
         let eff2 = resolve_effective_config(&db, "p1").await.unwrap();
+        assert_eq!(eff2.pair.provider_id.as_deref(), Some("prov-b"));
         assert_eq!(eff2.pair.model.as_deref(), Some("proj-pair"));
+        assert_eq!(eff2.final_gate.provider_id.as_deref(), Some("prov-b"));
+        assert_eq!(eff2.final_gate.model.as_deref(), Some("global-final"));
         assert!(!eff2.lark_notify_enabled);
         assert_eq!(eff2.lark_notify_after_secs, 60);
 
@@ -425,6 +447,7 @@ mod tests {
             .await
             .unwrap();
         let eff3 = resolve_effective_config(&db, "p1").await.unwrap();
+        assert_eq!(eff3.pair.provider_id.as_deref(), Some("prov-a"));
         assert_eq!(eff3.pair.model.as_deref(), Some("global-pair"));
         assert!(eff3.lark_notify_enabled);
     }

@@ -45,6 +45,7 @@ pub mod m0027_fix_remote_agent_tool_calls;
 pub mod m0028_model_profile_pricing_source;
 pub mod m0029_model_profile_derived_capabilities;
 pub mod m0030_conversation_tools;
+pub mod m0031_board_review_provider;
 #[cfg(feature = "postgres")]
 pub mod pg;
 #[cfg(all(feature = "postgres", test))]
@@ -95,6 +96,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0028ModelProfilePricingSource),
             Box::new(M0029ModelProfileDerivedCapabilities),
             Box::new(M0030ConversationTools),
+            Box::new(M0031BoardReviewProvider),
         ]
     }
 }
@@ -1182,6 +1184,34 @@ impl MigrationTrait for M0030ConversationTools {
             ));
         }
         for statement in m0030_conversation_tools::sqlite_statements() {
+            conn.execute_unprepared(&statement).await?;
+        }
+        Ok(())
+    }
+}
+
+pub struct M0031BoardReviewProvider;
+
+impl MigrationName for M0031BoardReviewProvider {
+    fn name(&self) -> &str {
+        "m0031_board_review_provider"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0031BoardReviewProvider {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        if conn.get_database_backend() != DbBackend::Sqlite {
+            return Err(DbErr::Migration(
+                "m0031_board_review_provider is rendered for SQLite only".into(),
+            ));
+        }
+        for statement in m0031_board_review_provider::sqlite_statements() {
             conn.execute_unprepared(&statement).await?;
         }
         Ok(())

@@ -22,10 +22,11 @@ use serde::Serialize;
 use crate::acp::{AcpAgentProfile, ProjectChoice, SessionOpening};
 use crate::db::entity::board_task::{BoardAgentKind, BoardSource, BoardStage};
 use crate::db::entity::board_task_review::{self, BoardReviewKind, BoardReviewStatus};
+use crate::db::entity::conversation;
 use crate::db::entity::queued_prompt::Delivery;
 use crate::db::sea::ops::{
     assistant as assistant_ops, board_task, board_task_review as review_ops, conversation as conversation_ops,
-    message as message_ops, project as project_ops, queue as queue_ops,
+    message as message_ops, project as project_ops, provider as provider_ops, queue as queue_ops,
 };
 use crate::services::Services;
 use crate::util::now_ms;
@@ -290,6 +291,28 @@ impl BoardCoordinator {
 
         let review_conversation_id = match runner.agent_kind {
             BoardAgentKind::Native => {
+                let pinned = resolve_native_model_pin(&runner)?;
+                if let Some((provider_id, _)) = pinned.as_ref() {
+                    // pool-read-before-write: verify the pinned provider exists
+                    // before opening the write transaction that creates the
+                    // review conversation.
+                    if provider_ops::get(&self.services.db, provider_id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .is_none()
+                    {
+                        if let Some(mut_path) = &mutation_worktree_path {
+                            let _ = worktree::remove(Path::new(mut_path), true).await;
+                        }
+                        return Err(format!(
+                            "board review provider `{provider_id}` not found; update the reviewer configuration"
+                        ));
+                    }
+                }
+                let (pinned_provider, pinned_model) = match pinned {
+                    Some((p, m)) => (Some(p), Some(m)),
+                    None => (None, None),
+                };
                 let conv_id = uuid::Uuid::new_v4().to_string();
                 let now = now_ms();
                 let created = self
@@ -297,13 +320,16 @@ impl BoardCoordinator {
                     .db
                     .write(async |tx| {
                         let default_assistant = assistant_ops::get_default(tx).await?;
-                        conversation_ops::create(
+                        conversation_ops::insert(
                             tx,
-                            &conv_id,
-                            Some(&title),
-                            default_assistant.as_ref().map(|a| a.id.as_str()),
-                            Some(&task.project_id),
-                            now,
+                            conversation::Model {
+                                title: Some(title.clone()),
+                                assistant_id: default_assistant.as_ref().map(|a| a.id.clone()),
+                                project_id: Some(task.project_id.clone()),
+                                agent_provider_id: pinned_provider.clone(),
+                                agent_model_id: pinned_model.clone(),
+                                ..conversation_ops::new_row(&conv_id, now)
+                            },
                         )
                         .await?;
                         review_ops::insert_review(
@@ -317,7 +343,8 @@ impl BoardCoordinator {
                                 status: BoardReviewStatus::Running,
                                 agent_kind: BoardAgentKind::Native,
                                 acp_agent_id: None,
-                                model_id: runner.model.as_deref(),
+                                provider_id: pinned_provider.as_deref(),
+                                model_id: pinned_model.as_deref(),
                                 worktree_path: &worktree_path,
                                 mutation_worktree_path: mutation_worktree_path.as_deref(),
                                 summary: None,
@@ -373,6 +400,7 @@ impl BoardCoordinator {
                                 status: BoardReviewStatus::Running,
                                 agent_kind: BoardAgentKind::Acp,
                                 acp_agent_id: Some(&profile.id),
+                                provider_id: None,
                                 model_id: None,
                                 worktree_path: &worktree_path,
                                 mutation_worktree_path: mutation_worktree_path.as_deref(),
@@ -738,6 +766,23 @@ async fn send_lark_cli_alert(receive_id: &str, text: &str) {
     }
 }
 
+/// Validate and extract the pinned `(provider_id, model)` pair for a native
+/// reviewer. Both halves must be set together or omitted together — a bare
+/// model name without a provider is refused instead of silently running on the
+/// default assistant's model.
+fn resolve_native_model_pin(runner: &review_ops::EffectiveReviewRunner) -> Result<Option<(String, String)>, String> {
+    let provider = runner.provider_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let model = runner.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    match (provider, model) {
+        (None, None) => Ok(None),
+        (Some(p), Some(m)) => Ok(Some((p.to_owned(), m.to_owned()))),
+        (Some(_), None) | (None, Some(_)) => Err(
+            "board review model override requires both a provider and a model; please re-select the reviewer model in board review settings"
+                .into(),
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_review_request_message(
     card_title: &str,
@@ -946,5 +991,172 @@ mod tests {
         assert_ne!(final_gate.conversation_id, pair.conversation_id);
         let old_pair = review_ops::get_review(&services.db, &pair.id).await.unwrap().unwrap();
         assert_eq!(old_pair.status, BoardReviewStatus::Closed);
+    }
+
+    #[tokio::test]
+    async fn native_reviewer_pins_provider_and_model_on_conversation_and_rejects_half_pair() {
+        use crate::agent::cache_warmer::CacheExpiryPolicy;
+        use crate::db::entity::assistant;
+        use crate::db::types::SqlBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let services = crate::services::bare_services(dir.path()).await;
+        let coord = BoardCoordinator::new(services.clone());
+
+        let wt = dir.path().join("wt-pin");
+        std::fs::create_dir_all(&wt).unwrap();
+        let wt_str = wt.to_string_lossy().into_owned();
+
+        services
+            .db
+            .write(async |tx| {
+                provider_ops::create(tx, provider_ops::tests::provider_row("prov-default", 0)).await?;
+                provider_ops::create(tx, provider_ops::tests::provider_row("prov-review", 1)).await?;
+                assistant_ops::create(
+                    tx,
+                    assistant::Model {
+                        id: "a-default".into(),
+                        name: "Default".into(),
+                        description: None,
+                        avatar: None,
+                        system_prompt: String::new(),
+                        provider_id: Some("prov-default".into()),
+                        model_id: Some("default-model".into()),
+                        temperature: None,
+                        top_p: None,
+                        max_tokens: None,
+                        is_default: SqlBool::TRUE,
+                        sort_order: 0,
+                        created_at: 1,
+                        updated_at: 1,
+                        context_limit: 200_000,
+                        compact_keep_recent_tokens: 20_000,
+                        enabled_tools: None,
+                        thinking_enabled: SqlBool::FALSE,
+                        thinking_budget: None,
+                        auto_compact_enabled: SqlBool::TRUE,
+                        logical_model_id: None,
+                        deployment_id: None,
+                        cache_ttl: None,
+                        cache_expiry_policy: CacheExpiryPolicy::Off,
+                        cache_max_warm_count: 0,
+                        cache_compact_min_tokens: 0,
+                    },
+                )
+                .await?;
+                project_ops::create(
+                    tx,
+                    crate::db::entity::project::Model {
+                        id: "p-1".into(),
+                        name: "demo".into(),
+                        path: Some(wt_str.clone()),
+                        source_type: ProjectSource::Local,
+                        source_id: None,
+                        channel_kind: None,
+                        assistant_id: None,
+                        description: None,
+                        created_at: 1,
+                        updated_at: 1,
+                    },
+                )
+                .await?;
+                conversation_ops::create(tx, "c-author", Some("Author"), Some("a-default"), Some("p-1"), 1).await?;
+                board_task::insert(
+                    tx,
+                    &BoardTaskInsert {
+                        id: "card-1",
+                        project_id: "p-1",
+                        source: BoardSource::Local,
+                        title: "Pin reviewer model",
+                        request: None,
+                        stage: BoardStage::Backlog,
+                        now: 1,
+                    },
+                )
+                .await?;
+                board_task::set_started(
+                    tx,
+                    "card-1",
+                    &BoardTaskStartChangeset {
+                        conversation_id: "c-author",
+                        agent_kind: BoardAgentKind::Native,
+                        acp_agent_id: None,
+                        worktree_path: &wt_str,
+                        now: 2,
+                    },
+                )
+                .await?;
+                // Legacy/broken half-pair: model set without provider_id.
+                review_ops::upsert_config(
+                    tx,
+                    &review_ops::BoardReviewConfigUpsert {
+                        project_id: None,
+                        pair_agent_kind: Some(BoardAgentKind::Native),
+                        pair_acp_agent_id: None,
+                        pair_provider_id: None,
+                        pair_model: Some("gpt-orphan"),
+                        final_agent_kind: Some(BoardAgentKind::Native),
+                        final_acp_agent_id: None,
+                        final_provider_id: Some("prov-review"),
+                        final_model: Some("claude-review"),
+                        lark_notify_enabled: false,
+                        lark_notify_receive_id: None,
+                        lark_notify_after_secs: 180,
+                        now: 3,
+                    },
+                )
+                .await?;
+                Ok::<_, crate::db::sea::DbErr>(())
+            })
+            .await
+            .unwrap();
+
+        // 1. Half-pair (legacy bare model without provider) is refused loudly.
+        let half_err = coord
+            .request_review(
+                "card-1",
+                ReviewRequestInput {
+                    kind: BoardReviewKind::Pair,
+                    summary: "Check half pair".into(),
+                    focus_points: None,
+                    need_mutation_worktree: false,
+                    runner_override: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(half_err.contains("requires both a provider and a model"), "{half_err}");
+
+        // 2. Complete (provider_id, model) pair pins the reviewer conversation.
+        let rev = coord
+            .request_review(
+                "card-1",
+                ReviewRequestInput {
+                    kind: BoardReviewKind::FinalGate,
+                    summary: "Check pinned pair".into(),
+                    focus_points: None,
+                    need_mutation_worktree: false,
+                    runner_override: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rev.provider_id.as_deref(), Some("prov-review"));
+        assert_eq!(rev.model_id.as_deref(), Some("claude-review"));
+
+        let conv = conversation_ops::get(&services.db, &rev.conversation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(conv.agent_provider_id.as_deref(), Some("prov-review"));
+        assert_eq!(conv.agent_model_id.as_deref(), Some("claude-review"));
+
+        // `pin_model` overrides the default assistant's provider/model and clears
+        // `context_limit` so `resolve_turn_params` sizes the window for the reviewer model.
+        let default_assistant = assistant_ops::get(&services.db, "a-default").await.unwrap();
+        let pinned_assistant = conv.pin_model(default_assistant).unwrap();
+        assert_eq!(pinned_assistant.provider_id.as_deref(), Some("prov-review"));
+        assert_eq!(pinned_assistant.model_id.as_deref(), Some("claude-review"));
+        assert_eq!(pinned_assistant.context_limit, 0);
     }
 }
