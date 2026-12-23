@@ -250,6 +250,29 @@ mod tests {
         }
     }
 
+    /// An ordinary release gives PostgreSQL nothing to warn about. Its warnings
+    /// go to the server's log, and one per release would fill the disk.
+    #[tokio::test]
+    async fn an_ordinary_release_leaves_nothing_in_the_server_log() {
+        if url().is_none() {
+            return;
+        }
+        // Named, so that a server which keeps warnings from clients by default
+        // does not hide them from this test.
+        let pool = shared_with_defaults(1, &[("client_min_messages", "warning")]).await;
+        let mut conn = pool.sqlx().acquire().await.unwrap();
+        let (warnings, _capture) = probe::capture_notices();
+
+        assert!(reset_postgres_session(&mut conn).await.unwrap());
+        assert_eq!(warnings.text(), "");
+
+        // The capture does see them: this one is worth its line in the log.
+        probe::begin_behind_sqlx(&mut conn).await;
+        assert_eq!(warnings.text(), "");
+        assert!(reset_postgres_session(&mut conn).await.unwrap());
+        assert!(warnings.text().contains("WARN"), "{}", warnings.text());
+    }
+
     /// The reset keeps the connection: closing one per release would make the
     /// pool a queue for new connections.
     #[tokio::test]
