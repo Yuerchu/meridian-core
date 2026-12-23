@@ -53,6 +53,43 @@ pub async fn unscoped_create(pool: &SharedPgPool) -> Result<(), String> {
         .map_err(code)
 }
 
+/// What PostgreSQL sends along with its answers, as sqlx logs it.
+#[derive(Clone, Default)]
+pub struct Notices(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Notices {
+    pub fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl std::io::Write for Notices {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Collects this thread's notices until the guard is dropped.
+pub fn capture_notices() -> (Notices, tracing::subscriber::DefaultGuard) {
+    let notices = Notices::default();
+    let writer = notices.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("sqlx::postgres::notice=info")
+        .with_writer(move || writer.clone())
+        .finish();
+    (notices, tracing::subscriber::set_default(subscriber))
+}
+
+/// A transaction sqlx does not know of.
+pub async fn begin_behind_sqlx(conn: &mut sqlx::PgConnection) {
+    sqlx::raw_sql("BEGIN").execute(conn).await.unwrap();
+}
+
 /// The session state one borrower could leave for the next, as it is now.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Session {

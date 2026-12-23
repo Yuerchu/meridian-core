@@ -470,10 +470,12 @@ pub(in crate::db) const POSTGRES_WRITER_LOCK: &str =
 /// The `ROLLBACK` is for a transaction a host opened with a bare `BEGIN`: sqlx
 /// does not know of it and would hand the connection on with it open, so that
 /// the next borrower's `COMMIT` committed both. It is sent every time because
-/// nothing sqlx exposes says whether one is open. PostgreSQL warns when none
-/// is, which is every ordinary release, hence `client_min_messages` around it.
-/// A transaction that has already failed refuses even that `SET`; the error
-/// closes the connection.
+/// nothing sqlx exposes says whether one is open. The `BEGIN` before it is for
+/// when none is, which is every ordinary release: PostgreSQL warns about a
+/// `ROLLBACK` with nothing to roll back, and that warning goes to the server's
+/// own log, where no setting an ordinary role may change keeps it out. A
+/// transaction that has already failed refuses the `BEGIN`; the error closes the
+/// connection.
 ///
 /// The rest is what PostgreSQL documents `DISCARD ALL` to do, without its
 /// `DEALLOCATE ALL` and `DISCARD PLANS`: sqlx keeps prepared statements by name
@@ -494,7 +496,7 @@ pub(in crate::db) async fn reset_postgres_session(conn: &mut sqlx::PgConnection)
     use sqlx::Row;
 
     let row = sqlx::raw_sql(
-        "SET client_min_messages = error; \
+        "BEGIN; \
          ROLLBACK; \
          RESET SESSION AUTHORIZATION; \
          RESET ALL; \
