@@ -526,6 +526,17 @@ pub(super) fn statements(name: &str, set: TableSet) -> Result<Vec<String>, DbErr
             ],
             set,
         ),
+        "m0031_board_review_provider" => raw(
+            vec![
+                "ALTER TABLE board_review_configs ADD COLUMN pair_provider_id TEXT REFERENCES providers(id) ON DELETE SET NULL"
+                    .into(),
+                "ALTER TABLE board_review_configs ADD COLUMN final_provider_id TEXT REFERENCES providers(id) ON DELETE SET NULL"
+                    .into(),
+                "ALTER TABLE board_task_reviews ADD COLUMN provider_id TEXT REFERENCES providers(id) ON DELETE SET NULL"
+                    .into(),
+            ],
+            set,
+        ),
         other => return Err(DbErr::Migration(format!("unknown PostgreSQL migration {other}"))),
     };
     Ok(statements)
