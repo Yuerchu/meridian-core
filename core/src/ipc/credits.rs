@@ -88,7 +88,8 @@ pub struct AdminCreditTransactionListRequest {
     pub offset: i64,
 }
 
-/// Member-facing transaction snapshot: structurally omits upstream `cost_*` fields.
+/// Member-facing transaction snapshot: structurally omits upstream `cost_*`
+/// fields and carries no free-form JSON (`evidence` is operator-only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreditTransactionInfoResponse {
@@ -101,7 +102,6 @@ pub struct CreditTransactionInfoResponse {
     pub sale_after: Decimal,
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub parent_transaction_id: Option<String>,
-    pub evidence: serde_json::Value,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -112,6 +112,29 @@ pub struct CreditTransactionInfoResponse {
 pub struct CreditTransactionListResponse {
     pub items: Vec<CreditTransactionInfoResponse>,
     pub has_more: bool,
+}
+
+/// Frozen snapshot of both sale and upstream cost rates attached to an
+/// operator-facing ledger transaction.
+///
+/// Mirrors `meridian-ledger`'s `PricingSnapshot`: all six sale rate components
+/// are required non-nullable [`Decimal`] strings (free is `"0"`), while the two
+/// upstream cost rates are required-nullable keys (`null` when upstream cost is
+/// unknown, never omitted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreditPricingSnapshotInfoResponse {
+    pub currency: String,
+    pub sale_input_price: Decimal,
+    pub sale_output_price: Decimal,
+    pub sale_cache_read_price: Decimal,
+    pub sale_cache_write_price: Decimal,
+    pub sale_cache_write_1h_price: Decimal,
+    pub sale_server_tool_price: Decimal,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub cost_input_price: Option<Decimal>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub cost_output_price: Option<Decimal>,
 }
 
 /// Operator-facing transaction snapshot carrying full sale and upstream cost details.
@@ -132,9 +155,11 @@ pub struct AdminCreditTransactionInfoResponse {
     pub parent_transaction_id: Option<String>,
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub idempotency_key: Option<String>,
+    /// Operator audit attachment (structured metadata / notes only; MUST NOT
+    /// contain monetary amounts, which belong in typed [`Decimal`] fields).
     pub evidence: serde_json::Value,
     #[serde(deserialize_with = "deserialize_required_nullable")]
-    pub pricing_snapshot: Option<serde_json::Value>,
+    pub pricing_snapshot: Option<CreditPricingSnapshotInfoResponse>,
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub dispatched_at: Option<i64>,
     #[serde(deserialize_with = "deserialize_required_nullable")]
@@ -264,48 +289,44 @@ mod tests {
 
     #[test]
     fn credit_grant_and_adjust_enforce_decimal_strings_and_strict_fields() {
-        let grant: CreditGrantRequest = serde_json::from_value(json!({
+        let valid_grant = json!({
             "user_id": "u_1",
             "amount": "25.5",
             "idempotency_key": "grant-1",
             "note": null
-        }))
-        .unwrap();
+        });
+        let grant: CreditGrantRequest = serde_json::from_value(valid_grant.clone()).unwrap();
         assert_eq!(grant.amount, dec("25.5"));
         assert_eq!(grant.note, RequiredNullable(None));
 
         // JSON number for money must be rejected.
-        assert!(
-            serde_json::from_value::<CreditGrantRequest>(json!({
-                "user_id": "u_1",
-                "amount": 25.5,
-                "idempotency_key": "grant-1",
-                "note": null
-            }))
-            .is_err()
-        );
+        let mut numeric_amount = valid_grant.clone();
+        numeric_amount["amount"] = json!(25.5);
+        assert!(serde_json::from_value::<CreditGrantRequest>(numeric_amount).is_err());
 
         // Omitted RequiredNullable key must be rejected.
-        assert!(
-            serde_json::from_value::<CreditGrantRequest>(json!({
-                "user_id": "u_1",
-                "amount": "25.5",
-                "idempotency_key": "grant-1"
-            }))
-            .is_err()
-        );
+        let mut omitted_note = valid_grant;
+        omitted_note.as_object_mut().unwrap().remove("note");
+        assert!(serde_json::from_value::<CreditGrantRequest>(omitted_note).is_err());
+
+        // Assert valid canonical baseline first, then mutate only the target key.
+        let valid_adjust = json!({
+            "user_id": "u_1",
+            "signed_delta": "-5",
+            "idempotency_key": "adj-1",
+            "reason": "clawback",
+            "note": "manual"
+        });
+        let adjust: CreditAdjustRequest = serde_json::from_value(valid_adjust.clone()).unwrap();
+        assert_eq!(adjust.signed_delta, dec("-5"));
+        assert_eq!(adjust.note, RequiredNullable(Some("manual".to_string())));
 
         // Unknown field must be rejected.
+        let mut extra_field = valid_adjust;
+        extra_field["extra"] = json!(1);
         assert!(
-            serde_json::from_value::<CreditAdjustRequest>(json!({
-                "user_id": "u_1",
-                "signed_delta": "-5.00",
-                "idempotency_key": "adj-1",
-                "reason": "clawback",
-                "note": "manual",
-                "extra": 1
-            }))
-            .is_err()
+            serde_json::from_value::<CreditAdjustRequest>(extra_field).is_err(),
+            "CreditAdjustRequest must reject unknown fields"
         );
     }
 
@@ -327,40 +348,144 @@ mod tests {
         let decoded: CreditBalanceInfoResponse = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, bal);
 
-        // Member transaction rejects upstream cost_amount injection.
+        // Baseline valid member transaction (no cost_* and no free-form evidence).
+        let valid_member_tx = json!({
+            "id": "tx_1",
+            "user_id": "u_1",
+            "kind": "consumption",
+            "status": "in_doubt",
+            "sale_amount": "1.25",
+            "sale_before": "10",
+            "sale_after": "8.75",
+            "parent_transaction_id": null,
+            "created_at": 1,
+            "updated_at": 1
+        });
+        let parsed_member_tx: CreditTransactionInfoResponse = serde_json::from_value(valid_member_tx.clone()).unwrap();
+        let encoded_member_tx = serde_json::to_value(&parsed_member_tx).unwrap();
+        assert!(encoded_member_tx.get("evidence").is_none());
+        assert!(encoded_member_tx.get("cost_amount").is_none());
+        assert_eq!(encoded_member_tx, valid_member_tx);
+
+        // Member transaction rejects free-form `evidence` injection.
+        let mut with_evidence = valid_member_tx.clone();
+        with_evidence["evidence"] = json!({"note": "audit"});
         assert!(
-            serde_json::from_value::<CreditTransactionInfoResponse>(json!({
-                "id": "tx_1",
-                "user_id": "u_1",
-                "kind": "consumption",
-                "status": "in_doubt",
-                "sale_amount": "1.25",
-                "sale_before": "10",
-                "sale_after": "8.75",
-                "cost_amount": "0.5",
-                "parent_transaction_id": null,
-                "evidence": {},
-                "created_at": 1,
-                "updated_at": 1
-            }))
-            .is_err()
+            serde_json::from_value::<CreditTransactionInfoResponse>(with_evidence).is_err(),
+            "member CreditTransactionInfoResponse must reject evidence"
         );
 
-        // Omitting parent_transaction_id must fail even on response deserialize.
+        // Member transaction rejects upstream `cost_amount` injection.
+        let mut with_cost = valid_member_tx.clone();
+        with_cost["cost_amount"] = json!("0.5");
         assert!(
-            serde_json::from_value::<CreditTransactionInfoResponse>(json!({
-                "id": "tx_1",
-                "user_id": "u_1",
-                "kind": "grant",
-                "status": "completed",
-                "sale_amount": "5",
-                "sale_before": "0",
-                "sale_after": "5",
-                "evidence": {},
-                "created_at": 1,
-                "updated_at": 1
-            }))
-            .is_err()
+            serde_json::from_value::<CreditTransactionInfoResponse>(with_cost).is_err(),
+            "member CreditTransactionInfoResponse must reject cost_amount"
+        );
+
+        // Omitting `parent_transaction_id` must fail even on response deserialize.
+        let mut omitted_parent = valid_member_tx;
+        omitted_parent.as_object_mut().unwrap().remove("parent_transaction_id");
+        assert!(
+            serde_json::from_value::<CreditTransactionInfoResponse>(omitted_parent).is_err(),
+            "member CreditTransactionInfoResponse must reject omitted parent_transaction_id"
+        );
+    }
+
+    #[test]
+    fn admin_transaction_pricing_snapshot_is_strict_typed_dto() {
+        let valid_snapshot = json!({
+            "currency": "USD",
+            "sale_input_price": "2.5",
+            "sale_output_price": "10",
+            "sale_cache_read_price": "0.25",
+            "sale_cache_write_price": "0",
+            "sale_cache_write_1h_price": "0",
+            "sale_server_tool_price": "0",
+            "cost_input_price": "1.25",
+            "cost_output_price": null
+        });
+        let valid_admin_tx = json!({
+            "id": "tx_admin_1",
+            "user_id": "u_1",
+            "kind": "consumption",
+            "status": "completed",
+            "sale_amount": "1.25",
+            "sale_before": "10",
+            "sale_after": "8.75",
+            "cost_amount": "0.5",
+            "cost_before": "4",
+            "cost_after": "3.5",
+            "parent_transaction_id": null,
+            "idempotency_key": "idem-1",
+            "evidence": {"reason": "turn_settlement"},
+            "pricing_snapshot": valid_snapshot,
+            "dispatched_at": 1_700_000_000_000_i64,
+            "lease_expires_at": null,
+            "created_at": 1_700_000_000_000_i64,
+            "updated_at": 1_700_000_000_001_i64
+        });
+
+        let parsed: AdminCreditTransactionInfoResponse = serde_json::from_value(valid_admin_tx.clone()).unwrap();
+        let snapshot = parsed.pricing_snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.currency, "USD");
+        assert_eq!(snapshot.sale_input_price, dec("2.5"));
+        assert_eq!(snapshot.cost_input_price, Some(dec("1.25")));
+        assert_eq!(snapshot.cost_output_price, None);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), valid_admin_tx);
+
+        // Explicit `null` pricing_snapshot is allowed (e.g. non-consumption grant/adjust).
+        let mut null_snapshot = valid_admin_tx.clone();
+        null_snapshot["pricing_snapshot"] = serde_json::Value::Null;
+        let parsed_null: AdminCreditTransactionInfoResponse = serde_json::from_value(null_snapshot).unwrap();
+        assert_eq!(parsed_null.pricing_snapshot, None);
+
+        // Non-object JSON value like `false` must be rejected.
+        let mut false_snapshot = valid_admin_tx.clone();
+        false_snapshot["pricing_snapshot"] = json!(false);
+        assert!(
+            serde_json::from_value::<AdminCreditTransactionInfoResponse>(false_snapshot).is_err(),
+            "pricing_snapshot must reject boolean false"
+        );
+
+        // JSON numeric amount inside pricing_snapshot must be rejected.
+        let mut numeric_sale_price = valid_admin_tx.clone();
+        numeric_sale_price["pricing_snapshot"]["sale_input_price"] = json!(2.5);
+        assert!(
+            serde_json::from_value::<AdminCreditTransactionInfoResponse>(numeric_sale_price).is_err(),
+            "pricing_snapshot must reject numeric sale_input_price"
+        );
+        let mut numeric_cost_price = valid_admin_tx.clone();
+        numeric_cost_price["pricing_snapshot"]["cost_input_price"] = json!(1.25);
+        assert!(
+            serde_json::from_value::<AdminCreditTransactionInfoResponse>(numeric_cost_price).is_err(),
+            "pricing_snapshot must reject numeric cost_input_price"
+        );
+
+        // Unknown field inside pricing_snapshot must be rejected.
+        let mut unknown_snapshot_field = valid_admin_tx.clone();
+        unknown_snapshot_field["pricing_snapshot"]["extra"] = json!(1);
+        assert!(
+            serde_json::from_value::<AdminCreditTransactionInfoResponse>(unknown_snapshot_field).is_err(),
+            "pricing_snapshot must reject unknown fields"
+        );
+
+        // Omitting required-nullable cost key or any required sale key must be rejected.
+        for key in ["cost_input_price", "cost_output_price", "sale_cache_write_1h_price"] {
+            let mut missing_key = valid_admin_tx.clone();
+            missing_key["pricing_snapshot"].as_object_mut().unwrap().remove(key);
+            assert!(
+                serde_json::from_value::<AdminCreditTransactionInfoResponse>(missing_key).is_err(),
+                "pricing_snapshot must reject omitted key {key}"
+            );
+        }
+
+        // Omitting outer `pricing_snapshot` key must also be rejected.
+        let mut omitted_snapshot = valid_admin_tx;
+        omitted_snapshot.as_object_mut().unwrap().remove("pricing_snapshot");
+        assert!(
+            serde_json::from_value::<AdminCreditTransactionInfoResponse>(omitted_snapshot).is_err(),
+            "AdminCreditTransactionInfoResponse must reject omitted pricing_snapshot"
         );
     }
 

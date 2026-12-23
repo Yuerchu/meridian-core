@@ -75,8 +75,23 @@ where
 }
 
 /// Deserializer helper for three-state clearable fields on partial `update_*`
-/// requests: omitted -> `None` (unchanged), `null` -> `Some(RequiredNullable(None))`
-/// (clear), value -> `Some(RequiredNullable(Some(v)))` (set).
+/// requests:
+/// - omitted -> `None` (unchanged)
+/// - `null` -> `Some(RequiredNullable(None))` (clear)
+/// - value -> `Some(RequiredNullable(Some(v)))` (set)
+///
+/// Fields using this helper MUST carry the full attribute triad so all three
+/// states round-trip losslessly (without `skip_serializing_if`, `None` would
+/// serialize as `null` and silently turn "unchanged" into "clear"):
+///
+/// ```rust,ignore
+/// #[serde(
+///     default,
+///     skip_serializing_if = "Option::is_none",
+///     deserialize_with = "patch_nullable"
+/// )]
+/// pub label: Option<RequiredNullable<String>>,
+/// ```
 pub fn patch_nullable<'de, D, T>(deserializer: D) -> Result<Option<RequiredNullable<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -100,7 +115,11 @@ mod tests {
     #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct SampleUpdateRequest {
-        #[serde(default, deserialize_with = "patch_nullable")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "patch_nullable"
+        )]
         label: Option<RequiredNullable<String>>,
     }
 
@@ -120,13 +139,28 @@ mod tests {
 
     #[test]
     fn patch_nullable_supports_three_states() {
-        let omitted: SampleUpdateRequest = serde_json::from_value(json!({})).unwrap();
+        let omitted_wire = json!({});
+        let omitted: SampleUpdateRequest = serde_json::from_value(omitted_wire.clone()).unwrap();
         assert_eq!(omitted.label, None);
+        let omitted_encoded = serde_json::to_value(&omitted).unwrap();
+        assert_eq!(omitted_encoded, omitted_wire);
+        let omitted_round_trip: SampleUpdateRequest = serde_json::from_value(omitted_encoded).unwrap();
+        assert_eq!(omitted_round_trip, omitted);
 
-        let cleared: SampleUpdateRequest = serde_json::from_value(json!({"label": null})).unwrap();
+        let cleared_wire = json!({"label": null});
+        let cleared: SampleUpdateRequest = serde_json::from_value(cleared_wire.clone()).unwrap();
         assert_eq!(cleared.label, Some(RequiredNullable(None)));
+        let cleared_encoded = serde_json::to_value(&cleared).unwrap();
+        assert_eq!(cleared_encoded, cleared_wire);
+        let cleared_round_trip: SampleUpdateRequest = serde_json::from_value(cleared_encoded).unwrap();
+        assert_eq!(cleared_round_trip, cleared);
 
-        let set: SampleUpdateRequest = serde_json::from_value(json!({"label": "work"})).unwrap();
+        let set_wire = json!({"label": "work"});
+        let set: SampleUpdateRequest = serde_json::from_value(set_wire.clone()).unwrap();
         assert_eq!(set.label, Some(RequiredNullable(Some("work".to_string()))));
+        let set_encoded = serde_json::to_value(&set).unwrap();
+        assert_eq!(set_encoded, set_wire);
+        let set_round_trip: SampleUpdateRequest = serde_json::from_value(set_encoded).unwrap();
+        assert_eq!(set_round_trip, set);
     }
 }

@@ -1441,26 +1441,39 @@ mod tests {
         assert_eq!(credits["transaction_id"], serde_json::Value::Null);
         let round_trip: CreditsUpdatedEvent = serde_json::from_value(credits).unwrap();
         assert_eq!(round_trip.transaction_id, None);
+
+        // Assert valid canonical baseline first, then mutate only the target key.
+        let valid_credits = serde_json::json!({
+            "user_id": "u_1",
+            "currency": "USD",
+            "sale_balance": "42.5",
+            "transaction_id": null,
+            "updated_at": 1_700_000_000_000_i64
+        });
         assert!(
-            serde_json::from_value::<CreditsUpdatedEvent>(serde_json::json!({
-                "user_id": "u_1",
-                "currency": "USD",
-                "sale_balance": 42.5,
-                "transaction_id": null,
-                "updated_at": 1_700_000_000_000_i64
-            }))
-            .is_err(),
+            serde_json::from_value::<CreditsUpdatedEvent>(valid_credits.clone()).is_ok(),
+            "canonical CreditsUpdatedEvent baseline must deserialize"
+        );
+
+        let mut numeric_balance = valid_credits.clone();
+        numeric_balance["sale_balance"] = serde_json::json!(42.5);
+        assert!(
+            serde_json::from_value::<CreditsUpdatedEvent>(numeric_balance).is_err(),
             "CreditsUpdatedEvent must reject JSON numbers for sale_balance"
         );
+
+        let mut omitted_tx_id = valid_credits.clone();
+        omitted_tx_id.as_object_mut().unwrap().remove("transaction_id");
         assert!(
-            serde_json::from_value::<CreditsUpdatedEvent>(serde_json::json!({
-                "user_id": "u_1",
-                "currency": "USD",
-                "sale_balance": "42.50",
-                "updated_at": 1_700_000_000_000_i64
-            }))
-            .is_err(),
+            serde_json::from_value::<CreditsUpdatedEvent>(omitted_tx_id).is_err(),
             "CreditsUpdatedEvent must reject omitted transaction_id"
+        );
+
+        let mut extra_field = valid_credits;
+        extra_field["extra"] = serde_json::json!(1);
+        assert!(
+            serde_json::from_value::<CreditsUpdatedEvent>(extra_field).is_err(),
+            "CreditsUpdatedEvent must reject unknown fields"
         );
     }
 }
