@@ -25,8 +25,31 @@ const LIMITS: Limits = Limits {
     compressed: MAX_ARCHIVE_BYTES,
     expanded: 1024 * 1024 * 1024,
     file: 512 * 1024 * 1024,
-    entries: 12, // Five files, optional root and GNU long-name records.
+    entries: 32, // Five model files, upstream README/test_onnx/test_wavs, root dirs, and GNU long-name records.
 };
+
+/// Companion documentation / test fixtures shipped inside the official
+/// `k2-fsa/sherpa-onnx` release tarball that are not needed at runtime and must
+/// not be written to disk, while still rejecting arbitrary unexpected entries.
+fn is_ignorable_upstream_entry(rel_path: &str, kind: tar::EntryType) -> bool {
+    let trimmed = rel_path.strip_suffix('/').unwrap_or(rel_path);
+    if kind.is_dir() {
+        return trimmed == "test_wavs";
+    }
+    if !kind.is_file() {
+        return false;
+    }
+    if matches!(rel_path, "README.md" | "test_onnx.py") {
+        return true;
+    }
+    if let Some(wav_name) = rel_path.strip_prefix("test_wavs/") {
+        return !wav_name.is_empty()
+            && !wav_name.contains('/')
+            && !wav_name.starts_with('.')
+            && wav_name.ends_with(".wav");
+    }
+    false
+}
 
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
@@ -133,9 +156,26 @@ fn extract(file: File, scratch: &Path, limits: Limits) -> io::Result<()> {
         if nested.replace(name.is_some()).is_some_and(|old| old != name.is_some()) {
             return Err(invalid("Mixed model roots"));
         }
+        let rel = name.unwrap_or(path);
+        if is_ignorable_upstream_entry(rel, kind) {
+            let size = entry.size();
+            if kind.is_dir() {
+                if size != 0 {
+                    return Err(invalid("Invalid model entry type, size, or duplicate name"));
+                }
+            } else {
+                if size > limits.file {
+                    return Err(invalid("Invalid model entry type, size, or duplicate name"));
+                }
+                if io::copy(&mut entry, &mut io::sink())? != size {
+                    return Err(invalid("Truncated model entry"));
+                }
+            }
+            continue;
+        }
         let idx = MODEL_FILES
             .iter()
-            .position(|&f| f == name.unwrap_or(path))
+            .position(|&f| f == rel)
             .ok_or_else(|| invalid("Unexpected model file"))?;
         let size = entry.size();
         if !kind.is_file() || seen[idx] || size == 0 || size > limits.file {
@@ -270,6 +310,50 @@ mod tests {
         assert!(status(tmp.path()).installed);
         // Scratch dir cleaned up.
         assert!(!model_dir(tmp.path()).with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn import_accepts_upstream_release_shape_with_samples_and_readme() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive_path = tmp.path().join("upstream.tar.bz2");
+        let file = File::create(&archive_path).unwrap();
+        let encoder = bzip2::write::BzEncoder::new(file, bzip2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+
+        // Root directory entry + test_wavs directory entry, mirroring the
+        // official k2-fsa/sherpa-onnx tarball layout (14 entries incl. @LongLink).
+        for dir in [format!("{MODEL_ID}/"), format!("{MODEL_ID}/test_wavs/")] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, dir, io::empty()).unwrap();
+        }
+        for name in MODEL_FILES.into_iter().chain([
+            "README.md",
+            "test_onnx.py",
+            "test_wavs/0.wav",
+            "test_wavs/1.wav",
+            "test_wavs/2.wav",
+            "test_wavs/3.wav",
+        ]) {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(2);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, format!("{MODEL_ID}/{name}"), &b"ok"[..])
+                .unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap();
+
+        import_archive(tmp.path(), &archive_path).unwrap();
+        assert!(status(tmp.path()).installed);
+        // Ignored upstream docs/samples must not be written into the model dir.
+        assert!(!model_dir(tmp.path()).join("README.md").exists());
+        assert!(!model_dir(tmp.path()).join("test_onnx.py").exists());
+        assert!(!model_dir(tmp.path()).join("test_wavs").exists());
     }
 
     fn fixture(path: &Path, extra: Option<(&str, tar::EntryType)>) -> (u64, u64) {

@@ -14,6 +14,7 @@ pub mod engine;
 pub mod filter;
 pub mod model;
 pub mod prompt;
+pub mod vad;
 
 use std::path::{Path, PathBuf};
 
@@ -24,6 +25,15 @@ pub const MODEL_ID: &str = "sherpa-onnx-x-asr-1920ms-streaming-zipformer-transdu
 /// Default download source. GitHub is slow from some regions, so the settings
 /// page lets the user substitute a mirror URL for the same archive.
 pub const DEFAULT_MODEL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-1920ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2";
+
+/// Bundled/cached Silero VAD v5 ONNX filename used for on-device voice activity
+/// detection.
+pub const VAD_MODEL_FILE: &str = "silero_vad.onnx";
+
+/// Upstream Silero VAD v5 download source (used by packaging fetch scripts and
+/// optional non-Android downloads).
+pub const DEFAULT_VAD_MODEL_URL: &str =
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx";
 
 /// Files that must all be present (and non-empty) for the model to count as
 /// installed. `voice_model_status` never reports a partial install.
@@ -41,4 +51,8 @@ pub fn models_dir(app_data_dir: &Path) -> PathBuf {
 
 pub fn model_dir(app_data_dir: &Path) -> PathBuf {
     models_dir(app_data_dir).join(MODEL_ID)
+}
+
+pub fn vad_model_path(app_data_dir: &Path) -> PathBuf {
+    models_dir(app_data_dir).join(VAD_MODEL_FILE)
 }
