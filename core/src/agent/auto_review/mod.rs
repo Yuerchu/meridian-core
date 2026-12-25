@@ -908,7 +908,7 @@ pub(crate) fn classify_safe_phone_navigation(
             if verified.get("status").and_then(serde_json::Value::as_str) != Some("verified") {
                 return None;
             }
-            let target = verified.get("target")?;
+            let target = verified.get("target_element")?;
             let text = target
                 .get("text")
                 .and_then(serde_json::Value::as_str)
@@ -1737,7 +1737,7 @@ mod tests {
         let nav_target = serde_json::json!({
             "status": "verified",
             "foreground_package": "com.ss.android.ugc.aweme",
-            "target": { "text": "待收货/使用", "content_desc": "", "resource_id": "tab_orders" }
+            "target_element": { "text": "待收货/使用", "content_desc": "", "resource_id": "tab_orders" }
         });
         assert!(classify_safe_phone_navigation("phone_tap", &serde_json::json!({}), Some(&nav_target)).is_some());
 
@@ -1746,7 +1746,7 @@ mod tests {
             let sensitive = serde_json::json!({
                 "status": "verified",
                 "foreground_package": "com.ss.android.ugc.aweme",
-                "target": { "text": label, "content_desc": "", "resource_id": "btn" }
+                "target_element": { "text": label, "content_desc": "", "resource_id": "btn" }
             });
             assert!(
                 classify_safe_phone_navigation("phone_tap", &serde_json::json!({}), Some(&sensitive)).is_none(),
@@ -1758,7 +1758,7 @@ mod tests {
         let unlabelled = serde_json::json!({
             "status": "verified",
             "foreground_package": "com.ss.android.ugc.aweme",
-            "target": { "text": "", "content_desc": "", "resource_id": "icon_only" }
+            "target_element": { "text": "", "content_desc": "", "resource_id": "icon_only" }
         });
         assert!(classify_safe_phone_navigation("phone_tap", &serde_json::json!({}), Some(&unlabelled)).is_none());
     }
