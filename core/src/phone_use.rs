@@ -185,6 +185,148 @@ pub fn resolve_element_center(nodes: &[PhoneUiNode], element_id: usize) -> Resul
     Ok(node.center())
 }
 
+/// Find the tightest visible UI node containing `(x, y)` for driver-verified
+/// approval review. Prefers interactive or labelled nodes when bounding boxes
+/// have identical area.
+pub fn hit_test_element(nodes: &[PhoneUiNode], x: i32, y: i32) -> Option<&PhoneUiNode> {
+    nodes
+        .iter()
+        .filter(|n| {
+            n.width > 0
+                && n.height > 0
+                && x >= n.x
+                && x < n.x.saturating_add(n.width)
+                && y >= n.y
+                && y < n.y.saturating_add(n.height)
+        })
+        .min_by_key(|n| {
+            let area = (n.width as i64).saturating_mul(n.height as i64);
+            let interactive_rank = if n.clickable || n.editable { 0 } else { 1 };
+            let label_rank = if !n.text.is_empty() || !n.content_desc.is_empty() || !n.resource_id.is_empty() {
+                0
+            } else {
+                1
+            };
+            (area, interactive_rank, label_rank)
+        })
+}
+
+/// Locate the currently focused editable control (or the sole editable control
+/// on screen) so Auto-Review can inspect where `phone_type_text` will land.
+pub fn focused_editable_node(nodes: &[PhoneUiNode]) -> Option<&PhoneUiNode> {
+    if let Some(node) = nodes.iter().find(|n| n.focused && n.editable) {
+        return Some(node);
+    }
+    if let Some(node) = nodes.iter().find(|n| n.focused) {
+        return Some(node);
+    }
+    let mut editables = nodes.iter().filter(|n| n.editable);
+    let first = editables.next()?;
+    if editables.next().is_none() { Some(first) } else { None }
+}
+
+fn node_summary_json(node: &PhoneUiNode) -> serde_json::Value {
+    serde_json::json!({
+        "id": node.id,
+        "class_name": node.class_name,
+        "text": node.text,
+        "content_desc": node.content_desc,
+        "resource_id": node.resource_id,
+        "bounds": { "x": node.x, "y": node.y, "width": node.width, "height": node.height },
+        "clickable": node.clickable,
+        "editable": node.editable,
+        "focused": node.focused,
+    })
+}
+
+/// Query the live `PhoneDriver` for OS-verified target metadata right before
+/// `AutoReviewed` evaluates a `phone_*` tool call.
+///
+/// Always fails loud (`status: "unavailable"`) when the driver cannot inspect
+/// the screen so the reviewer never mistakes missing evidence for safety.
+pub async fn inspect_target_for_review(
+    driver: &dyn PhoneDriver,
+    tool_name: &str,
+    args: &serde_json::Value,
+) -> serde_json::Value {
+    let status = match driver.status().await {
+        Ok(s) => s,
+        Err(error) => {
+            return serde_json::json!({
+                "status": "unavailable",
+                "reason": error,
+            });
+        }
+    };
+
+    let mut out = serde_json::json!({
+        "status": "verified",
+        "foreground_package": status.foreground_package,
+        "screen_interactive": status.screen_interactive,
+        "device_locked": status.device_locked,
+    });
+
+    match tool_name {
+        "phone_tap" => {
+            let max_nodes = args
+                .get("element_id")
+                .and_then(serde_json::Value::as_u64)
+                .map(|id| (id as usize).saturating_add(1).clamp(160, 400))
+                .unwrap_or(180);
+            match driver.inspect_ui_tree(max_nodes, false).await {
+                Ok(nodes) => {
+                    let matched = if let Some(elem_id) = args.get("element_id").and_then(serde_json::Value::as_u64) {
+                        nodes.iter().find(|n| n.id == elem_id as usize)
+                    } else if let (Some(x), Some(y)) = (
+                        args.get("x").and_then(serde_json::Value::as_i64),
+                        args.get("y").and_then(serde_json::Value::as_i64),
+                    ) {
+                        hit_test_element(&nodes, x as i32, y as i32)
+                    } else {
+                        None
+                    };
+                    out["target_element"] = match matched {
+                        Some(node) => node_summary_json(node),
+                        None => serde_json::Value::Null,
+                    };
+                }
+                Err(error) => {
+                    out["status"] = serde_json::json!("unavailable");
+                    out["reason"] = serde_json::json!(error);
+                }
+            }
+        }
+        "phone_type_text" => {
+            out["submit"] = serde_json::json!(args.get("submit").and_then(serde_json::Value::as_bool).unwrap_or(false));
+            match driver.inspect_ui_tree(160, false).await {
+                Ok(nodes) => {
+                    out["focused_element"] = match focused_editable_node(&nodes) {
+                        Some(node) => node_summary_json(node),
+                        None => serde_json::Value::Null,
+                    };
+                }
+                Err(error) => {
+                    out["status"] = serde_json::json!("unavailable");
+                    out["reason"] = serde_json::json!(error);
+                }
+            }
+        }
+        "phone_launch_app" => {
+            if let Some(pkg) = args.get("package_name").and_then(serde_json::Value::as_str) {
+                out["requested_package"] = serde_json::json!(pkg);
+                if let Ok(apps) = driver.list_apps(Some(pkg)).await
+                    && let Some(app) = apps.iter().find(|a| a.package_name.eq_ignore_ascii_case(pkg))
+                {
+                    out["app_label"] = serde_json::json!(app.label);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    out
+}
+
 #[async_trait]
 pub trait PhoneDriver: Send + Sync {
     async fn status(&self) -> Result<PhoneStatus, String>;
@@ -364,5 +506,47 @@ mod tests {
             assert_eq!(PhoneKey::parse(raw).unwrap(), expected);
         }
         assert!(PhoneKey::parse("power").is_err());
+    }
+
+    #[test]
+    fn hit_test_picks_tightest_containing_node() {
+        let nodes = vec![
+            PhoneUiNode {
+                id: 0,
+                class_name: "FrameLayout".into(),
+                text: String::new(),
+                content_desc: String::new(),
+                resource_id: "root".into(),
+                x: 0,
+                y: 0,
+                width: 1080,
+                height: 2400,
+                clickable: false,
+                scrollable: false,
+                editable: false,
+                checked: false,
+                focused: false,
+            },
+            PhoneUiNode {
+                id: 1,
+                class_name: "Button".into(),
+                text: "确认支付".into(),
+                content_desc: String::new(),
+                resource_id: "btn_pay".into(),
+                x: 100,
+                y: 2000,
+                width: 880,
+                height: 120,
+                clickable: true,
+                scrollable: false,
+                editable: false,
+                checked: false,
+                focused: false,
+            },
+        ];
+        let hit = hit_test_element(&nodes, 500, 2050).expect("should hit pay button");
+        assert_eq!(hit.id, 1);
+        assert_eq!(hit.text, "确认支付");
+        assert_eq!(hit_test_element(&nodes, 500, 500).unwrap().id, 0);
     }
 }

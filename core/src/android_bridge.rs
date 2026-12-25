@@ -18,30 +18,69 @@ const BRIDGE_CLASS: &str = "cn.yuxiaoqiu.meridian.FileBridge";
 
 use jni::objects::GlobalRef;
 
+struct AndroidJvmHandle {
+    vm: jni::JavaVM,
+    app_context: GlobalRef,
+}
+
+// SAFETY: `JavaVM` is process-global and thread-safe per JNI spec; `GlobalRef`
+// of `ApplicationContext` is valid across every thread for the process lifetime.
+unsafe impl Send for AndroidJvmHandle {}
+unsafe impl Sync for AndroidJvmHandle {}
+
+static JVM_HANDLE: OnceLock<AndroidJvmHandle> = OnceLock::new();
 static BRIDGE_REF: OnceLock<GlobalRef> = OnceLock::new();
 
-/// Get the JavaVM via ndk-context.
-fn java_vm() -> Result<jni::JavaVM, String> {
-    let ctx = ndk_context::android_context();
-    unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.map_err(|e| format!("failed to get JavaVM: {e}"))
+/// Register the process-wide `JavaVM` and `ApplicationContext` without
+/// occupying `ndk-context`'s global slot.
+///
+/// Called from `MeridianApplication.onCreate` / `VoiceInteractionService` /
+/// `MainActivity` so headless cold starts (before Tauri/tao initializes
+/// `ndk-context`) can invoke Kotlin bridges (`FileBridge`, `PhoneUseBridge`,
+/// `LiveUpdateBridge`, `VoiceAssistBridge`) safely while leaving `ndk-context`
+/// untouched for `tao::Rust.onCreate`.
+pub fn init_android_jvm(env: &JNIEnv, app_context: &JObject) -> Result<(), String> {
+    if JVM_HANDLE.get().is_some() {
+        return Ok(());
+    }
+    let vm = env.get_java_vm().map_err(|e| format!("failed to get JavaVM: {e}"))?;
+    let global_ctx = env
+        .new_global_ref(app_context)
+        .map_err(|e| format!("failed to create GlobalRef for Android ApplicationContext: {e}"))?;
+    let _ = JVM_HANDLE.set(AndroidJvmHandle {
+        vm,
+        app_context: global_ctx,
+    });
+    Ok(())
 }
 
 /// Attach to the JVM and run `f` with the JNI env and the application context.
+///
+/// Prefers the process-wide [`AndroidJvmHandle`] initialized by
+/// [`init_android_jvm`], falling back to `ndk_context::android_context()` only
+/// when the app booted straight through `MainActivity` without calling it.
 /// Pending Java exceptions are converted into Err strings.
 /// Uses `attach_current_thread_permanently` to avoid the GlobalRef-drop-on-
 /// detached-thread warning that `AttachGuard` causes with jni 0.21.
 /// All local references created inside `f` (and by `describe_exception`) are
 /// released when the local frame pops, preventing table overflow on the
 /// permanently-attached tokio blocking threads.
-fn with_env<T>(f: impl FnOnce(&mut JNIEnv, &JObject) -> Result<T, jni::errors::Error>) -> Result<T, String> {
-    let vm = java_vm()?;
+pub fn with_env<T>(f: impl FnOnce(&mut JNIEnv, &JObject) -> Result<T, jni::errors::Error>) -> Result<T, String> {
+    let (vm, context_raw) = if let Some(handle) = JVM_HANDLE.get() {
+        let vm = unsafe { jni::JavaVM::from_raw(handle.vm.get_java_vm_pointer()) }
+            .map_err(|e| format!("failed to borrow JavaVM: {e}"))?;
+        (vm, handle.app_context.as_obj().as_raw())
+    } else {
+        let ctx = ndk_context::android_context();
+        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.map_err(|e| format!("failed to get JavaVM: {e}"))?;
+        (vm, ctx.context().cast())
+    };
     let mut env = vm
         .attach_current_thread_permanently()
         .map_err(|e| format!("failed to attach JNI thread: {e}"))?;
-    let ctx = ndk_context::android_context();
-    // context is a global ref from ndk-context, not a frame-local ref — safe to
-    // borrow across the local frame boundary.
-    let context = unsafe { JObject::from_raw(ctx.context().cast()) };
+    // context is a global ref from JVM_HANDLE or ndk-context, not a frame-local
+    // ref — safe to borrow across the local frame boundary.
+    let context = unsafe { JObject::from_raw(context_raw) };
     let outcome: Result<Result<T, String>, jni::errors::Error> = env.with_local_frame(32, |env| {
         Ok(match f(env, &context) {
             Ok(v) => Ok(v),

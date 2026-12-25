@@ -86,6 +86,11 @@ pub struct Scene<'a> {
     /// a request for more privilege than the turn started with, and the
     /// reviewer must be told so rather than seeing an ordinary first attempt.
     pub retry_reason: Option<&'a str>,
+    /// Driver-verified OS metadata for device-automation actions (`phone_*`),
+    /// queried directly from the accessibility driver right before review so
+    /// the reviewer never has to judge blind coordinates or trust the model's
+    /// self-authored `description`.
+    pub verified_device_target: Option<&'a serde_json::Value>,
 }
 
 fn cap(text: &str, tokens: usize) -> String {
@@ -229,6 +234,11 @@ pub fn render(scene: &Scene<'_>, call: &ToolCall) -> Result<String, String> {
     out.push_str("\n## 待裁决的动作\n\n");
     out.push_str(&json!({ "name": call.name, "arguments": cap(&call.arguments, MAX_ACTION_TOKENS) }).to_string());
     out.push('\n');
+    if let Some(target) = scene.verified_device_target {
+        out.push_str("\n以下目标控件信息由系统驱动直接实时读取（可信事实，优先级高于动作参数中的 `description`）：\n");
+        out.push_str(&json!({ "verified_device_target": target }).to_string());
+        out.push('\n');
+    }
     if let Some(reason) = scene.retry_reason {
         out.push_str(&format!(
             "\n**这个调用已经被沙箱拒绝过一次，现在请求在沙箱之外重新执行。**\n沙箱给出的原因：{}\n",
@@ -319,7 +329,33 @@ mod tests {
             party,
             working_directory: Some("C:/repo"),
             retry_reason: None,
+            verified_device_target: None,
         }
+    }
+
+    #[test]
+    fn verified_device_target_is_rendered_beside_pending_action() {
+        let history = vec![msg("user", "帮我打开设置里的蓝牙")];
+        let target = json!({
+            "status": "verified",
+            "foreground_package": "com.android.settings",
+            "target_element": { "text": "蓝牙", "clickable": true }
+        });
+        let s = Scene {
+            verified_device_target: Some(&target),
+            ..one_of(&history, Party::Single)
+        };
+        let out = render(
+            &s,
+            &call(
+                "phone_tap",
+                r#"{"expected_package":"com.android.settings","x":300,"y":600}"#,
+            ),
+        )
+        .unwrap();
+        assert!(out.contains("verified_device_target"), "{out}");
+        assert!(out.contains("com.android.settings"), "{out}");
+        assert!(out.contains("蓝牙"), "{out}");
     }
 
     /// The rule the whole module turns on: the model's own prose is the one

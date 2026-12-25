@@ -11,8 +11,9 @@
 
 use std::io::Cursor;
 
+use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
-use image::{ColorType, ImageEncoder, Rgba, RgbaImage};
+use image::{ColorType, DynamicImage, ImageEncoder, Rgba, RgbaImage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SomRole {
@@ -85,6 +86,34 @@ pub fn annotate_png(
     encoder
         .write_image(&img, img.width(), img.height(), ColorType::Rgba8.into())
         .map_err(|e| format!("failed to encode annotated PNG: {e}"))?;
+    Ok(out)
+}
+
+/// Annotate a PNG or JPEG screenshot and return a compact JPEG buffer.
+///
+/// Preferred for mobile Phone Use where 540px JPEG Q75 (~40 KB) cuts upload
+/// and vision latency by 10-40x compared to lossless PNG (~2 MB) while keeping
+/// Set-of-Marks boxes and UI labels crisp.
+pub fn annotate_to_jpeg(
+    image_bytes: &[u8],
+    orig_width: u32,
+    orig_height: u32,
+    elements: &[SomElement],
+    options: SomOptions,
+    quality: u8,
+) -> Result<Vec<u8>, String> {
+    let decoded = image::load_from_memory(image_bytes)
+        .map_err(|e| format!("failed to decode screenshot for Set-of-Marks annotation: {e}"))?;
+    let mut img = decoded.to_rgba8();
+    if options.draw_elements || options.draw_grid {
+        annotate_rgba(&mut img, orig_width, orig_height, elements, options);
+    }
+    let rgb = DynamicImage::ImageRgba8(img).to_rgb8();
+    let mut out = Vec::new();
+    let encoder = JpegEncoder::new_with_quality(Cursor::new(&mut out), quality.clamp(30, 95));
+    encoder
+        .write_image(&rgb, rgb.width(), rgb.height(), ColorType::Rgb8.into())
+        .map_err(|e| format!("failed to encode annotated JPEG: {e}"))?;
     Ok(out)
 }
 

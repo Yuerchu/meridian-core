@@ -9,6 +9,7 @@
 //!   `phone_press_key`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -18,6 +19,82 @@ use crate::som_annotator::{self, SomOptions};
 
 use super::spec::{Effect, ToolSpec};
 use super::{MediaOut, Permission, Tool, ToolContext, ToolOutput, description_property};
+
+const POST_ACTION_CAPTURE_MAX_WIDTH: u32 = 540;
+const PHONE_CAPTURE_JPEG_QUALITY: u8 = 75;
+
+fn capture_after_property() -> Value {
+    json!({
+        "type": "boolean",
+        "description": "When true (default), wait briefly for the UI to settle after the action and attach an annotated post-action screenshot + clickable elements in the tool result so you do NOT need a separate `phone_capture` call. Pass false only if you plan to batch another action immediately without looking."
+    })
+}
+
+async fn finish_with_optional_capture(
+    driver: &dyn PhoneDriver,
+    mut meta: Value,
+    capture_after: bool,
+    settle_ms: u64,
+) -> Result<ToolOutput, String> {
+    if !capture_after {
+        return Ok(ToolOutput {
+            text: meta.to_string(),
+            media: Vec::new(),
+        });
+    }
+    if settle_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+    }
+    let captured = match driver.capture_screen(POST_ACTION_CAPTURE_MAX_WIDTH).await {
+        Ok(c) => c,
+        Err(error) => {
+            meta["post_capture_error"] = json!(error);
+            return Ok(ToolOutput {
+                text: meta.to_string(),
+                media: Vec::new(),
+            });
+        }
+    };
+    // Cap UI tree lookup at 1.2s during post-action capture so animated apps
+    // (e.g. Douyin/Taobao under Root uiautomator) never stall screenshot return.
+    let ui_nodes = tokio::time::timeout(Duration::from_millis(1200), driver.inspect_ui_tree(100, true))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    let som_elements: Vec<_> = ui_nodes.iter().map(PhoneUiNode::to_som_element).collect();
+    let (mime, filename, bytes) = match som_annotator::annotate_to_jpeg(
+        &captured.png_bytes,
+        captured.orig_width,
+        captured.orig_height,
+        &som_elements,
+        SomOptions {
+            draw_elements: !som_elements.is_empty(),
+            draw_grid: false,
+            grid_step_px: 200,
+        },
+        PHONE_CAPTURE_JPEG_QUALITY,
+    ) {
+        Ok(jpg) => ("image/jpeg", "post_action_capture.jpg", jpg),
+        Err(_) => ("image/png", "post_action_capture.png", captured.png_bytes),
+    };
+    meta["post_capture"] = json!({
+        "foreground_package": captured.foreground_package,
+        "orig_width": captured.orig_width,
+        "orig_height": captured.orig_height,
+        "image_width": captured.image_width,
+        "image_height": captured.image_height,
+        "elements": compact_elements_json(&ui_nodes),
+    });
+    Ok(ToolOutput {
+        text: meta.to_string(),
+        media: vec![MediaOut::Bytes {
+            mime: mime.to_owned(),
+            bytes,
+            name: Some(filename.to_owned()),
+        }],
+    })
+}
 
 fn resolve_driver(override_driver: &Option<Arc<dyn PhoneDriver>>) -> Result<Arc<dyn PhoneDriver>, String> {
     match override_driver {
@@ -195,38 +272,42 @@ impl Tool for PhoneCaptureTool {
         let status = driver.status().await?;
         phone_use::check_device_ready(&status)?;
 
-        // domain-default: phone_capture tool schema documents max_width=1080px when omitted.
+        // domain-default: phone_capture tool schema defaults to 540px JPEG for fast mobile turns.
         let max_width = args
             .get("max_width")
             .and_then(Value::as_u64)
-            .unwrap_or(1080)
-            .clamp(320, 1440) as u32;
+            .unwrap_or(540)
+            .clamp(320, 1080) as u32;
         let annotate = args.get("annotate").and_then(Value::as_bool).unwrap_or(true);
         let draw_grid = args.get("draw_grid").and_then(Value::as_bool).unwrap_or(false);
         let clickable_only = args.get("clickable_only").and_then(Value::as_bool).unwrap_or(true);
 
         let captured = driver.capture_screen(max_width).await?;
         let nodes = if annotate {
-            driver.inspect_ui_tree(120, clickable_only).await.unwrap_or_default()
+            tokio::time::timeout(Duration::from_millis(1200), driver.inspect_ui_tree(120, clickable_only))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
 
-        let png_bytes = if annotate || draw_grid {
-            let som_elements: Vec<_> = nodes.iter().map(PhoneUiNode::to_som_element).collect();
-            som_annotator::annotate_png(
-                &captured.png_bytes,
-                captured.orig_width,
-                captured.orig_height,
-                &som_elements,
-                SomOptions {
-                    draw_elements: annotate,
-                    draw_grid,
-                    grid_step_px: 200,
-                },
-            )?
-        } else {
-            captured.png_bytes
+        let som_elements: Vec<_> = nodes.iter().map(PhoneUiNode::to_som_element).collect();
+        let (mime, filename, media_bytes) = match som_annotator::annotate_to_jpeg(
+            &captured.png_bytes,
+            captured.orig_width,
+            captured.orig_height,
+            &som_elements,
+            SomOptions {
+                draw_elements: annotate,
+                draw_grid,
+                grid_step_px: 200,
+            },
+            PHONE_CAPTURE_JPEG_QUALITY,
+        ) {
+            Ok(jpg) => ("image/jpeg", "phone_capture.jpg", jpg),
+            Err(_) => ("image/png", "phone_capture.png", captured.png_bytes),
         };
 
         let scale_x = captured.orig_width as f64 / captured.image_width.max(1) as f64;
@@ -241,15 +322,15 @@ impl Tool for PhoneCaptureTool {
             "scale_y": scale_y,
             "annotated": annotate,
             "elements": compact_elements_json(&nodes),
-            "note": "Prefer `phone_tap(element_id=...)` with an element ID above, or pass original screen pixel coordinates."
+            "note": "Prefer `phone_tap(element_id=...)` with an element ID above, or pass original screen pixel coordinates. Action tools already return a post-action screenshot by default (`capture_after: true`), so avoid redundant `phone_capture` calls."
         });
 
         Ok(ToolOutput {
             text: meta.to_string(),
             media: vec![MediaOut::Bytes {
-                mime: "image/png".to_owned(),
-                bytes: png_bytes,
-                name: Some("phone_capture.png".to_owned()),
+                mime: mime.to_owned(),
+                bytes: media_bytes,
+                name: Some(filename.to_owned()),
             }],
         })
     }
@@ -388,6 +469,7 @@ impl Tool for PhoneLaunchAppTool {
                     "type": "string",
                     "description": "Android package identifier (e.g. `com.android.settings`)."
                 },
+                "capture_after": capture_after_property(),
                 "description": description_property()
             },
             "required": ["package_name"]
@@ -398,7 +480,11 @@ impl Tool for PhoneLaunchAppTool {
         Permission::Ask
     }
 
-    async fn execute(&self, args: Value, _context: &ToolContext) -> Result<String, String> {
+    async fn execute(&self, args: Value, context: &ToolContext) -> Result<String, String> {
+        self.execute_rich(args, context).await.map(|out| out.text)
+    }
+
+    async fn execute_rich(&self, args: Value, _context: &ToolContext) -> Result<ToolOutput, String> {
         let driver = resolve_driver(&self.driver)?;
         let status = driver.status().await?;
         phone_use::check_device_ready(&status)?;
@@ -408,8 +494,9 @@ impl Tool for PhoneLaunchAppTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or("`package_name` is required")?;
+        let capture_after = args.get("capture_after").and_then(Value::as_bool).unwrap_or(true);
         driver.launch_app(pkg).await?;
-        Ok(json!({ "launched": pkg }).to_string())
+        finish_with_optional_capture(driver.as_ref(), json!({ "launched": pkg }), capture_after, 700).await
     }
 }
 
@@ -475,6 +562,7 @@ impl Tool for PhoneTapTool {
                     "maximum": 3000,
                     "description": "Optional long-press duration in milliseconds (omit for a normal tap)."
                 },
+                "capture_after": capture_after_property(),
                 "description": description_property()
             },
             "required": ["expected_package"]
@@ -485,7 +573,11 @@ impl Tool for PhoneTapTool {
         Permission::Ask
     }
 
-    async fn execute(&self, args: Value, _context: &ToolContext) -> Result<String, String> {
+    async fn execute(&self, args: Value, context: &ToolContext) -> Result<String, String> {
+        self.execute_rich(args, context).await.map(|out| out.text)
+    }
+
+    async fn execute_rich(&self, args: Value, _context: &ToolContext) -> Result<ToolOutput, String> {
         let driver = resolve_driver(&self.driver)?;
         let expected_pkg = args
             .get("expected_package")
@@ -495,6 +587,7 @@ impl Tool for PhoneTapTool {
             .get("long_press_ms")
             .and_then(Value::as_u64)
             .map(|ms| ms.clamp(300, 3000));
+        let capture_after = args.get("capture_after").and_then(Value::as_bool).unwrap_or(true);
 
         phone_use::ensure_target_foreground(driver.as_ref(), expected_pkg).await?;
 
@@ -515,7 +608,13 @@ impl Tool for PhoneTapTool {
         };
 
         driver.tap(x, y, long_press_ms).await?;
-        Ok(json!({ "tapped_x": x, "tapped_y": y, "long_press_ms": long_press_ms }).to_string())
+        finish_with_optional_capture(
+            driver.as_ref(),
+            json!({ "tapped_x": x, "tapped_y": y, "long_press_ms": long_press_ms }),
+            capture_after,
+            350,
+        )
+        .await
     }
 }
 
@@ -573,6 +672,7 @@ impl Tool for PhoneSwipeTool {
                     "maximum": 2000,
                     "description": "Gesture duration in milliseconds (default 300)."
                 },
+                "capture_after": capture_after_property(),
                 "description": description_property()
             },
             "required": ["expected_package", "x1", "y1", "x2", "y2"]
@@ -583,7 +683,11 @@ impl Tool for PhoneSwipeTool {
         Permission::Ask
     }
 
-    async fn execute(&self, args: Value, _context: &ToolContext) -> Result<String, String> {
+    async fn execute(&self, args: Value, context: &ToolContext) -> Result<String, String> {
+        self.execute_rich(args, context).await.map(|out| out.text)
+    }
+
+    async fn execute_rich(&self, args: Value, _context: &ToolContext) -> Result<ToolOutput, String> {
         let driver = resolve_driver(&self.driver)?;
         let expected_pkg = args
             .get("expected_package")
@@ -599,10 +703,17 @@ impl Tool for PhoneSwipeTool {
             .and_then(Value::as_u64)
             .unwrap_or(300)
             .clamp(80, 2000);
+        let capture_after = args.get("capture_after").and_then(Value::as_bool).unwrap_or(true);
 
         phone_use::ensure_target_foreground(driver.as_ref(), expected_pkg).await?;
         driver.swipe(x1, y1, x2, y2, duration_ms).await?;
-        Ok(json!({ "swiped": [[x1, y1], [x2, y2]], "duration_ms": duration_ms }).to_string())
+        finish_with_optional_capture(
+            driver.as_ref(),
+            json!({ "swiped": [[x1, y1], [x2, y2]], "duration_ms": duration_ms }),
+            capture_after,
+            300,
+        )
+        .await
     }
 }
 
@@ -653,6 +764,7 @@ impl Tool for PhoneTypeTextTool {
                 "expected_package": { "type": "string", "description": "Expected foreground Android package name." },
                 "text": { "type": "string", "description": "Text to enter." },
                 "submit": { "type": "boolean", "description": "Submit / press IME action after typing (default false)." },
+                "capture_after": capture_after_property(),
                 "description": description_property()
             },
             "required": ["expected_package", "text"]
@@ -663,7 +775,11 @@ impl Tool for PhoneTypeTextTool {
         Permission::Ask
     }
 
-    async fn execute(&self, args: Value, _context: &ToolContext) -> Result<String, String> {
+    async fn execute(&self, args: Value, context: &ToolContext) -> Result<String, String> {
+        self.execute_rich(args, context).await.map(|out| out.text)
+    }
+
+    async fn execute_rich(&self, args: Value, _context: &ToolContext) -> Result<ToolOutput, String> {
         let driver = resolve_driver(&self.driver)?;
         let expected_pkg = args
             .get("expected_package")
@@ -671,10 +787,17 @@ impl Tool for PhoneTypeTextTool {
             .ok_or("`expected_package` is required")?;
         let text = args.get("text").and_then(Value::as_str).ok_or("`text` is required")?;
         let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
+        let capture_after = args.get("capture_after").and_then(Value::as_bool).unwrap_or(true);
 
         phone_use::ensure_target_foreground(driver.as_ref(), expected_pkg).await?;
         driver.type_text(text, submit).await?;
-        Ok(json!({ "typed_chars": text.chars().count(), "submitted": submit }).to_string())
+        finish_with_optional_capture(
+            driver.as_ref(),
+            json!({ "typed_chars": text.chars().count(), "submitted": submit }),
+            capture_after,
+            250,
+        )
+        .await
     }
 }
 
@@ -726,6 +849,7 @@ impl Tool for PhonePressKeyTool {
                     "enum": ["back", "home", "recents", "notifications", "enter"],
                     "description": "System key to dispatch."
                 },
+                "capture_after": capture_after_property(),
                 "description": description_property()
             },
             "required": ["key"]
@@ -736,14 +860,19 @@ impl Tool for PhonePressKeyTool {
         Permission::Ask
     }
 
-    async fn execute(&self, args: Value, _context: &ToolContext) -> Result<String, String> {
+    async fn execute(&self, args: Value, context: &ToolContext) -> Result<String, String> {
+        self.execute_rich(args, context).await.map(|out| out.text)
+    }
+
+    async fn execute_rich(&self, args: Value, _context: &ToolContext) -> Result<ToolOutput, String> {
         let driver = resolve_driver(&self.driver)?;
         let status = driver.status().await?;
         phone_use::check_device_ready(&status)?;
         let raw_key = args.get("key").and_then(Value::as_str).ok_or("`key` is required")?;
         let key = PhoneKey::parse(raw_key)?;
+        let capture_after = args.get("capture_after").and_then(Value::as_bool).unwrap_or(true);
         driver.press_key(key).await?;
-        Ok(json!({ "pressed": key.as_str() }).to_string())
+        finish_with_optional_capture(driver.as_ref(), json!({ "pressed": key.as_str() }), capture_after, 300).await
     }
 }
 
@@ -1016,5 +1145,42 @@ mod tests {
         assert_eq!(driver.swipes.lock().unwrap().len(), 1);
         assert_eq!(driver.typed.lock().unwrap().as_slice(), [("你好".to_string(), true)]);
         assert_eq!(driver.keys.lock().unwrap().as_slice(), [PhoneKey::Back]);
+    }
+
+    #[tokio::test]
+    async fn phone_tap_capture_after_attaches_post_action_screenshot_and_elements() {
+        let driver = Arc::new(MockDriver::new("com.tencent.mm"));
+        let ctx = test_ctx();
+        // Default capture_after is now true (omitted in args).
+        let out = PhoneTapTool::with_driver(driver.clone())
+            .execute_rich(
+                json!({
+                    "expected_package": "com.tencent.mm",
+                    "element_id": 7,
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(parsed["tapped_x"], 100);
+        assert_eq!(parsed["tapped_y"], 130);
+        assert_eq!(parsed["post_capture"]["foreground_package"], "com.tencent.mm");
+        assert_eq!(parsed["post_capture"]["elements"].as_array().unwrap().len(), 1);
+        assert_eq!(out.media.len(), 1);
+
+        // Explicit capture_after=false omits post-action screenshot.
+        let quiet = PhoneTapTool::with_driver(driver)
+            .execute_rich(
+                json!({
+                    "expected_package": "com.tencent.mm",
+                    "element_id": 7,
+                    "capture_after": false,
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(quiet.media.is_empty());
     }
 }

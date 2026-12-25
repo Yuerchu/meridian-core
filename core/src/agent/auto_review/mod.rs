@@ -249,6 +249,11 @@ pub struct Context {
     /// Tool names explicitly configured as `request_approve`: bypass automatic
     /// LLM review completely and always forward straight to human approval.
     pub request_approve: HashSet<String>,
+    /// Tool scopes that should always pause and ask the user when the reviewer
+    /// returns `Outcome::Deny` (even if global `autoreview.ask_user_on_deny` is
+    /// false), e.g. Android Voice Assist routing high-risk `PhoneUse` denials
+    /// to `QuickInteractActivity`.
+    pub force_ask_user_on_deny_scopes: Vec<DenyAskScope>,
     /// Additional policy clauses supplied by active mixins or external plugins.
     pub policy_addenda: Vec<String>,
 }
@@ -289,12 +294,19 @@ pub(crate) fn should_ask_user_on_deny(
     settings: &Settings,
     unattended: bool,
     fail_closed: &HashSet<String>,
+    force_ask_scopes: &[DenyAskScope],
     tool_name: &str,
 ) -> bool {
-    if unattended || fail_closed.contains(tool_name) || !settings.ask_user_on_deny {
+    if unattended || fail_closed.contains(tool_name) {
         return false;
     }
     let scope = DenyAskScope::for_tool(tool_name);
+    if force_ask_scopes.contains(&scope) {
+        return true;
+    }
+    if !settings.ask_user_on_deny {
+        return false;
+    }
     settings.ask_user_on_deny_scopes.contains(&scope)
 }
 
@@ -466,12 +478,39 @@ impl Active {
                 admins: authorized_senders,
             },
         };
+        let verified_device_target = if DenyAskScope::for_tool(&call.name) == DenyAskScope::PhoneUse {
+            let parsed_args = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+            let probed = match crate::phone_use::current_driver() {
+                Ok(driver) => match tokio::time::timeout(
+                    std::time::Duration::from_millis(400),
+                    crate::phone_use::inspect_target_for_review(driver.as_ref(), &call.name, &parsed_args),
+                )
+                .await
+                {
+                    Ok(value) => value,
+                    Err(_) => serde_json::json!({
+                        "status": "unavailable",
+                        "reason": "device target inspection timed out after 400ms",
+                    }),
+                },
+                Err(reason) => serde_json::json!({
+                    "status": "unavailable",
+                    "reason": reason,
+                }),
+            };
+            Some(probed)
+        } else {
+            None
+        };
+
         projection::render(
             &projection::Scene {
                 history: live,
                 party,
                 working_directory: self.context.working_directory.as_deref(),
                 retry_reason,
+                verified_device_target: verified_device_target.as_ref(),
             },
             call,
         )
@@ -479,6 +518,27 @@ impl Active {
 
     /// One review, start to finish. `Err` is anything that stopped it from
     /// producing a verdict — never a verdict of its own.
+    async fn try_fast_allow_phone_navigation(&self, call: &ToolCall) -> Option<&'static str> {
+        if DenyAskScope::for_tool(&call.name) != DenyAskScope::PhoneUse {
+            return None;
+        }
+        let parsed_args = serde_json::from_str::<serde_json::Value>(&call.arguments)
+            .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+        if call.name != "phone_tap" {
+            return classify_safe_phone_navigation(&call.name, &parsed_args, None);
+        }
+        // For `phone_tap`, require live OS-verified target semantics so the
+        // model can never mislabel a Pay/Send/Redeem button as harmless.
+        let driver = crate::phone_use::current_driver().ok()?;
+        let verified = tokio::time::timeout(
+            std::time::Duration::from_millis(350),
+            crate::phone_use::inspect_target_for_review(driver.as_ref(), &call.name, &parsed_args),
+        )
+        .await
+        .ok()?;
+        classify_safe_phone_navigation(&call.name, &parsed_args, Some(&verified))
+    }
+
     async fn review(&self, message_id: &str, call: &ToolCall, retry_reason: Option<&str>) -> Result<Verdict, String> {
         let model = self.settings.model.as_deref().ok_or("no review model configured")?;
         let (provider_id, model_id) = model
@@ -690,6 +750,205 @@ impl Verdict {
     }
 }
 
+/// Chinese substrings on a Phone Use target label, resource id, or action
+/// description that indicate financial, destructive, messaging, redemption,
+/// submission, or permission-grant side effects.
+const SENSITIVE_PHONE_ZH_KEYWORDS: &[&str] = &[
+    // Financial / commerce / redemption
+    "支付",
+    "付款",
+    "买单",
+    "下单",
+    "结算",
+    "提交订单",
+    "转账",
+    "充值",
+    "提现",
+    "打款",
+    "核销",
+    "去使用",
+    "立即使用",
+    "兑换",
+    "购买",
+    "立即购买",
+    "抢购",
+    "去抢购",
+    "立即抢购",
+    "开通",
+    "订阅",
+    "续费",
+    "领券",
+    "预约",
+    "退款",
+    "取消订单",
+    // Destructive / account / system state
+    "删除",
+    "清空",
+    "移除",
+    "卸载",
+    "注销",
+    "退出登录",
+    "解绑",
+    "绑定",
+    "修改密码",
+    "重置",
+    "格式化",
+    "恢复出厂",
+    "关闭",
+    "停用",
+    // Outbound communication / publishing
+    "发送",
+    "发布",
+    "评论",
+    "回复",
+    "转发",
+    "分享",
+    "拨打",
+    "呼叫",
+    "通话",
+    "发消息",
+    "发动态",
+    // Permissions / confirmations / submits
+    "允许",
+    "授权",
+    "同意",
+    "确认",
+    "确定",
+    "继续",
+    "提交",
+    "保存",
+    "完成",
+    "下一步",
+];
+
+/// English tokens (matched on whole ASCII identifier/word tokens so `tab_orders`
+/// or `callback` never false-positive, while `btn_pay` / `btn_delete` match).
+const SENSITIVE_PHONE_EN_TOKENS: &[&str] = &[
+    "pay",
+    "payment",
+    "purchase",
+    "buy",
+    "checkout",
+    "transfer",
+    "withdraw",
+    "redeem",
+    "subscribe",
+    "renew",
+    "refund",
+    "delete",
+    "remove",
+    "clear",
+    "uninstall",
+    "logout",
+    "signout",
+    "unbind",
+    "reset",
+    "send",
+    "post",
+    "publish",
+    "reply",
+    "comment",
+    "share",
+    "call",
+    "dial",
+    "allow",
+    "grant",
+    "accept",
+    "agree",
+    "confirm",
+    "submit",
+    "save",
+];
+
+fn contains_sensitive_phone_keyword(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if SENSITIVE_PHONE_ZH_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| SENSITIVE_PHONE_EN_TOKENS.contains(&tok))
+}
+
+/// Deterministic 0ms safety classifier for purely navigational Phone Use calls.
+///
+/// Returns `Some(rationale)` ONLY when the call is provably read-only /
+/// navigational (scrolling, app launch, back/home/recents, or a short tap on an
+/// OS-verified control with an explicit, non-sensitive label). Returns `None`
+/// for every text input, `enter` key, unverified/unlabelled tap, long-press, or
+/// sensitive label so those always go through full Auto-Review LLM inspection.
+pub(crate) fn classify_safe_phone_navigation(
+    tool_name: &str,
+    args: &serde_json::Value,
+    verified_target: Option<&serde_json::Value>,
+) -> Option<&'static str> {
+    let desc = args
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if contains_sensitive_phone_keyword(desc) {
+        return None;
+    }
+    match tool_name {
+        "phone_swipe" => Some("纯屏幕滚动浏览，无破坏性或资金副作用"),
+        "phone_launch_app" => Some("仅打开已安装应用，不产生数据修改或资金操作"),
+        "phone_press_key" => match args.get("key").and_then(serde_json::Value::as_str) {
+            Some("back" | "home" | "recents") => Some("系统导航键（返回/主页/多任务），无破坏性操作"),
+            _ => None,
+        },
+        "phone_tap" => {
+            if args.get("long_press_ms").and_then(serde_json::Value::as_u64).is_some() {
+                return None;
+            }
+            let verified = verified_target?;
+            if verified.get("status").and_then(serde_json::Value::as_str) != Some("verified") {
+                return None;
+            }
+            let target = verified.get("target")?;
+            let text = target
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let content_desc = target
+                .get("content_desc")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let res_id = target
+                .get("resource_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            // Require at least one explicit human-readable label on the live node;
+            // unlabelled icon/canvas taps always go to the LLM reviewer.
+            if text.is_empty() && content_desc.is_empty() {
+                return None;
+            }
+            // Never fast-allow taps on system permission/installer dialogs.
+            let fg = verified
+                .get("foreground_package")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if fg.contains("permissioncontroller") || fg.contains("packageinstaller") {
+                return None;
+            }
+            if contains_sensitive_phone_keyword(text)
+                || contains_sensitive_phone_keyword(content_desc)
+                || contains_sensitive_phone_keyword(res_id)
+            {
+                return None;
+            }
+            Some("已核验目标控件为常规导航/查看项，无资金或破坏性操作")
+        }
+        _ => None,
+    }
+}
+
 /// One line for the audit log. Never the transcript that was sent — that
 /// carries the user's own messages and this table is exportable.
 fn summary_of(read: &Read) -> String {
@@ -796,6 +1055,35 @@ impl Approvals for AutoReviewed<'_> {
             ))));
         }
 
+        // Fast-path deterministic allow for verified, non-destructive Phone Use
+        // navigation (scrolling, launching apps, back/home/recents, and taps on
+        // OS-verified non-sensitive labels). Every sensitive keyword, unlabelled
+        // coordinate tap, `enter` key, and all `phone_type_text` calls still go
+        // through the full LLM reviewer below.
+        if retry.is_none()
+            && let Some(rationale) = active.try_fast_allow_phone_navigation(call).await
+        {
+            if let Ok(mut c) = active.circuit.lock() {
+                c.allowed();
+            }
+            let event_verdict = AutoReviewVerdict {
+                outcome: EventOutcome::Allow,
+                risk: Some(AutoReviewRisk::Low),
+                authorization: Some(AutoReviewAuthorization::High),
+                rationale: Some(rationale.to_string()),
+                stage: Some(AutoReviewStage::Quick),
+                model: Some("policy:phone-navigation-fast-path".to_string()),
+                evidence: Vec::new(),
+            };
+            active.announce(assistant_message_id, call, &event_verdict);
+            tracing::info!(
+                tool = %call.name,
+                rationale,
+                "auto review fast-path allowed low-risk phone navigation"
+            );
+            return Ok(Some(ApprovalDecision::Approved));
+        }
+
         let verdict = match active.review(assistant_message_id, call, retry_reason).await {
             Ok(v) => v,
             Err(e) => {
@@ -855,6 +1143,7 @@ impl Approvals for AutoReviewed<'_> {
                     &active.settings,
                     active.context.unattended,
                     &active.context.fail_closed,
+                    &active.context.force_ask_user_on_deny_scopes,
                     &call.name,
                 );
                 tracing::info!(
@@ -1058,20 +1347,43 @@ mod tests {
         };
         let empty = HashSet::new();
         let restricted = HashSet::from(["computer_click".to_string()]);
+        let force_phone = [DenyAskScope::PhoneUse];
 
-        assert!(should_ask_user_on_deny(&settings, false, &empty, "computer_click"));
-        assert!(should_ask_user_on_deny(&settings, false, &empty, "phone_tap"));
-        assert!(!should_ask_user_on_deny(&settings, false, &empty, "run_command"));
-        assert!(!should_ask_user_on_deny(&settings, true, &empty, "computer_click"));
+        assert!(should_ask_user_on_deny(&settings, false, &empty, &[], "computer_click"));
+        assert!(should_ask_user_on_deny(&settings, false, &empty, &[], "phone_tap"));
+        assert!(!should_ask_user_on_deny(&settings, false, &empty, &[], "run_command"));
+        assert!(!should_ask_user_on_deny(&settings, true, &empty, &[], "computer_click"));
         assert!(!should_ask_user_on_deny(
             &settings,
             false,
             &restricted,
+            &[],
             "computer_click"
         ));
 
         settings.ask_user_on_deny = false;
-        assert!(!should_ask_user_on_deny(&settings, false, &empty, "computer_click"));
+        assert!(!should_ask_user_on_deny(
+            &settings,
+            false,
+            &empty,
+            &[],
+            "computer_click"
+        ));
+        // Voice Assist forces PhoneUse denials to ask the user even when global toggle is off.
+        assert!(should_ask_user_on_deny(
+            &settings,
+            false,
+            &empty,
+            &force_phone,
+            "phone_tap"
+        ));
+        assert!(!should_ask_user_on_deny(
+            &settings,
+            true,
+            &empty,
+            &force_phone,
+            "phone_tap"
+        ));
     }
 
     #[tokio::test]
@@ -1408,5 +1720,46 @@ mod tests {
         let total = add(first, second);
         assert_eq!(total.input_tokens, Some(500));
         assert_eq!(total.output_tokens, Some(40));
+    }
+
+    #[test]
+    fn phone_navigation_fast_path_allows_harmless_nav_and_escalates_sensitive_targets() {
+        // Pure navigation tools fast-allow in 0ms.
+        assert!(classify_safe_phone_navigation("phone_swipe", &serde_json::json!({}), None).is_some());
+        assert!(classify_safe_phone_navigation("phone_launch_app", &serde_json::json!({}), None).is_some());
+        assert!(classify_safe_phone_navigation("phone_press_key", &serde_json::json!({"key": "back"}), None).is_some());
+        assert!(
+            classify_safe_phone_navigation("phone_press_key", &serde_json::json!({"key": "enter"}), None).is_none()
+        );
+        assert!(classify_safe_phone_navigation("phone_type_text", &serde_json::json!({"text": "hi"}), None).is_none());
+
+        // Verified harmless tab label -> fast-allow.
+        let nav_target = serde_json::json!({
+            "status": "verified",
+            "foreground_package": "com.ss.android.ugc.aweme",
+            "target": { "text": "待收货/使用", "content_desc": "", "resource_id": "tab_orders" }
+        });
+        assert!(classify_safe_phone_navigation("phone_tap", &serde_json::json!({}), Some(&nav_target)).is_some());
+
+        // Sensitive redemption / purchase / permission buttons -> must go to LLM reviewer.
+        for label in ["去使用", "立即抢购", "确认支付", "仅在使用中允许", "发送", "删除"] {
+            let sensitive = serde_json::json!({
+                "status": "verified",
+                "foreground_package": "com.ss.android.ugc.aweme",
+                "target": { "text": label, "content_desc": "", "resource_id": "btn" }
+            });
+            assert!(
+                classify_safe_phone_navigation("phone_tap", &serde_json::json!({}), Some(&sensitive)).is_none(),
+                "expected `{label}` to bypass fast-path"
+            );
+        }
+
+        // Unlabelled icon tap -> must go to LLM reviewer.
+        let unlabelled = serde_json::json!({
+            "status": "verified",
+            "foreground_package": "com.ss.android.ugc.aweme",
+            "target": { "text": "", "content_desc": "", "resource_id": "icon_only" }
+        });
+        assert!(classify_safe_phone_navigation("phone_tap", &serde_json::json!({}), Some(&unlabelled)).is_none());
     }
 }

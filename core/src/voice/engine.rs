@@ -6,11 +6,59 @@
 //! Android's AudioRecord over JNI later) is the caller's business.
 
 use std::path::Path;
+use std::sync::Arc;
 
-use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig};
+use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, OnlineStream};
 
 pub struct Engine {
     recognizer: OnlineRecognizer,
+}
+
+/// Incremental streaming ASR session backed by an [`Arc<Engine>`].
+///
+/// Owns its `OnlineStream` so callers (such as [`super::vad::StreamingVoiceSession`])
+/// can hold it across JNI callbacks without lifetime coupling.
+pub struct StreamingAsr {
+    engine: Arc<Engine>,
+    stream: OnlineStream,
+}
+
+impl StreamingAsr {
+    /// Feed a chunk of normalized mono PCM samples and run any ready decoder
+    /// steps, returning the normalized partial transcript accumulated so far.
+    pub fn accept_and_decode(&mut self, sample_rate: u32, samples: &[f32]) -> String {
+        if !samples.is_empty() {
+            self.stream.accept_waveform(sample_rate as i32, samples);
+            while self.engine.recognizer.is_ready(&self.stream) {
+                self.engine.recognizer.decode(&self.stream);
+            }
+        }
+        let text = self
+            .engine
+            .recognizer
+            .get_result(&self.stream)
+            .map(|r| r.text)
+            .unwrap_or_default();
+        normalize(&text)
+    }
+
+    /// Flush trailing silence so the final 1920ms chunk decodes completely,
+    /// returning the normalized final transcript.
+    pub fn finish(self, sample_rate: u32) -> String {
+        let tail = vec![0.0f32; (sample_rate * 3) as usize];
+        self.stream.accept_waveform(sample_rate as i32, &tail);
+        self.stream.input_finished();
+        while self.engine.recognizer.is_ready(&self.stream) {
+            self.engine.recognizer.decode(&self.stream);
+        }
+        let text = self
+            .engine
+            .recognizer
+            .get_result(&self.stream)
+            .map(|r| r.text)
+            .unwrap_or_default();
+        normalize(&text)
+    }
 }
 
 impl Engine {
@@ -29,6 +77,15 @@ impl Engine {
         let recognizer =
             OnlineRecognizer::create(&config).ok_or("Failed to load the speech model; the files may be corrupt")?;
         Ok(Engine { recognizer })
+    }
+
+    /// Create an owned incremental recognition stream sharing this engine.
+    pub fn start_stream(self: &Arc<Self>) -> StreamingAsr {
+        let stream = self.recognizer.create_stream();
+        StreamingAsr {
+            engine: Arc::clone(self),
+            stream,
+        }
     }
 
     /// Transcribe one utterance. Blocking (~0.03x realtime) — call from
