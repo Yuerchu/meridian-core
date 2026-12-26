@@ -13,8 +13,102 @@
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use crate::computer_use::{self, CoordSpace, MouseButton};
+use crate::computer_use::{self, ComputerUseMode, CoordSpace, MouseButton};
 use crate::som_annotator::{self, SomElement, SomOptions, SomRole};
+
+/// Default JPEG capture width for desktop screenshots (balances crisp UI text
+/// with low vision-token / upload latency).
+const DEFAULT_CAPTURE_MAX_WIDTH: u32 = 960;
+const CAPTURE_JPEG_QUALITY: u8 = 78;
+
+fn parse_execution_mode(args: &Value) -> Result<ComputerUseMode, String> {
+    match args.get("mode").and_then(Value::as_str) {
+        None => Ok(computer_use::default_execution_mode()),
+        Some("background") => Ok(ComputerUseMode::Background),
+        Some("foreground") => Ok(ComputerUseMode::Foreground),
+        Some(other) => Err(format!(
+            "invalid mode `{other}` (expected `background` or `foreground`)"
+        )),
+    }
+}
+
+fn build_som_elements(ui_nodes: &[computer_use::UiNode], window_x: i32, window_y: i32) -> Vec<SomElement> {
+    ui_nodes
+        .iter()
+        .filter(|n| !n.is_offscreen && n.width > 0 && n.height > 0)
+        .map(|n| {
+            let lower = n.control_type.to_ascii_lowercase();
+            let role = if lower.contains("edit") || lower.contains("text") || n.patterns.iter().any(|p| p == "value") {
+                SomRole::Editable
+            } else if lower.contains("button")
+                || lower.contains("link")
+                || lower.contains("tab")
+                || lower.contains("menu")
+                || lower.contains("item")
+                || n.patterns
+                    .iter()
+                    .any(|p| matches!(p.as_str(), "invoke" | "toggle" | "select" | "expand"))
+            {
+                SomRole::Clickable
+            } else if lower.contains("scroll") || lower.contains("list") || n.patterns.iter().any(|p| p == "scroll") {
+                SomRole::Scrollable
+            } else {
+                SomRole::Other
+            };
+            SomElement {
+                id: n.index,
+                x: n.x - window_x,
+                y: n.y - window_y,
+                width: n.width,
+                height: n.height,
+                role,
+            }
+        })
+        .collect()
+}
+
+/// Capture a compact JPEG screenshot of `hwnd` after a mutating action so the
+/// model sees the updated window immediately without an extra `computer_capture`
+/// round-trip.
+async fn capture_post_action(hwnd: i64) -> Option<(Value, MediaOut)> {
+    tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+    let captured =
+        tokio::task::spawn_blocking(move || computer_use::capture_window(Some(hwnd), DEFAULT_CAPTURE_MAX_WIDTH))
+            .await
+            .ok()?
+            .ok()?;
+    let jpeg_bytes = som_annotator::annotate_to_jpeg(
+        &captured.png_bytes,
+        captured.orig_width,
+        captured.orig_height,
+        &[],
+        SomOptions {
+            draw_elements: false,
+            draw_grid: false,
+            grid_step_px: 200,
+        },
+        CAPTURE_JPEG_QUALITY,
+    )
+    .ok()?;
+    let scale_x = captured.orig_width as f64 / captured.image_width.max(1) as f64;
+    let scale_y = captured.orig_height as f64 / captured.image_height.max(1) as f64;
+    let meta = json!({
+        "window_x": captured.window_x,
+        "window_y": captured.window_y,
+        "orig_width": captured.orig_width,
+        "orig_height": captured.orig_height,
+        "image_width": captured.image_width,
+        "image_height": captured.image_height,
+        "scale_x": scale_x,
+        "scale_y": scale_y,
+    });
+    let media = MediaOut::Bytes {
+        mime: "image/jpeg".to_owned(),
+        bytes: jpeg_bytes,
+        name: Some("after_action.jpg".to_owned()),
+    };
+    Some((meta, media))
+}
 
 use super::spec::{Effect, ToolSpec};
 use super::{MediaOut, Permission, Tool, ToolContext, ToolOutput, description_property};
@@ -133,13 +227,15 @@ impl Tool for ComputerCaptureTool {
 
     async fn execute_rich(&self, args: Value, _context: &ToolContext) -> Result<ToolOutput, String> {
         let hwnd = args.get("hwnd").and_then(Value::as_i64);
-        // domain-default: computer_capture tool schema documents max_width=1280px when omitted.
+        // domain-default: computer_capture tool schema defaults to 960px JPEG for low-latency desktop vision.
         let max_width = args
             .get("max_width")
             .and_then(Value::as_u64)
-            .unwrap_or(1280)
+            .unwrap_or(u64::from(DEFAULT_CAPTURE_MAX_WIDTH))
             .clamp(320, 2560) as u32;
+        // domain-default: annotate defaults false unless requested.
         let annotate = args.get("annotate").and_then(Value::as_bool).unwrap_or(false);
+        // domain-default: draw_grid defaults false unless requested.
         let draw_grid = args.get("draw_grid").and_then(Value::as_bool).unwrap_or(false);
 
         let captured = tokio::task::spawn_blocking(move || computer_use::capture_window(hwnd, max_width))
@@ -155,50 +251,23 @@ impl Tool for ComputerCaptureTool {
             Vec::new()
         };
 
-        let png_bytes = if annotate || draw_grid {
-            let som_elements: Vec<SomElement> = ui_nodes
-                .iter()
-                .filter(|n| !n.is_offscreen && n.width > 0 && n.height > 0)
-                .map(|n| {
-                    let lower = n.control_type.to_ascii_lowercase();
-                    let role = if lower.contains("edit") || lower.contains("text") {
-                        SomRole::Editable
-                    } else if lower.contains("button")
-                        || lower.contains("link")
-                        || lower.contains("tab")
-                        || lower.contains("menu")
-                        || lower.contains("item")
-                    {
-                        SomRole::Clickable
-                    } else if lower.contains("scroll") || lower.contains("list") {
-                        SomRole::Scrollable
-                    } else {
-                        SomRole::Other
-                    };
-                    SomElement {
-                        id: n.index,
-                        x: n.x - captured.window_x,
-                        y: n.y - captured.window_y,
-                        width: n.width,
-                        height: n.height,
-                        role,
-                    }
-                })
-                .collect();
-            som_annotator::annotate_png(
-                &captured.png_bytes,
-                captured.orig_width,
-                captured.orig_height,
-                &som_elements,
-                SomOptions {
-                    draw_elements: annotate,
-                    draw_grid,
-                    grid_step_px: 200,
-                },
-            )?
+        let som_elements = if annotate {
+            build_som_elements(&ui_nodes, captured.window_x, captured.window_y)
         } else {
-            captured.png_bytes
+            Vec::new()
         };
+        let jpeg_bytes = som_annotator::annotate_to_jpeg(
+            &captured.png_bytes,
+            captured.orig_width,
+            captured.orig_height,
+            &som_elements,
+            SomOptions {
+                draw_elements: annotate,
+                draw_grid,
+                grid_step_px: 200,
+            },
+            CAPTURE_JPEG_QUALITY,
+        )?;
 
         let scale_x = captured.orig_width as f64 / captured.image_width.max(1) as f64;
         let scale_y = captured.orig_height as f64 / captured.image_height.max(1) as f64;
@@ -221,9 +290,9 @@ impl Tool for ComputerCaptureTool {
         Ok(ToolOutput {
             text: meta.to_string(),
             media: vec![MediaOut::Bytes {
-                mime: "image/png".to_owned(),
-                bytes: png_bytes,
-                name: Some("capture.png".to_owned()),
+                mime: "image/jpeg".to_owned(),
+                bytes: jpeg_bytes,
+                name: Some("capture.jpg".to_owned()),
             }],
         })
     }
@@ -378,20 +447,25 @@ impl Tool for ComputerClickTool {
     }
 
     fn description(&self) -> &str {
-        "Click at `(x, y)` inside a verified window. If Meridian itself currently holds foreground (for example right \
-         after the user clicked Approve), focus is handed back to the verified target automatically; otherwise aborts \
-         if another window stole focus, the user is actively moving the mouse, the desktop is locked, or the kill \
-         switch is active."
+        "Click at `(x, y)` or UIA `element_id` inside a verified window. In `background` mode (default), invokes \
+         UIA Control Patterns (`Invoke`/`Toggle`/`SelectionItem`/`ExpandCollapse`/`LegacyIAccessible`) or \
+         `PostMessageW` without moving the user's mouse or stealing focus; in `foreground` mode, injects `SendInput` \
+         with cursor yield and visual pointer feedback. Returns an updated window screenshot by default (`capture_after=true`)."
     }
 
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "hwnd": { "type": "integer", "description": "Target foreground window handle." },
+                "hwnd": { "type": "integer", "description": "Target window handle." },
                 "expected_process": { "type": "string", "description": "Expected executable basename (e.g. `Feishu.exe`)." },
                 "x": { "type": "integer", "description": "X coordinate in `coord_space`." },
                 "y": { "type": "integer", "description": "Y coordinate in `coord_space`." },
+                "element_id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional UIA node `index` from `computer_inspect_ui` / `computer_capture(annotate=true)` for exact background pattern invocation."
+                },
                 "coord_space": {
                     "type": "string",
                     "enum": ["window", "screen"],
@@ -403,6 +477,15 @@ impl Tool for ComputerClickTool {
                     "description": "Mouse button (default `left`)."
                 },
                 "double": { "type": "boolean", "description": "Double-click when true (default false)." },
+                "mode": {
+                    "type": "string",
+                    "enum": ["background", "foreground"],
+                    "description": "Override execution mode (`background` = no focus/cursor theft, `foreground` = SendInput). Omit to use the user's configured default."
+                },
+                "capture_after": {
+                    "type": "boolean",
+                    "description": "Attach a compact post-action screenshot of `hwnd` so no extra `computer_capture` call is needed (default true)."
+                },
                 "description": description_property()
             },
             "required": ["hwnd", "expected_process", "x", "y"]
@@ -413,7 +496,11 @@ impl Tool for ComputerClickTool {
         Permission::Ask
     }
 
-    async fn execute(&self, args: Value, _context: &ToolContext) -> Result<String, String> {
+    async fn execute(&self, args: Value, context: &ToolContext) -> Result<String, String> {
+        self.execute_rich(args, context).await.map(|out| out.text)
+    }
+
+    async fn execute_rich(&self, args: Value, _context: &ToolContext) -> Result<ToolOutput, String> {
         let hwnd = args.get("hwnd").and_then(Value::as_i64).ok_or("`hwnd` is required")?;
         let proc_name = args
             .get("expected_process")
@@ -422,25 +509,47 @@ impl Tool for ComputerClickTool {
             .to_owned();
         let x = args.get("x").and_then(Value::as_i64).ok_or("`x` is required")? as i32;
         let y = args.get("y").and_then(Value::as_i64).ok_or("`y` is required")? as i32;
+        let element_id = args.get("element_id").and_then(Value::as_u64).map(|v| v as usize);
+        // domain-default: coord_space defaults to window-relative coordinates.
         let coord_space = match args.get("coord_space").and_then(Value::as_str).unwrap_or("window") {
             "window" => CoordSpace::Window,
             "screen" => CoordSpace::Screen,
             other => return Err(format!("invalid coord_space `{other}`")),
         };
+        // domain-default: mouse button defaults to left click.
         let button = match args.get("button").and_then(Value::as_str).unwrap_or("left") {
             "left" => MouseButton::Left,
             "right" => MouseButton::Right,
             "middle" => MouseButton::Middle,
             other => return Err(format!("invalid button `{other}`")),
         };
+        // domain-default: single click unless double=true.
         let double = args.get("double").and_then(Value::as_bool).unwrap_or(false);
+        let mode = parse_execution_mode(&args)?;
+        // domain-default: capture_after defaults true to halve multi-step Computer Use round-trips.
+        let capture_after = args.get("capture_after").and_then(Value::as_bool).unwrap_or(true);
 
-        let (sx, sy) = tokio::task::spawn_blocking(move || {
-            computer_use::click(hwnd, &proc_name, x, y, coord_space, button, double)
+        let outcome = tokio::task::spawn_blocking(move || {
+            computer_use::click_with_mode(hwnd, &proc_name, x, y, coord_space, button, double, element_id, mode)
         })
         .await
         .map_err(|e| format!("computer_click worker failed: {e}"))??;
-        Ok(json!({ "clicked_screen_x": sx, "clicked_screen_y": sy }).to_string())
+
+        let mut payload = json!({
+            "clicked_screen_x": outcome.screen_x,
+            "clicked_screen_y": outcome.screen_y,
+            "execution_mode": outcome.execution_mode,
+            "method": outcome.method,
+        });
+        let mut media = Vec::new();
+        if capture_after && let Some((cap_meta, cap_media)) = capture_post_action(hwnd).await {
+            payload["after_capture"] = cap_meta;
+            media.push(cap_media);
+        }
+        Ok(ToolOutput {
+            text: payload.to_string(),
+            media,
+        })
     }
 }
 
@@ -466,21 +575,34 @@ impl Tool for ComputerTypeTextTool {
     }
 
     fn description(&self) -> &str {
-        "Enter UTF-8 text (including Chinese, multiline text, and emoji) into the focused control of a verified \
-         window using clipboard paste (`Ctrl+V`), optionally pressing Enter to submit. Hands foreground back from \
-         Meridian automatically if needed, and re-checks the foreground window and process immediately before pasting \
-         and before pressing Enter."
+        "Enter UTF-8 text (including Chinese, multiline text, and emoji) into a verified window. In `background` mode \
+         (default), writes directly via UIA `ValuePattern::SetValue` without touching the clipboard or stealing focus; \
+         in `foreground` mode, uses clipboard paste (`Ctrl+V`). Returns an updated window screenshot by default (`capture_after=true`)."
     }
 
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "hwnd": { "type": "integer", "description": "Target foreground window handle." },
+                "hwnd": { "type": "integer", "description": "Target window handle." },
                 "expected_process": { "type": "string", "description": "Expected executable basename (e.g. `Feishu.exe`)." },
-                "text": { "type": "string", "description": "Text to paste into the focused input." },
-                "submit_enter": { "type": "boolean", "description": "Press Enter after pasting (default false)." },
-                "restore_clipboard": { "type": "boolean", "description": "Restore previous clipboard text afterwards (default true)." },
+                "text": { "type": "string", "description": "Text to enter into the input control." },
+                "element_id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional UIA node `index` of the target input control (recommended in `background` mode)."
+                },
+                "submit_enter": { "type": "boolean", "description": "Press Enter after entering text (default false)." },
+                "restore_clipboard": { "type": "boolean", "description": "Restore previous clipboard text afterwards in foreground mode (default true)." },
+                "mode": {
+                    "type": "string",
+                    "enum": ["background", "foreground"],
+                    "description": "Override execution mode (`background` or `foreground`). Omit to use default."
+                },
+                "capture_after": {
+                    "type": "boolean",
+                    "description": "Attach a compact post-action screenshot of `hwnd` (default true)."
+                },
                 "description": description_property()
             },
             "required": ["hwnd", "expected_process", "text"]
@@ -491,7 +613,11 @@ impl Tool for ComputerTypeTextTool {
         Permission::Ask
     }
 
-    async fn execute(&self, args: Value, _context: &ToolContext) -> Result<String, String> {
+    async fn execute(&self, args: Value, context: &ToolContext) -> Result<String, String> {
+        self.execute_rich(args, context).await.map(|out| out.text)
+    }
+
+    async fn execute_rich(&self, args: Value, _context: &ToolContext) -> Result<ToolOutput, String> {
         let hwnd = args.get("hwnd").and_then(Value::as_i64).ok_or("`hwnd` is required")?;
         let proc_name = args
             .get("expected_process")
@@ -503,16 +629,44 @@ impl Tool for ComputerTypeTextTool {
             .and_then(Value::as_str)
             .ok_or("`text` is required")?
             .to_owned();
+        let element_id = args.get("element_id").and_then(Value::as_u64).map(|v| v as usize);
+        // domain-default: submit_enter defaults false for safety.
         let submit_enter = args.get("submit_enter").and_then(Value::as_bool).unwrap_or(false);
+        // domain-default: restore_clipboard defaults true.
         let restore_clipboard = args.get("restore_clipboard").and_then(Value::as_bool).unwrap_or(true);
-        let char_count = text.chars().count();
+        let mode = parse_execution_mode(&args)?;
+        // domain-default: capture_after defaults true.
+        let capture_after = args.get("capture_after").and_then(Value::as_bool).unwrap_or(true);
 
-        tokio::task::spawn_blocking(move || {
-            computer_use::type_text(hwnd, &proc_name, &text, submit_enter, restore_clipboard)
+        let outcome = tokio::task::spawn_blocking(move || {
+            computer_use::type_text_with_mode(
+                hwnd,
+                &proc_name,
+                &text,
+                submit_enter,
+                restore_clipboard,
+                element_id,
+                mode,
+            )
         })
         .await
         .map_err(|e| format!("computer_type_text worker failed: {e}"))??;
-        Ok(json!({ "typed_chars": char_count, "submitted_enter": submit_enter }).to_string())
+
+        let mut payload = json!({
+            "typed_chars": outcome.typed_chars,
+            "submitted_enter": outcome.submitted_enter,
+            "execution_mode": outcome.execution_mode,
+            "method": outcome.method,
+        });
+        let mut media = Vec::new();
+        if capture_after && let Some((cap_meta, cap_media)) = capture_post_action(hwnd).await {
+            payload["after_capture"] = cap_meta;
+            media.push(cap_media);
+        }
+        Ok(ToolOutput {
+            text: payload.to_string(),
+            media,
+        })
     }
 }
 
@@ -546,7 +700,7 @@ impl Tool for ComputerPressKeyTool {
         json!({
             "type": "object",
             "properties": {
-                "hwnd": { "type": "integer", "description": "Target foreground window handle." },
+                "hwnd": { "type": "integer", "description": "Target window handle." },
                 "expected_process": { "type": "string", "description": "Expected executable basename." },
                 "keys": {
                     "type": "array",
@@ -554,6 +708,15 @@ impl Tool for ComputerPressKeyTool {
                     "minItems": 1,
                     "maxItems": 5,
                     "description": "Ordered key names held together as a chord (e.g. `[\"ctrl\", \"k\"]`)."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["background", "foreground"],
+                    "description": "Override execution mode (`background` supports single non-chord keys; multi-key chords require `foreground`)."
+                },
+                "capture_after": {
+                    "type": "boolean",
+                    "description": "Attach a compact post-action screenshot of `hwnd` (default true)."
                 },
                 "description": description_property()
             },
@@ -565,7 +728,11 @@ impl Tool for ComputerPressKeyTool {
         Permission::Ask
     }
 
-    async fn execute(&self, args: Value, _context: &ToolContext) -> Result<String, String> {
+    async fn execute(&self, args: Value, context: &ToolContext) -> Result<String, String> {
+        self.execute_rich(args, context).await.map(|out| out.text)
+    }
+
+    async fn execute_rich(&self, args: Value, _context: &ToolContext) -> Result<ToolOutput, String> {
         let hwnd = args.get("hwnd").and_then(Value::as_i64).ok_or("`hwnd` is required")?;
         let proc_name = args
             .get("expected_process")
@@ -579,11 +746,28 @@ impl Tool for ComputerPressKeyTool {
             .iter()
             .map(|v| v.as_str().map(str::to_owned).ok_or("each key must be a string"))
             .collect::<Result<_, _>>()?;
+        let mode = parse_execution_mode(&args)?;
+        // domain-default: capture_after defaults true.
+        let capture_after = args.get("capture_after").and_then(Value::as_bool).unwrap_or(true);
         let sent = keys.clone();
-        tokio::task::spawn_blocking(move || computer_use::press_keys(hwnd, &proc_name, &keys))
-            .await
-            .map_err(|e| format!("computer_press_key worker failed: {e}"))??;
-        Ok(json!({ "pressed": sent }).to_string())
+        let method =
+            tokio::task::spawn_blocking(move || computer_use::press_keys_with_mode(hwnd, &proc_name, &keys, mode))
+                .await
+                .map_err(|e| format!("computer_press_key worker failed: {e}"))??;
+        let mut payload = json!({
+            "pressed": sent,
+            "execution_mode": mode,
+            "method": method,
+        });
+        let mut media = Vec::new();
+        if capture_after && let Some((cap_meta, cap_media)) = capture_post_action(hwnd).await {
+            payload["after_capture"] = cap_meta;
+            media.push(cap_media);
+        }
+        Ok(ToolOutput {
+            text: payload.to_string(),
+            media,
+        })
     }
 }
 
@@ -617,7 +801,7 @@ impl Tool for ComputerScrollTool {
         json!({
             "type": "object",
             "properties": {
-                "hwnd": { "type": "integer", "description": "Target foreground window handle." },
+                "hwnd": { "type": "integer", "description": "Target window handle." },
                 "expected_process": { "type": "string", "description": "Expected executable basename." },
                 "x": { "type": "integer", "description": "X coordinate in `coord_space`." },
                 "y": { "type": "integer", "description": "Y coordinate in `coord_space`." },
@@ -632,6 +816,15 @@ impl Tool for ComputerScrollTool {
                     "maximum": 20,
                     "description": "Wheel notches (+ scrolls up, - scrolls down)."
                 },
+                "mode": {
+                    "type": "string",
+                    "enum": ["background", "foreground"],
+                    "description": "Override execution mode (`background` = UIA ScrollPattern / PostMessageW, `foreground` = SendInput)."
+                },
+                "capture_after": {
+                    "type": "boolean",
+                    "description": "Attach a compact post-action screenshot of `hwnd` (default true)."
+                },
                 "description": description_property()
             },
             "required": ["hwnd", "expected_process", "x", "y", "delta_y"]
@@ -642,7 +835,11 @@ impl Tool for ComputerScrollTool {
         Permission::Ask
     }
 
-    async fn execute(&self, args: Value, _context: &ToolContext) -> Result<String, String> {
+    async fn execute(&self, args: Value, context: &ToolContext) -> Result<String, String> {
+        self.execute_rich(args, context).await.map(|out| out.text)
+    }
+
+    async fn execute_rich(&self, args: Value, _context: &ToolContext) -> Result<ToolOutput, String> {
         let hwnd = args.get("hwnd").and_then(Value::as_i64).ok_or("`hwnd` is required")?;
         let proc_name = args
             .get("expected_process")
@@ -655,15 +852,103 @@ impl Tool for ComputerScrollTool {
             .get("delta_y")
             .and_then(Value::as_i64)
             .ok_or("`delta_y` is required")? as i32;
+        // domain-default: coord_space defaults to window-relative coordinates.
         let coord_space = match args.get("coord_space").and_then(Value::as_str).unwrap_or("window") {
             "window" => CoordSpace::Window,
             "screen" => CoordSpace::Screen,
             other => return Err(format!("invalid coord_space `{other}`")),
         };
-        tokio::task::spawn_blocking(move || computer_use::scroll(hwnd, &proc_name, x, y, coord_space, delta_y))
+        let mode = parse_execution_mode(&args)?;
+        // domain-default: capture_after defaults true.
+        let capture_after = args.get("capture_after").and_then(Value::as_bool).unwrap_or(true);
+        let outcome = tokio::task::spawn_blocking(move || {
+            computer_use::scroll_with_mode(hwnd, &proc_name, x, y, coord_space, delta_y, mode)
+        })
+        .await
+        .map_err(|e| format!("computer_scroll worker failed: {e}"))??;
+        let mut payload = json!({
+            "scrolled_notches": outcome.scrolled_notches,
+            "execution_mode": outcome.execution_mode,
+            "method": outcome.method,
+        });
+        let mut media = Vec::new();
+        if capture_after && let Some((cap_meta, cap_media)) = capture_post_action(hwnd).await {
+            payload["after_capture"] = cap_meta;
+            media.push(cap_media);
+        }
+        Ok(ToolOutput {
+            text: payload.to_string(),
+            media,
+        })
+    }
+}
+
+// ======================================================== computer_launch_app
+
+pub struct ComputerLaunchAppTool;
+
+#[async_trait]
+impl Tool for ComputerLaunchAppTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            effect: Effect::Exec,
+            loop_handled: false,
+            plan_mode: false,
+            explore: false,
+            reviewer: false,
+            parallel: false,
+        }
+    }
+
+    fn name(&self) -> &str {
+        "computer_launch_app"
+    }
+
+    fn description(&self) -> &str {
+        "Launch an installed Windows desktop application by display name (matched against Start Menu shortcuts and \
+         built-in apps such as Notepad, Calculator, Explorer, Settings). Respects `background` execution mode by \
+         requesting non-activating launch (`SW_SHOWNOACTIVATE`) when possible."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "app": {
+                    "type": "string",
+                    "description": "Application display name or shortcut substring (e.g. `Chrome`, `Feishu`, `WeChat`, `记事本`, `设置`)."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["background", "foreground"],
+                    "description": "Override launch activation mode (`background` = non-activating when supported)."
+                },
+                "description": description_property()
+            },
+            "required": ["app"]
+        })
+    }
+
+    fn default_permission(&self) -> Permission {
+        Permission::Ask
+    }
+
+    async fn execute(&self, args: Value, _context: &ToolContext) -> Result<String, String> {
+        let app = args
+            .get("app")
+            .and_then(Value::as_str)
+            .ok_or("`app` is required")?
+            .to_owned();
+        let mode = parse_execution_mode(&args)?;
+        let background = mode == ComputerUseMode::Background;
+        let launched = tokio::task::spawn_blocking(move || computer_use::launch_app(&app, background))
             .await
-            .map_err(|e| format!("computer_scroll worker failed: {e}"))??;
-        Ok(json!({ "scrolled_notches": delta_y }).to_string())
+            .map_err(|e| format!("computer_launch_app worker failed: {e}"))??;
+        serde_json::to_string(&json!({
+            "launched": launched,
+            "execution_mode": mode,
+        }))
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -679,4 +964,5 @@ pub const BRIDGED_COMPUTER_USE_TOOLS: &[&str] = &[
     "computer_type_text",
     "computer_press_key",
     "computer_scroll",
+    "computer_launch_app",
 ];

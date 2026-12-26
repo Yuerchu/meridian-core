@@ -724,6 +724,7 @@ impl ToolRegistry {
             Arc::new(computer_use::ComputerTypeTextTool),
             Arc::new(computer_use::ComputerPressKeyTool),
             Arc::new(computer_use::ComputerScrollTool),
+            Arc::new(computer_use::ComputerLaunchAppTool),
         ]);
         #[cfg(target_os = "android")]
         tools.extend(phone_use::all_tools());

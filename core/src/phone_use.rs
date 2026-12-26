@@ -268,12 +268,13 @@ pub async fn inspect_target_for_review(
 
     match tool_name {
         "phone_tap" => {
-            let max_nodes = args
+            // domain-default: bounded live UI tree slice for review hit-testing when phone_tap uses raw (x, y).
+            let inspect_limit = args
                 .get("element_id")
                 .and_then(serde_json::Value::as_u64)
                 .map(|id| (id as usize).saturating_add(1).clamp(160, 400))
                 .unwrap_or(180);
-            match driver.inspect_ui_tree(max_nodes, false).await {
+            match driver.inspect_ui_tree(inspect_limit, false).await {
                 Ok(nodes) => {
                     let matched = if let Some(elem_id) = args.get("element_id").and_then(serde_json::Value::as_u64) {
                         nodes.iter().find(|n| n.id == elem_id as usize)
