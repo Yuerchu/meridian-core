@@ -1,3 +1,4 @@
+pub mod app_db;
 pub mod app_logs;
 pub mod apply_patch;
 pub mod ask_user;
@@ -665,9 +666,12 @@ impl ToolRegistry {
         let mut tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(ask_user::AskUserTool),
             Arc::new(skill::LoadSkillTool::new(skills_root)),
-            // Registered unconditionally: unlike run_command, this one matters
-            // most exactly where the file tools cannot reach.
+            // Registered unconditionally: unlike run_command, these matter
+            // most exactly where the file tools cannot reach — and `meridian.db`
+            // is SQLCipher-encrypted at rest so shell `sqlite3` cannot open it.
             Arc::new(app_logs::ReadAppLogsTool::new(logs_dir)),
+            Arc::new(app_db::InspectAppDbTool),
+            Arc::new(app_db::MutateAppDbTool),
             Arc::new(read_file::ReadFileTool),
             Arc::new(write_file::WriteFileTool),
             Arc::new(list_directory::ListDirectoryTool),

@@ -104,7 +104,7 @@ const WEB_SEARCH_TOOLS: &[&str] = &["web_search"];
 
 const SKILLS_TOOLS: &[&str] = &["load_skill"];
 
-const DIAGNOSTICS_TOOLS: &[&str] = &["read_app_logs"];
+const DIAGNOSTICS_TOOLS: &[&str] = &["read_app_logs", "inspect_app_db", "mutate_app_db"];
 
 const MEDIA_GEN_TOOLS: &[&str] = &["generate_image", "generate_video"];
 
@@ -132,6 +132,7 @@ const COMPUTER_USE_TOOLS: &[&str] = &[
     "computer_type_text",
     "computer_press_key",
     "computer_scroll",
+    "computer_launch_app",
 ];
 
 const COMPUTER_USE_PROMPT: &str = "\
@@ -173,14 +174,20 @@ user approval and strictly verify the foreground `expected_package` and unlocked
 /// deep technical root-cause analysis).
 pub const DEFAULT_DIAGNOSTICS_PROMPT: &str = "\
 # Diagnostics\n\n\
-You have `read_app_logs` to inspect Meridian's internal runtime logs when diagnosing failures \
-(provider/API errors, expired credentials, MCP server failures, timeouts, or tool denials).\n\n\
+You have `read_app_logs` to inspect Meridian's internal runtime logs, `inspect_app_db` to run \
+read-only schema/integrity/SQL checks against Meridian's own application database, and \
+`mutate_app_db` to apply user-approved transactional DML repairs when troubleshooting corrupted \
+or stale rows.\n\n\
 - Check `read_app_logs` from evidence rather than guessing when something just failed.\n\
+- `meridian.db` is encrypted at rest with SQLCipher — always use `inspect_app_db` / `mutate_app_db` \
+for database troubleshooting instead of invoking an external `sqlite3` CLI.\n\
+- Only propose `mutate_app_db` after inspecting the affected rows first, always include a clear \
+`description` explaining why the repair is needed, and wait for explicit user approval.\n\
 - Follow the user's instructions and current context when deciding how much detail to report \
 (e.g. a brief actionable explanation such as asking the operator to rotate an expired credential, \
 or a detailed technical breakdown when requested).\n\
-- Summarize relevant findings instead of dumping raw log walls unless the user explicitly asks \
-for raw entries, and never expose secrets or tokens that might appear in diagnostic fields.";
+- Summarize relevant findings instead of dumping raw log walls or full tables unless the user \
+explicitly asks for raw entries, and never expose secrets or tokens that might appear in diagnostic fields.";
 
 impl BuiltinMixin {
     /// Full workspace filesystem read/write + conversation reference access.
@@ -318,7 +325,7 @@ impl BuiltinMixin {
                 }
             }
             Self::Diagnostics { guidance } => {
-                if !has("read_app_logs") {
+                if !DIAGNOSTICS_TOOLS.iter().any(|name| has(name)) {
                     return None;
                 }
                 match guidance.as_deref().map(str::trim).filter(|s| !s.is_empty()) {

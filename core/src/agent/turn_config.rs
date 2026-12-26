@@ -447,10 +447,17 @@ mod tests {
         )
         .await;
 
-        let expected: HashSet<String> = ["web_search", "read_app_logs", "generate_image", "generate_video"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let expected: HashSet<String> = [
+            "web_search",
+            "read_app_logs",
+            "inspect_app_db",
+            "mutate_app_db",
+            "generate_image",
+            "generate_video",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
         assert_eq!(cfg.offered, expected);
         assert!(!cfg.offered.contains("ask_user"));
         assert!(!cfg.offered.contains("enter_plan"));

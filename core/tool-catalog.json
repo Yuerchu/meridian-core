@@ -361,7 +361,7 @@
     },
     {
       "bridged": false,
-      "description": "Click at `(x, y)` inside a verified window. If Meridian itself currently holds foreground (for example right after the user clicked Approve), focus is handed back to the verified target automatically; otherwise aborts if another window stole focus, the user is actively moving the mouse, the desktop is locked, or the kill switch is active.",
+      "description": "Click at `(x, y)` or UIA `element_id` inside a verified window. In `background` mode (default), invokes UIA Control Patterns (`Invoke`/`Toggle`/`SelectionItem`/`ExpandCollapse`/`LegacyIAccessible`) or `PostMessageW` without moving the user's mouse or stealing focus; in `foreground` mode, injects `SendInput` with cursor yield and visual pointer feedback. Returns an updated window screenshot by default (`capture_after=true`).",
       "name": "computer_click",
       "parameters": {
         "properties": {
@@ -373,6 +373,10 @@
               "middle"
             ],
             "type": "string"
+          },
+          "capture_after": {
+            "description": "Attach a compact post-action screenshot of `hwnd` so no extra `computer_capture` call is needed (default true).",
+            "type": "boolean"
           },
           "coord_space": {
             "description": "`window` (relative to window top-left, default) or `screen` (absolute screen pixels, e.g. from UIA bounds).",
@@ -390,13 +394,26 @@
             "description": "Double-click when true (default false).",
             "type": "boolean"
           },
+          "element_id": {
+            "description": "Optional UIA node `index` from `computer_inspect_ui` / `computer_capture(annotate=true)` for exact background pattern invocation.",
+            "minimum": 0,
+            "type": "integer"
+          },
           "expected_process": {
             "description": "Expected executable basename (e.g. `Feishu.exe`).",
             "type": "string"
           },
           "hwnd": {
-            "description": "Target foreground window handle.",
+            "description": "Target window handle.",
             "type": "integer"
+          },
+          "mode": {
+            "description": "Override execution mode (`background` = no focus/cursor theft, `foreground` = SendInput). Omit to use the user's configured default.",
+            "enum": [
+              "background",
+              "foreground"
+            ],
+            "type": "string"
           },
           "x": {
             "description": "X coordinate in `coord_space`.",
@@ -500,6 +517,44 @@
     },
     {
       "bridged": false,
+      "description": "Launch an installed Windows desktop application by display name (matched against Start Menu shortcuts and built-in apps such as Notepad, Calculator, Explorer, Settings). Respects `background` execution mode by requesting non-activating launch (`SW_SHOWNOACTIVATE`) when possible.",
+      "name": "computer_launch_app",
+      "parameters": {
+        "properties": {
+          "app": {
+            "description": "Application display name or shortcut substring (e.g. `Chrome`, `Feishu`, `WeChat`, `记事本`, `设置`).",
+            "type": "string"
+          },
+          "description": {
+            "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
+            "type": "string"
+          },
+          "mode": {
+            "description": "Override launch activation mode (`background` = non-activating when supported).",
+            "enum": [
+              "background",
+              "foreground"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "app"
+        ],
+        "type": "object"
+      },
+      "permission": "ask",
+      "spec": {
+        "effect": "exec",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": false,
+        "plan_mode": false,
+        "reviewer": false
+      }
+    },
+    {
+      "bridged": false,
       "description": "List visible desktop windows (hwnd, pid, process_name, title, bounds, DPI, foreground state). Call this first to obtain the exact `hwnd` and `process_name` before capturing, inspecting, or interacting with a window.",
       "name": "computer_list_windows",
       "parameters": {
@@ -527,6 +582,10 @@
       "name": "computer_press_key",
       "parameters": {
         "properties": {
+          "capture_after": {
+            "description": "Attach a compact post-action screenshot of `hwnd` (default true).",
+            "type": "boolean"
+          },
           "description": {
             "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
             "type": "string"
@@ -536,7 +595,7 @@
             "type": "string"
           },
           "hwnd": {
-            "description": "Target foreground window handle.",
+            "description": "Target window handle.",
             "type": "integer"
           },
           "keys": {
@@ -547,6 +606,14 @@
             "maxItems": 5,
             "minItems": 1,
             "type": "array"
+          },
+          "mode": {
+            "description": "Override execution mode (`background` supports single non-chord keys; multi-key chords require `foreground`).",
+            "enum": [
+              "background",
+              "foreground"
+            ],
+            "type": "string"
           }
         },
         "required": [
@@ -572,6 +639,10 @@
       "name": "computer_scroll",
       "parameters": {
         "properties": {
+          "capture_after": {
+            "description": "Attach a compact post-action screenshot of `hwnd` (default true).",
+            "type": "boolean"
+          },
           "coord_space": {
             "description": "`window` (default) or `screen`.",
             "enum": [
@@ -595,8 +666,16 @@
             "type": "string"
           },
           "hwnd": {
-            "description": "Target foreground window handle.",
+            "description": "Target window handle.",
             "type": "integer"
+          },
+          "mode": {
+            "description": "Override execution mode (`background` = UIA ScrollPattern / PostMessageW, `foreground` = SendInput).",
+            "enum": [
+              "background",
+              "foreground"
+            ],
+            "type": "string"
           },
           "x": {
             "description": "X coordinate in `coord_space`.",
@@ -628,32 +707,49 @@
     },
     {
       "bridged": false,
-      "description": "Enter UTF-8 text (including Chinese, multiline text, and emoji) into the focused control of a verified window using clipboard paste (`Ctrl+V`), optionally pressing Enter to submit. Hands foreground back from Meridian automatically if needed, and re-checks the foreground window and process immediately before pasting and before pressing Enter.",
+      "description": "Enter UTF-8 text (including Chinese, multiline text, and emoji) into a verified window. In `background` mode (default), writes directly via UIA `ValuePattern::SetValue` without touching the clipboard or stealing focus; in `foreground` mode, uses clipboard paste (`Ctrl+V`). Returns an updated window screenshot by default (`capture_after=true`).",
       "name": "computer_type_text",
       "parameters": {
         "properties": {
+          "capture_after": {
+            "description": "Attach a compact post-action screenshot of `hwnd` (default true).",
+            "type": "boolean"
+          },
           "description": {
             "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
             "type": "string"
+          },
+          "element_id": {
+            "description": "Optional UIA node `index` of the target input control (recommended in `background` mode).",
+            "minimum": 0,
+            "type": "integer"
           },
           "expected_process": {
             "description": "Expected executable basename (e.g. `Feishu.exe`).",
             "type": "string"
           },
           "hwnd": {
-            "description": "Target foreground window handle.",
+            "description": "Target window handle.",
             "type": "integer"
           },
+          "mode": {
+            "description": "Override execution mode (`background` or `foreground`). Omit to use default.",
+            "enum": [
+              "background",
+              "foreground"
+            ],
+            "type": "string"
+          },
           "restore_clipboard": {
-            "description": "Restore previous clipboard text afterwards (default true).",
+            "description": "Restore previous clipboard text afterwards in foreground mode (default true).",
             "type": "boolean"
           },
           "submit_enter": {
-            "description": "Press Enter after pasting (default false).",
+            "description": "Press Enter after entering text (default false).",
             "type": "boolean"
           },
           "text": {
-            "description": "Text to paste into the focused input.",
+            "description": "Text to enter into the input control.",
             "type": "string"
           }
         },
@@ -999,6 +1095,51 @@
       }
     },
     {
+      "bridged": true,
+      "description": "Inspect Meridian's own application database (read-only) for troubleshooting. Works even when `meridian.db` is SQLCipher-encrypted — never try to open `meridian.db` with an external `sqlite3` CLI. Supports `action='schema'` (list tables/migrations or inspect one table), `action='integrity_check'` (PRAGMA integrity_check and SQLCipher/SQLite stats), and `action='query'` (single read-only SELECT, WITH ... SELECT, EXPLAIN, or allowlisted read-only PRAGMA). Output is capped in rows and bytes.",
+      "name": "inspect_app_db",
+      "parameters": {
+        "properties": {
+          "action": {
+            "description": "Diagnostic operation to run: 'schema' inspects tables and migrations, 'integrity_check' verifies database integrity and encryption status, 'query' executes a single read-only SQL statement.",
+            "enum": [
+              "schema",
+              "integrity_check",
+              "query"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum rows to return for action='query'. Defaults to 50, capped at 200.",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sql": {
+            "description": "Required when action is 'query'. A single read-only SQL statement (SELECT, WITH ... SELECT, EXPLAIN, or an allowlisted read-only PRAGMA).",
+            "type": "string"
+          },
+          "table": {
+            "description": "Optional table name when action is 'schema' to inspect its DDL, columns, indexes, and foreign keys.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "permission": "ask",
+      "spec": {
+        "effect": "read",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": true,
+        "plan_mode": false,
+        "reviewer": false
+      }
+    },
+    {
       "bridged": false,
       "description": "List the commands this conversation has run in the background, running and finished, oldest first.",
       "name": "list_background_tasks",
@@ -1144,6 +1285,36 @@
       }
     },
     {
+      "bridged": true,
+      "description": "Execute a single transactional DML statement (INSERT, UPDATE, or DELETE) against Meridian's own application database to repair corrupted or stale rows. Always requires explicit interactive approval from the user (never auto-approved). UPDATE and DELETE must include a WHERE clause; DDL (DROP/ALTER/CREATE), PRAGMA, ATTACH/DETACH, multi-statement SQL, and writes to `seaql_migrations` are rejected.",
+      "name": "mutate_app_db",
+      "parameters": {
+        "properties": {
+          "description": {
+            "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
+            "type": "string"
+          },
+          "sql": {
+            "description": "Single transactional INSERT, UPDATE, or DELETE statement (with WHERE for UPDATE/DELETE).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sql"
+        ],
+        "type": "object"
+      },
+      "permission": "ask",
+      "spec": {
+        "effect": "app_state",
+        "explore": false,
+        "loop_handled": false,
+        "parallel": false,
+        "plan_mode": false,
+        "reviewer": false
+      }
+    },
+    {
       "bridged": false,
       "description": "Capture a screenshot of the Android phone screen and return it as a PNG image along with the current `foreground_package`, screen dimensions, and optional Set-of-Marks `[ID]` element overlays so you can tap elements accurately by `element_id` or original screen coordinates.",
       "name": "phone_capture",
@@ -1215,6 +1386,10 @@
       "name": "phone_launch_app",
       "parameters": {
         "properties": {
+          "capture_after": {
+            "description": "When true (default), wait briefly for the UI to settle after the action and attach an annotated post-action screenshot + clickable elements in the tool result so you do NOT need a separate `phone_capture` call. Pass false only if you plan to batch another action immediately without looking.",
+            "type": "boolean"
+          },
           "description": {
             "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
             "type": "string"
@@ -1268,6 +1443,10 @@
       "name": "phone_press_key",
       "parameters": {
         "properties": {
+          "capture_after": {
+            "description": "When true (default), wait briefly for the UI to settle after the action and attach an annotated post-action screenshot + clickable elements in the tool result so you do NOT need a separate `phone_capture` call. Pass false only if you plan to batch another action immediately without looking.",
+            "type": "boolean"
+          },
           "description": {
             "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
             "type": "string"
@@ -1305,6 +1484,10 @@
       "name": "phone_swipe",
       "parameters": {
         "properties": {
+          "capture_after": {
+            "description": "When true (default), wait briefly for the UI to settle after the action and attach an annotated post-action screenshot + clickable elements in the tool result so you do NOT need a separate `phone_capture` call. Pass false only if you plan to batch another action immediately without looking.",
+            "type": "boolean"
+          },
           "description": {
             "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
             "type": "string"
@@ -1361,6 +1544,10 @@
       "name": "phone_tap",
       "parameters": {
         "properties": {
+          "capture_after": {
+            "description": "When true (default), wait briefly for the UI to settle after the action and attach an annotated post-action screenshot + clickable elements in the tool result so you do NOT need a separate `phone_capture` call. Pass false only if you plan to batch another action immediately without looking.",
+            "type": "boolean"
+          },
           "description": {
             "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
             "type": "string"
@@ -1410,6 +1597,10 @@
       "name": "phone_type_text",
       "parameters": {
         "properties": {
+          "capture_after": {
+            "description": "When true (default), wait briefly for the UI to settle after the action and attach an annotated post-action screenshot + clickable elements in the tool result so you do NOT need a separate `phone_capture` call. Pass false only if you plan to batch another action immediately without looking.",
+            "type": "boolean"
+          },
           "description": {
             "description": "One short line saying what this call does and why, written for the user to read — in the language they are writing in. It is shown in place of the raw arguments on the tool card and in the approval prompt.",
             "type": "string"

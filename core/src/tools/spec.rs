@@ -145,6 +145,7 @@ mod tests {
         #[cfg_attr(target_os = "android", allow(unused_mut))]
         let mut parallel = set([
             "read_app_logs",
+            "inspect_app_db",
             "glob",
             "list_directory",
             "recall_memory",

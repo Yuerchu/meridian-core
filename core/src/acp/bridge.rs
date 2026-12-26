@@ -73,10 +73,14 @@
 //! tool call, which lands on `acp::approvals::ask` with no code here at all.
 //! That is a bonus and **not the boundary**. The same probe found the session's
 //! `mode` option offers `bypassPermissions`, `dontAsk` and `auto` — the user's
-//! to set, invisible from here, and the first removes the ask entirely. So
-//! every tool on this bridge has to be one that needs no permission, which is
-//! what read-only, scoped and idempotent buys. A writing tool waits for the
-//! bridge to ask on its own behalf.
+//! to set, invisible from here, and the first removes the ask entirely.
+//!
+//! For `Permission::Always` tools (logs, usage, references, project memories),
+//! read-only, scoped and idempotent guarantees make them safe without a prompt.
+//! For `Permission::Ask` tools (such as `inspect_app_db` and `mutate_app_db`),
+//! [`Bridge::authorize_tool_call`] enforces Meridian's own interactive approval
+//! card (`ask_approval_card`) inside the bridge before executing the tool,
+//! independent of the adapter's permission mode.
 
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -306,6 +310,12 @@ pub(crate) fn tools_for(
         Arc::new(crate::tools::read_conversation::ReadConversationTool::pinned(
             conversation_id.to_string(),
         )),
+        // In-process encrypted database diagnostics. Both tools declare
+        // `Permission::Ask`, so `Bridge::authorize_tool_call` enforces an
+        // interactive Meridian approval card before execution regardless of
+        // the hosted adapter's permission mode.
+        Arc::new(crate::tools::app_db::InspectAppDbTool),
+        Arc::new(crate::tools::app_db::MutateAppDbTool),
     ];
     if let Some(project_id) = project_id {
         for inner in [
@@ -974,11 +984,13 @@ mod tests {
         assert!(names(&with).contains(&"list_memories"));
     }
 
-    /// Nothing that writes, runs a command or touches a file. The list is
-    /// asserted whole rather than by exclusion, so adding a tool has to come
-    /// past this test.
+    /// Exact allowlist of tools the bridge lends. The list is asserted whole
+    /// rather than by exclusion, so adding a tool has to come past this test.
+    /// Every tool is either scoped read-only (`Always`) or explicitly gated by
+    /// Meridian's own interactive approval card (`Ask`, enforced inside
+    /// `Bridge::authorize_tool_call`).
     #[test]
-    fn the_bridge_lends_five_read_only_tools_and_no_others() {
+    fn the_bridge_lends_only_the_explicit_meridian_tools() {
         let tools = tools_for("c-1", Some("p-1"), "logs".into());
         let mut found = names(&tools);
         found.sort_unstable();
@@ -986,18 +998,33 @@ mod tests {
             found,
             [
                 "conversation_usage",
+                "inspect_app_db",
                 "list_memories",
+                "mutate_app_db",
                 "read_app_logs",
                 "read_conversation",
                 "recall_memory"
             ]
         );
         for tool in &tools {
-            assert!(
-                matches!(tool.default_permission(), crate::tools::Permission::Always),
-                "`{}` needs permission, which this bridge cannot ask for",
-                tool.name()
-            );
+            match tool.name() {
+                "inspect_app_db" | "mutate_app_db" => {
+                    assert_eq!(
+                        tool.default_permission(),
+                        crate::tools::Permission::Ask,
+                        "`{}` must require Meridian's own approval gate on the bridge",
+                        tool.name()
+                    );
+                }
+                _ => {
+                    assert_eq!(
+                        tool.default_permission(),
+                        crate::tools::Permission::Always,
+                        "`{}` is expected to be scoped read-only without prompting",
+                        tool.name()
+                    );
+                }
+            }
         }
     }
 

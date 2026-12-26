@@ -404,6 +404,16 @@ impl<'a> AutoReviewed<'a> {
     pub(crate) fn passthrough(name: &str) -> bool {
         name == crate::tools::ask_user::ASK_USER_TOOL || crate::agent::modes::transition_tools().any(|t| t == name)
     }
+
+    /// High-risk tools that must NEVER be auto-approved by an LLM reviewer,
+    /// even when Auto-Review is enabled. Interactive sessions forward directly
+    /// to the human approval card; unattended sessions hard-deny.
+    ///
+    /// Kept separate from [`Self::passthrough`] so `DeniedMemory` still
+    /// remembers repeated identical refusals in the same turn.
+    pub(crate) fn requires_human_approval(name: &str) -> bool {
+        name == crate::tools::app_db::MUTATE_APP_DB_TOOL
+    }
 }
 
 impl Active {
@@ -1172,6 +1182,19 @@ impl Approvals for AutoReviewed<'_> {
         else {
             return self.inner.ask(assistant_message_id, call, retry).await;
         };
+
+        // Hard manual-approval boundary (e.g. `mutate_app_db`): never reviewed
+        // or auto-approved by an LLM. Interactive turns ask the human directly;
+        // unattended turns refuse outright.
+        if Self::requires_human_approval(&call.name) {
+            if active.context.unattended {
+                return Ok(Some(ApprovalDecision::Denied(Some(format!(
+                    "`{}` requires explicit interactive human approval and cannot run unattended.",
+                    call.name
+                )))));
+            }
+            return self.inner.ask(assistant_message_id, call, retry).await;
+        }
 
         // Never reviewed. Whether a command may run with nothing known about
         // where it should is not a judgement about the command, and a second
@@ -1951,5 +1974,84 @@ mod tests {
         assert!(
             classify_safe_computer_navigation("computer_click", &serde_json::json!({}), Some(&installer)).is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn mutate_app_db_never_auto_reviews_and_is_denied_unattended() {
+        assert!(AutoReviewed::requires_human_approval("mutate_app_db"));
+        assert!(!AutoReviewed::passthrough("mutate_app_db"));
+        assert!(!AutoReviewed::requires_human_approval("inspect_app_db"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let services = crate::services::bare_services(dir.path()).await;
+
+        let interactive_asker = Asker::default();
+        let interactive = AutoReviewed {
+            inner: &interactive_asker,
+            active: Some(Active {
+                settings: Settings {
+                    enabled: true,
+                    model: Some("fake:model".into()),
+                    ..Settings::default()
+                },
+                context: Context {
+                    services: services.clone(),
+                    conversation_id: "c1".into(),
+                    turn_id: "t1".into(),
+                    working_directory: None,
+                    file_access: crate::tools::FileAccess::Unrestricted,
+                    party: ReviewParty::Single,
+                    unattended: false,
+                    force_review: true,
+                    review_model_fallback: None,
+                    fail_closed: HashSet::new(),
+                    request_approve: HashSet::new(),
+                    force_ask_user_on_deny_scopes: Vec::new(),
+                    policy_addenda: Vec::new(),
+                },
+                circuit: Mutex::new(Circuit::default()),
+            }),
+        };
+        let decision = interactive.ask("m1", &call("mutate_app_db"), None).await.unwrap();
+        assert!(matches!(decision, Some(ApprovalDecision::Approved)));
+        assert_eq!(
+            interactive_asker.0.load(Ordering::SeqCst),
+            1,
+            "interactive mutate_app_db must bypass LLM review and ask the human directly"
+        );
+
+        let unattended_asker = Asker::default();
+        let unattended = AutoReviewed {
+            inner: &unattended_asker,
+            active: Some(Active {
+                settings: Settings {
+                    enabled: true,
+                    model: Some("fake:model".into()),
+                    ..Settings::default()
+                },
+                context: Context {
+                    services,
+                    conversation_id: "c1".into(),
+                    turn_id: "t1".into(),
+                    working_directory: None,
+                    file_access: crate::tools::FileAccess::Unrestricted,
+                    party: ReviewParty::Single,
+                    unattended: true,
+                    force_review: true,
+                    review_model_fallback: None,
+                    fail_closed: HashSet::new(),
+                    request_approve: HashSet::new(),
+                    force_ask_user_on_deny_scopes: Vec::new(),
+                    policy_addenda: Vec::new(),
+                },
+                circuit: Mutex::new(Circuit::default()),
+            }),
+        };
+        let denied = unattended.ask("m1", &call("mutate_app_db"), None).await.unwrap();
+        assert!(
+            matches!(denied, Some(ApprovalDecision::Denied(Some(ref r))) if r.contains("unattended")),
+            "expected unattended denial, got {denied:?}"
+        );
+        assert_eq!(unattended_asker.0.load(Ordering::SeqCst), 0);
     }
 }

@@ -512,6 +512,181 @@ pub(in crate::db) async fn reset_postgres_session(conn: &mut sqlx::PgConnection)
     row.try_get(0)
 }
 
+/// Bounded tabular output produced by an in-process diagnostic read query.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiagnosticTable {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub total_rows_seen: usize,
+    pub truncated_rows: bool,
+    pub truncated_bytes: bool,
+}
+
+/// Outcome of an in-process transactional diagnostic write statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiagnosticExecResult {
+    pub rows_affected: u64,
+    pub last_insert_id: u64,
+}
+
+fn truncate_diagnostic_cell(s: String, max_chars: usize) -> serde_json::Value {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let total = s.chars().count();
+        serde_json::Value::String(format!("{prefix}… [truncated, {total} chars]"))
+    } else {
+        serde_json::Value::String(prefix)
+    }
+}
+
+fn decode_diagnostic_cell(row: &QueryResult, idx: usize, max_cell_chars: usize) -> serde_json::Value {
+    // Try storage classes in strict order without lossy coercion:
+    // NULL returns Ok(None) on the first Option<T> probe.
+    if let Ok(opt) = row.try_get_by_index::<Option<i64>>(idx) {
+        return match opt {
+            Some(v) => serde_json::Value::from(v),
+            None => serde_json::Value::Null,
+        };
+    }
+    if let Ok(opt) = row.try_get_by_index::<Option<f64>>(idx) {
+        return match opt {
+            Some(v) => serde_json::Number::from_f64(v)
+                .map(serde_json::Value::Number)
+                .unwrap_or_else(|| serde_json::Value::String(v.to_string())),
+            None => serde_json::Value::Null,
+        };
+    }
+    if let Ok(opt) = row.try_get_by_index::<Option<bool>>(idx) {
+        return match opt {
+            Some(v) => serde_json::Value::Bool(v),
+            None => serde_json::Value::Null,
+        };
+    }
+    if let Ok(opt) = row.try_get_by_index::<Option<String>>(idx) {
+        return match opt {
+            Some(s) => truncate_diagnostic_cell(s, max_cell_chars),
+            None => serde_json::Value::Null,
+        };
+    }
+    if let Ok(opt) = row.try_get_by_index::<Option<Vec<u8>>>(idx) {
+        return match opt {
+            Some(bytes) => serde_json::Value::String(format!("<blob {} bytes>", bytes.len())),
+            None => serde_json::Value::Null,
+        };
+    }
+    serde_json::Value::String("<unrepresentable>".to_string())
+}
+
+/// Runs a caller-validated read-only diagnostic SQL statement inside a read
+/// transaction with engine-level read-only enforcement (`PRAGMA query_only = ON`
+/// on SQLite, `SET LOCAL transaction_read_only = on` on PostgreSQL).
+///
+/// The caller (`tools::app_db`) must validate that `sql` is a single read-only
+/// statement before calling this; engine read-only mode provides defense in
+/// depth so even a parser bypass cannot mutate the database.
+pub async fn diagnostic_read_query(
+    db: &crate::db::sea::cap::Db,
+    sql: &str,
+    max_rows: usize,
+    max_bytes: usize,
+    max_cell_chars: usize,
+) -> Result<DiagnosticTable, DbErr> {
+    use crate::db::sea::cap::sealed::Access;
+
+    let sql_owned = sql.to_owned();
+    let raw_rows = db
+        .read(async |tx| {
+            let conn = tx.conn()?;
+            let backend = conn.get_database_backend();
+            match backend {
+                DbBackend::Sqlite => {
+                    conn.execute_unprepared("PRAGMA query_only = ON").await?;
+                    let res = conn
+                        .query_all_raw(Statement::from_string(backend, sql_owned.clone()))
+                        .await;
+                    // Always restore query_only before returning the pooled connection.
+                    let reset = conn.execute_unprepared("PRAGMA query_only = OFF").await;
+                    match (res, reset) {
+                        (Ok(rows), Ok(_)) => Ok(rows),
+                        (Err(err), _) => Err(err),
+                        (Ok(_), Err(reset_err)) => Err(reset_err),
+                    }
+                }
+                DbBackend::Postgres => {
+                    conn.execute_unprepared("SET LOCAL transaction_read_only = on").await?;
+                    conn.query_all_raw(Statement::from_string(backend, sql_owned.clone()))
+                        .await
+                }
+                _ => {
+                    conn.query_all_raw(Statement::from_string(backend, sql_owned.clone()))
+                        .await
+                }
+            }
+        })
+        .await?;
+
+    let total_rows_seen = raw_rows.len();
+    let columns = raw_rows.first().map(QueryResult::column_names).unwrap_or_default();
+    let mut rows = Vec::with_capacity(raw_rows.len().min(max_rows));
+    let mut approx_bytes: usize = columns.iter().map(|c| c.len() + 4).sum();
+    let mut truncated_rows = false;
+    let mut truncated_bytes = false;
+
+    for row in raw_rows {
+        if rows.len() >= max_rows {
+            truncated_rows = true;
+            break;
+        }
+        let mut cells = Vec::with_capacity(columns.len());
+        let mut row_bytes = 2usize;
+        for idx in 0..columns.len() {
+            let val = decode_diagnostic_cell(&row, idx, max_cell_chars);
+            row_bytes += serde_json::to_string(&val).map(|s| s.len()).unwrap_or(16) + 2;
+            cells.push(val);
+        }
+        if !rows.is_empty() && approx_bytes + row_bytes > max_bytes {
+            truncated_bytes = true;
+            break;
+        }
+        approx_bytes += row_bytes;
+        rows.push(cells);
+    }
+
+    Ok(DiagnosticTable {
+        columns,
+        rows,
+        total_rows_seen,
+        truncated_rows,
+        truncated_bytes,
+    })
+}
+
+/// Runs a caller-validated single DML diagnostic statement inside an immediate
+/// write transaction (`BEGIN IMMEDIATE` on SQLite). Rolls back atomically on
+/// any SQL error.
+pub async fn diagnostic_write_statement(
+    db: &crate::db::sea::cap::Db,
+    sql: &str,
+) -> Result<DiagnosticExecResult, DbErr> {
+    use crate::db::sea::cap::sealed::Access;
+
+    let sql_owned = sql.to_owned();
+    let exec = db
+        .write(async |tx| {
+            let conn = tx.conn()?;
+            let backend = conn.get_database_backend();
+            conn.execute_raw(Statement::from_string(backend, sql_owned.clone()))
+                .await
+        })
+        .await?;
+
+    Ok(DiagnosticExecResult {
+        rows_affected: exec.rows_affected(),
+        last_insert_id: exec.last_insert_id(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

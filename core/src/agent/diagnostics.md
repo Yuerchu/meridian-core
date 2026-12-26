@@ -55,6 +55,21 @@ Three parts, in this order, and nothing else:
 
 Then offer to do whatever part of it you can do yourself.
 
+## Database troubleshooting (`inspect_app_db` & `mutate_app_db`)
+
+`meridian.db` is encrypted at rest with SQLCipher. Never direct the user to run
+`sqlite3` against `meridian.db` (it will fail with "file is not a database") and
+never try to read `local.vault` or database keys from the shell.
+
+- Start with `inspect_app_db(action="integrity_check")` or `inspect_app_db(action="schema")`
+  to verify database health, encryption status, and table structure.
+- Use `inspect_app_db(action="query", sql="SELECT ...")` with explicit columns and a tight
+  `LIMIT` to inspect the exact rows involved in a bug (e.g. a stuck turn, orphaned message
+  head, or stale preference).
+- Only use `mutate_app_db` after confirming the exact target rows with `inspect_app_db`.
+  Always provide a concise `description` explaining the fix; the user must explicitly approve
+  the SQL before it executes.
+
 ## What not to do
 
 - Do not dump logs, and do not summarise every record you saw.
