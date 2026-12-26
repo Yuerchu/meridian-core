@@ -478,30 +478,36 @@ impl Active {
                 admins: authorized_senders,
             },
         };
-        let verified_device_target = if DenyAskScope::for_tool(&call.name) == DenyAskScope::PhoneUse {
-            let parsed_args = serde_json::from_str::<serde_json::Value>(&call.arguments)
-                .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-            let probed = match crate::phone_use::current_driver() {
-                Ok(driver) => match tokio::time::timeout(
-                    std::time::Duration::from_millis(400),
-                    crate::phone_use::inspect_target_for_review(driver.as_ref(), &call.name, &parsed_args),
-                )
-                .await
-                {
-                    Ok(value) => value,
-                    Err(_) => serde_json::json!({
+        let verified_device_target = match DenyAskScope::for_tool(&call.name) {
+            DenyAskScope::PhoneUse => {
+                let parsed_args = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                    .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+                let probed = match crate::phone_use::current_driver() {
+                    Ok(driver) => match tokio::time::timeout(
+                        std::time::Duration::from_millis(400),
+                        crate::phone_use::inspect_target_for_review(driver.as_ref(), &call.name, &parsed_args),
+                    )
+                    .await
+                    {
+                        Ok(value) => value,
+                        Err(_) => serde_json::json!({
+                            "status": "unavailable",
+                            "reason": "device target inspection timed out after 400ms",
+                        }),
+                    },
+                    Err(reason) => serde_json::json!({
                         "status": "unavailable",
-                        "reason": "device target inspection timed out after 400ms",
+                        "reason": reason,
                     }),
-                },
-                Err(reason) => serde_json::json!({
-                    "status": "unavailable",
-                    "reason": reason,
-                }),
-            };
-            Some(probed)
-        } else {
-            None
+                };
+                Some(probed)
+            }
+            DenyAskScope::ComputerUse => {
+                let parsed_args = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                    .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+                probe_computer_target_for_review(&call.name, &parsed_args).await
+            }
+            DenyAskScope::Chat => None,
         };
 
         projection::render(
@@ -518,25 +524,39 @@ impl Active {
 
     /// One review, start to finish. `Err` is anything that stopped it from
     /// producing a verdict — never a verdict of its own.
-    async fn try_fast_allow_phone_navigation(&self, call: &ToolCall) -> Option<&'static str> {
-        if DenyAskScope::for_tool(&call.name) != DenyAskScope::PhoneUse {
-            return None;
-        }
+    async fn try_fast_allow_device_navigation(&self, call: &ToolCall) -> Option<(&'static str, &'static str)> {
+        let scope = DenyAskScope::for_tool(&call.name);
         let parsed_args = serde_json::from_str::<serde_json::Value>(&call.arguments)
             .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-        if call.name != "phone_tap" {
-            return classify_safe_phone_navigation(&call.name, &parsed_args, None);
+        match scope {
+            DenyAskScope::PhoneUse => {
+                if call.name != "phone_tap" {
+                    return classify_safe_phone_navigation(&call.name, &parsed_args, None)
+                        .map(|r| (r, "policy:phone-navigation-fast-path"));
+                }
+                // For `phone_tap`, require live OS-verified target semantics so the
+                // model can never mislabel a Pay/Send/Redeem button as harmless.
+                let driver = crate::phone_use::current_driver().ok()?;
+                let verified = tokio::time::timeout(
+                    std::time::Duration::from_millis(350),
+                    crate::phone_use::inspect_target_for_review(driver.as_ref(), &call.name, &parsed_args),
+                )
+                .await
+                .ok()?;
+                classify_safe_phone_navigation(&call.name, &parsed_args, Some(&verified))
+                    .map(|r| (r, "policy:phone-navigation-fast-path"))
+            }
+            DenyAskScope::ComputerUse => {
+                if call.name != "computer_click" {
+                    return classify_safe_computer_navigation(&call.name, &parsed_args, None)
+                        .map(|r| (r, "policy:computer-navigation-fast-path"));
+                }
+                let verified = probe_computer_target_for_review(&call.name, &parsed_args).await?;
+                classify_safe_computer_navigation(&call.name, &parsed_args, Some(&verified))
+                    .map(|r| (r, "policy:computer-navigation-fast-path"))
+            }
+            DenyAskScope::Chat => None,
         }
-        // For `phone_tap`, require live OS-verified target semantics so the
-        // model can never mislabel a Pay/Send/Redeem button as harmless.
-        let driver = crate::phone_use::current_driver().ok()?;
-        let verified = tokio::time::timeout(
-            std::time::Duration::from_millis(350),
-            crate::phone_use::inspect_target_for_review(driver.as_ref(), &call.name, &parsed_args),
-        )
-        .await
-        .ok()?;
-        classify_safe_phone_navigation(&call.name, &parsed_args, Some(&verified))
     }
 
     async fn review(&self, message_id: &str, call: &ToolCall, retry_reason: Option<&str>) -> Result<Verdict, String> {
@@ -949,6 +969,123 @@ pub(crate) fn classify_safe_phone_navigation(
     }
 }
 
+async fn probe_computer_target_for_review(tool_name: &str, args: &serde_json::Value) -> Option<serde_json::Value> {
+    if !matches!(tool_name, "computer_click" | "computer_type_text" | "computer_scroll") {
+        return None;
+    }
+    let hwnd = args.get("hwnd").and_then(serde_json::Value::as_i64)?;
+    let expected_process = args
+        .get("expected_process")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let x = args.get("x").and_then(serde_json::Value::as_i64).map(|v| v as i32);
+    let y = args.get("y").and_then(serde_json::Value::as_i64).map(|v| v as i32);
+    let element_id = args
+        .get("element_id")
+        .and_then(serde_json::Value::as_u64)
+        .map(|v| v as usize);
+    // domain-default: coord_space defaults to window-relative coordinates.
+    let coord_space = match args.get("coord_space").and_then(serde_json::Value::as_str) {
+        Some("screen") => crate::computer_use::CoordSpace::Screen,
+        _ => crate::computer_use::CoordSpace::Window,
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        crate::computer_use::inspect_target_for_review(hwnd, &expected_process, x, y, coord_space, element_id)
+    });
+    match tokio::time::timeout(std::time::Duration::from_millis(350), task).await {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(e)) => Some(serde_json::json!({
+            "status": "unavailable",
+            "reason": format!("computer target probe worker failed: {e}"),
+        })),
+        Err(_) => Some(serde_json::json!({
+            "status": "unavailable",
+            "reason": "computer target probe timed out after 350ms",
+        })),
+    }
+}
+
+/// Deterministic 0ms safety classifier for purely navigational desktop Computer
+/// Use calls (scrolling, focusing, launching apps, pure navigation single keys,
+/// and left-clicks on OS-verified non-sensitive UIA controls).
+pub(crate) fn classify_safe_computer_navigation(
+    tool_name: &str,
+    args: &serde_json::Value,
+    verified_target: Option<&serde_json::Value>,
+) -> Option<&'static str> {
+    let desc = args
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if contains_sensitive_phone_keyword(desc) {
+        return None;
+    }
+    match tool_name {
+        "computer_scroll" => Some("纯窗口滚动浏览，无破坏性或资金副作用"),
+        "computer_focus_window" => Some("仅切换窗口焦点，无数据修改或资金副作用"),
+        "computer_launch_app" => Some("仅打开已安装桌面应用，不产生数据修改或资金操作"),
+        "computer_press_key" => {
+            let keys = args.get("keys").and_then(serde_json::Value::as_array)?;
+            if keys.len() != 1 {
+                return None;
+            }
+            let key = keys[0].as_str()?.trim().to_ascii_lowercase();
+            match key.as_str() {
+                "esc" | "escape" | "up" | "down" | "left" | "right" | "pageup" | "pgup" | "pagedown" | "pgdn"
+                | "home" | "end" | "tab" => Some("纯导航单键操作，无提交或破坏性副作用"),
+                _ => None,
+            }
+        }
+        "computer_click" => {
+            if args.get("double").and_then(serde_json::Value::as_bool) == Some(true) {
+                return None;
+            }
+            if let Some(button) = args.get("button").and_then(serde_json::Value::as_str)
+                && button != "left"
+            {
+                return None;
+            }
+            let verified = verified_target?;
+            if verified.get("status").and_then(serde_json::Value::as_str) != Some("verified") {
+                return None;
+            }
+            let proc_name = verified
+                .get("window")
+                .and_then(|w| w.get("process_name"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                proc_name.as_str(),
+                "consent.exe" | "msiexec.exe" | "regedit.exe" | "mmc.exe"
+            ) {
+                return None;
+            }
+            let target = verified.get("target_element")?;
+            let name = target
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let auto_id = target
+                .get("automation_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            // Unlabelled coordinate clicks always go to the LLM reviewer.
+            if name.is_empty() {
+                return None;
+            }
+            if contains_sensitive_phone_keyword(name) || contains_sensitive_phone_keyword(auto_id) {
+                return None;
+            }
+            Some("已核验桌面 UIA 目标控件为常规浏览/导航项，无资金或破坏性操作")
+        }
+        _ => None,
+    }
+}
+
 /// One line for the audit log. Never the transcript that was sent — that
 /// carries the user's own messages and this table is exportable.
 fn summary_of(read: &Read) -> String {
@@ -1056,12 +1193,12 @@ impl Approvals for AutoReviewed<'_> {
         }
 
         // Fast-path deterministic allow for verified, non-destructive Phone Use
-        // navigation (scrolling, launching apps, back/home/recents, and taps on
-        // OS-verified non-sensitive labels). Every sensitive keyword, unlabelled
-        // coordinate tap, `enter` key, and all `phone_type_text` calls still go
-        // through the full LLM reviewer below.
+        // and Computer Use navigation (scrolling, launching apps, nav keys, and
+        // clicks/taps on OS-verified non-sensitive controls). Every sensitive
+        // keyword, unlabelled coordinate click, `enter`/chords, and all text
+        // entry calls still go through the full LLM reviewer below.
         if retry.is_none()
-            && let Some(rationale) = active.try_fast_allow_phone_navigation(call).await
+            && let Some((rationale, policy_model)) = active.try_fast_allow_device_navigation(call).await
         {
             if let Ok(mut c) = active.circuit.lock() {
                 c.allowed();
@@ -1072,14 +1209,15 @@ impl Approvals for AutoReviewed<'_> {
                 authorization: Some(AutoReviewAuthorization::High),
                 rationale: Some(rationale.to_string()),
                 stage: Some(AutoReviewStage::Quick),
-                model: Some("policy:phone-navigation-fast-path".to_string()),
+                model: Some(policy_model.to_string()),
                 evidence: Vec::new(),
             };
             active.announce(assistant_message_id, call, &event_verdict);
             tracing::info!(
                 tool = %call.name,
+                policy_model,
                 rationale,
-                "auto review fast-path allowed low-risk phone navigation"
+                "auto review fast-path allowed low-risk device navigation"
             );
             return Ok(Some(ApprovalDecision::Approved));
         }
@@ -1761,5 +1899,57 @@ mod tests {
             "target_element": { "text": "", "content_desc": "", "resource_id": "icon_only" }
         });
         assert!(classify_safe_phone_navigation("phone_tap", &serde_json::json!({}), Some(&unlabelled)).is_none());
+    }
+
+    #[test]
+    fn computer_navigation_fast_path_allows_harmless_nav_and_escalates_sensitive_targets() {
+        assert!(classify_safe_computer_navigation("computer_scroll", &serde_json::json!({}), None).is_some());
+        assert!(classify_safe_computer_navigation("computer_focus_window", &serde_json::json!({}), None).is_some());
+        assert!(classify_safe_computer_navigation("computer_launch_app", &serde_json::json!({}), None).is_some());
+        assert!(
+            classify_safe_computer_navigation("computer_press_key", &serde_json::json!({"keys": ["pagedown"]}), None)
+                .is_some()
+        );
+        // Enter and multi-key chords must never fast-allow.
+        assert!(
+            classify_safe_computer_navigation("computer_press_key", &serde_json::json!({"keys": ["enter"]}), None)
+                .is_none()
+        );
+        assert!(
+            classify_safe_computer_navigation("computer_press_key", &serde_json::json!({"keys": ["alt", "f4"]}), None)
+                .is_none()
+        );
+        assert!(
+            classify_safe_computer_navigation("computer_type_text", &serde_json::json!({"text": "hello"}), None)
+                .is_none()
+        );
+
+        let safe_tab = serde_json::json!({
+            "status": "verified",
+            "window": { "process_name": "Feishu.exe", "title": "飞书" },
+            "target_element": { "name": "消息", "control_type": "TabItem", "automation_id": "nav_chat" }
+        });
+        assert!(classify_safe_computer_navigation("computer_click", &serde_json::json!({}), Some(&safe_tab)).is_some());
+
+        // Sensitive buttons & system installers must bypass fast-path.
+        for label in ["发送", "确认支付", "删除", "卸载", "Submit", "Delete"] {
+            let sensitive = serde_json::json!({
+                "status": "verified",
+                "window": { "process_name": "Feishu.exe", "title": "飞书" },
+                "target_element": { "name": label, "control_type": "Button", "automation_id": "btn" }
+            });
+            assert!(
+                classify_safe_computer_navigation("computer_click", &serde_json::json!({}), Some(&sensitive)).is_none(),
+                "expected `{label}` to bypass computer fast-path"
+            );
+        }
+        let installer = serde_json::json!({
+            "status": "verified",
+            "window": { "process_name": "msiexec.exe", "title": "Setup" },
+            "target_element": { "name": "Next", "control_type": "Button", "automation_id": "btn_next" }
+        });
+        assert!(
+            classify_safe_computer_navigation("computer_click", &serde_json::json!({}), Some(&installer)).is_none()
+        );
     }
 }

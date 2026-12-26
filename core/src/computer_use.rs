@@ -21,7 +21,129 @@
 //!      hand foreground back to the verified target window; if any third-party
 //!      window owns foreground, fail closed immediately.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+
 use serde::{Deserialize, Serialize};
+
+/// Execution mode for desktop Computer Use mutating tools.
+///
+/// - `Background`: operates on occluded/unfocused windows via `PrintWindow`,
+///   Windows UI Automation Control Patterns (`Invoke`/`Toggle`/`SelectionItem`/
+///   `ExpandCollapse`/`Value`/`Scroll`/`LegacyIAccessible`), and `PostMessageW`
+///   fallback — never moving the physical cursor or stealing foreground focus.
+/// - `Foreground`: activates the verified target window and injects hardware
+///   input via `SendInput` (with user-cursor yield and pointer feedback overlay).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerUseMode {
+    Background,
+    Foreground,
+}
+
+impl ComputerUseMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Foreground => "foreground",
+        }
+    }
+
+    pub fn from_preference(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("foreground") => Self::Foreground,
+            _ => Self::Background,
+        }
+    }
+}
+
+static DEFAULT_EXECUTION_MODE: AtomicU8 = AtomicU8::new(0); // 0 = Background, 1 = Foreground
+
+pub fn set_default_execution_mode(mode: ComputerUseMode) {
+    let val = match mode {
+        ComputerUseMode::Background => 0,
+        ComputerUseMode::Foreground => 1,
+    };
+    DEFAULT_EXECUTION_MODE.store(val, Ordering::Relaxed);
+}
+
+pub fn default_execution_mode() -> ComputerUseMode {
+    match DEFAULT_EXECUTION_MODE.load(Ordering::Relaxed) {
+        1 => ComputerUseMode::Foreground,
+        _ => ComputerUseMode::Background,
+    }
+}
+
+/// Visual pointer feedback event emitted before/during foreground synthetic
+/// mouse actions so the shell can draw a non-interactive ripple indicator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerFeedbackKind {
+    Click,
+    DoubleClick,
+    RightClick,
+    Scroll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointerFeedbackEvent {
+    pub kind: PointerFeedbackKind,
+    pub screen_x: i32,
+    pub screen_y: i32,
+    pub delta_y: i32,
+}
+
+type PointerFeedbackHook = Arc<dyn Fn(PointerFeedbackEvent) + Send + Sync>;
+static POINTER_FEEDBACK_HOOK: OnceLock<RwLock<Option<PointerFeedbackHook>>> = OnceLock::new();
+
+pub fn set_pointer_feedback_hook(hook: Option<PointerFeedbackHook>) {
+    let lock = POINTER_FEEDBACK_HOOK.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = hook;
+    }
+}
+
+pub(crate) fn emit_pointer_feedback(event: PointerFeedbackEvent) {
+    if let Some(lock) = POINTER_FEEDBACK_HOOK.get()
+        && let Ok(guard) = lock.read()
+        && let Some(hook) = guard.as_ref()
+    {
+        hook(event);
+    }
+}
+
+/// Installed desktop application entry discovered from Windows Start Menu
+/// shortcuts or well-known system applets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InstalledApp {
+    pub name: String,
+    pub target_path: String,
+}
+
+/// Outcome of a click operation (either background UIA/PostMessage or foreground SendInput).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClickOutcome {
+    pub screen_x: i32,
+    pub screen_y: i32,
+    pub execution_mode: ComputerUseMode,
+    pub method: String,
+}
+
+/// Outcome of a text-entry operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TypeOutcome {
+    pub typed_chars: usize,
+    pub submitted_enter: bool,
+    pub execution_mode: ComputerUseMode,
+    pub method: String,
+}
+
+/// Outcome of a scroll operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScrollOutcome {
+    pub scrolled_notches: i32,
+    pub execution_mode: ComputerUseMode,
+    pub method: String,
+}
 
 /// Metadata describing one visible top-level window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -67,6 +189,7 @@ pub struct UiNode {
     pub height: i32,
     pub is_enabled: bool,
     pub is_offscreen: bool,
+    pub patterns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -117,7 +240,7 @@ mod win {
     use std::ffi::OsString;
     use std::io::Cursor;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use image::codecs::png::PngEncoder;
@@ -127,12 +250,19 @@ mod win {
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     };
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
+        CUIAutomation, ExpandCollapseState_Expanded, IUIAutomation, IUIAutomationElement,
+        IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+        IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
+        IUIAutomationTreeWalker, IUIAutomationValuePattern, ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement,
+        ScrollAmount_NoAmount, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, UIA_ExpandCollapsePatternId,
+        UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId, UIA_ScrollPatternId, UIA_SelectionItemPatternId,
+        UIA_TogglePatternId, UIA_ValuePatternId,
     };
-    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, POINT, RECT};
+    use windows::core::BSTR;
+    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS,
-        DeleteDC, DeleteObject, GetDC, GetDIBits, HDC, RGBQUAD, ReleaseDC, SRCCOPY, SelectObject,
+        DeleteDC, DeleteObject, GetDC, GetDIBits, HDC, RGBQUAD, ReleaseDC, SRCCOPY, ScreenToClient, SelectObject,
     };
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -153,11 +283,15 @@ mod win {
         VK_LBUTTON, VK_LEFT, VK_MBUTTON, VK_MENU, VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT,
         VK_SPACE, VK_TAB, VK_UP,
     };
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
-        SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetCursorPos,
-        SetForegroundWindow, ShowWindow,
+        CWP_SKIPINVISIBLE, ChildWindowFromPointEx, EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, IsIconic, IsWindow,
+        IsWindowVisible, PostMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SetCursorPos, SetForegroundWindow, SetWindowPos, ShowWindow, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+        WM_RBUTTONUP,
     };
 
     #[link(name = "user32")]
@@ -166,10 +300,14 @@ mod win {
     }
 
     const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+    const MK_LBUTTON: WPARAM = 0x0001;
+    const MK_RBUTTON: WPARAM = 0x0002;
+    const MK_MBUTTON: WPARAM = 0x0010;
 
     use super::{
-        CaptureResult, CoordSpace, ForegroundPlan, MouseButton, UiNode, WindowInfo, classify_foreground,
-        cursor_moved_beyond,
+        CaptureResult, ClickOutcome, ComputerUseMode, CoordSpace, ForegroundPlan, InstalledApp, MouseButton,
+        PointerFeedbackEvent, PointerFeedbackKind, ScrollOutcome, TypeOutcome, UiNode, WindowInfo, classify_foreground,
+        cursor_moved_beyond, emit_pointer_feedback,
     };
 
     const CF_UNICODETEXT: u32 = 13;
@@ -487,6 +625,7 @@ mod win {
                 if IsWindow(target) == 0 {
                     return Err(format!("Window hwnd={h} does not exist."));
                 }
+                ensure_window_renderable_no_activate(target);
                 let mut rect = RECT {
                     left: 0,
                     top: 0,
@@ -681,6 +820,7 @@ mod win {
             // Keep nodes that carry semantic identity or visible area.
             if !name.is_empty() || !automation_id.is_empty() || (width > 0 && height > 0 && depth <= 2) {
                 let index = out.len();
+                let patterns = probe_element_patterns(el);
                 out.push(UiNode {
                     index,
                     depth,
@@ -694,6 +834,7 @@ mod win {
                     height,
                     is_enabled,
                     is_offscreen,
+                    patterns,
                 });
             }
 
@@ -854,6 +995,17 @@ mod win {
             seq.push(mouse_input(ax, ay, 0, move_flags | down_flag));
             seq.push(mouse_input(ax, ay, 0, move_flags | up_flag));
         }
+        let feedback_kind = match (button, double) {
+            (MouseButton::Right, _) => PointerFeedbackKind::RightClick,
+            (_, true) => PointerFeedbackKind::DoubleClick,
+            _ => PointerFeedbackKind::Click,
+        };
+        emit_pointer_feedback(PointerFeedbackEvent {
+            kind: feedback_kind,
+            screen_x: sx,
+            screen_y: sy,
+            delta_y: 0,
+        });
         send_inputs(&seq)?;
         restore_cursor_if_untouched(prev_cursor, (sx, sy));
         Ok((sx, sy))
@@ -1038,6 +1190,12 @@ mod win {
         let (ax, ay) = to_abs_virtual_coords(sx, sy);
         let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
         let wheel_delta = (delta_y.clamp(-20, 20) * 120) as u32;
+        emit_pointer_feedback(PointerFeedbackEvent {
+            kind: PointerFeedbackKind::Scroll,
+            screen_x: sx,
+            screen_y: sy,
+            delta_y,
+        });
         send_inputs(&[
             mouse_input(ax, ay, 0, move_flags),
             mouse_input(ax, ay, wheel_delta, MOUSEEVENTF_WHEEL),
@@ -1045,13 +1203,1046 @@ mod win {
         restore_cursor_if_untouched(prev_cursor, (sx, sy));
         Ok(())
     }
+
+    // =========================================================================
+    // Background UIA / PostMessage execution, review target probe & app launch
+    // =========================================================================
+
+    /// If a window is minimized, silently un-minimize it at the bottom of the
+    /// z-order without stealing foreground focus so `PrintWindow` and UIA work
+    /// even while the user plays a fullscreen game or watches video.
+    pub(super) fn ensure_window_renderable_no_activate(target: HWND) {
+        unsafe {
+            if IsIconic(target) != 0 {
+                ShowWindow(target, SW_SHOWNOACTIVATE);
+                SetWindowPos(
+                    target,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        }
+    }
+
+    /// Return live metadata for whichever top-level window currently owns
+    /// foreground, or `None` if unavailable.
+    pub fn foreground_window_info() -> Option<WindowInfo> {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg == 0 || IsWindow(fg) == 0 {
+                return None;
+            }
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(fg, &mut rect) == 0 {
+                return None;
+            }
+            let pid = window_pid(fg);
+            let dpi = GetDpiForWindow(fg);
+            Some(WindowInfo {
+                hwnd: fg as i64,
+                pid,
+                process_name: process_name_for_pid(pid),
+                title: window_title(fg),
+                x: rect.left,
+                y: rect.top,
+                width: rect.right - rect.left,
+                height: rect.bottom - rect.top,
+                dpi: if dpi == 0 { 96 } else { dpi },
+                is_foreground: true,
+                is_minimized: IsIconic(fg) != 0,
+            })
+        }
+    }
+
+    fn verify_window_process(hwnd: i64, expected_process: &str) -> Result<(HWND, String, String), String> {
+        let target = hwnd as HWND;
+        unsafe {
+            if IsWindow(target) == 0 {
+                return Err(format!("Target window hwnd={hwnd} no longer exists."));
+            }
+            let actual_proc = process_name_for_pid(window_pid(target));
+            let expected = expected_process.trim();
+            if !expected.is_empty() && !actual_proc.eq_ignore_ascii_case(expected) {
+                return Err(format!(
+                    "Target process mismatch: expected `{expected}`, but hwnd={hwnd} belongs to `{actual_proc}`."
+                ));
+            }
+            Ok((target, actual_proc, window_title(target)))
+        }
+    }
+
+    fn resolve_screen_point(hwnd: HWND, x: i32, y: i32, coord_space: CoordSpace) -> Result<(i32, i32), String> {
+        match coord_space {
+            CoordSpace::Screen => Ok((x, y)),
+            CoordSpace::Window => unsafe {
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if GetWindowRect(hwnd, &mut rect) == 0 {
+                    return Err("GetWindowRect failed.".into());
+                }
+                Ok((rect.left + x, rect.top + y))
+            },
+        }
+    }
+
+    fn probe_element_patterns(el: &IUIAutomationElement) -> Vec<String> {
+        let mut patterns = Vec::new();
+        unsafe {
+            if el
+                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .is_ok()
+            {
+                patterns.push("invoke".into());
+            }
+            if el
+                .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                .is_ok()
+            {
+                patterns.push("toggle".into());
+            }
+            if el
+                .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                .is_ok()
+            {
+                patterns.push("select".into());
+            }
+            if el
+                .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                .is_ok()
+            {
+                patterns.push("expand".into());
+            }
+            if el
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .is_ok()
+            {
+                patterns.push("value".into());
+            }
+            if el
+                .GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                .is_ok()
+            {
+                patterns.push("scroll".into());
+            }
+        }
+        patterns
+    }
+
+    /// Run a COM UIA closure on the current thread, guaranteeing matched
+    /// `CoInitializeEx` / `CoUninitialize`.
+    fn with_uia<T>(f: impl FnOnce(&IUIAutomation) -> Result<T, String>) -> Result<T, String> {
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let did_init = hr.is_ok();
+            let result = (|| {
+                let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("CoCreateInstance(CUIAutomation) failed: {e}"))?;
+                f(&automation)
+            })();
+            if did_init {
+                CoUninitialize();
+            }
+            result
+        }
+    }
+
+    struct MatchedElement {
+        element: IUIAutomationElement,
+        node: UiNode,
+    }
+
+    /// Walk `hwnd`'s UIA tree (works even when `hwnd` is completely occluded
+    /// behind a fullscreen game!) to locate either the exact `element_id` from
+    /// `computer_inspect_ui` or the deepest visible control containing `(sx, sy)`.
+    fn find_element_in_hwnd(
+        automation: &IUIAutomation,
+        hwnd: i64,
+        element_id: Option<usize>,
+        point: Option<(i32, i32)>,
+        max_depth: usize,
+        max_nodes: usize,
+    ) -> Result<Option<MatchedElement>, String> {
+        unsafe {
+            let root = automation
+                .ElementFromHandle(WinHwnd(hwnd as isize))
+                .map_err(|e| format!("UIAutomation ElementFromHandle({hwnd}) failed: {e}"))?;
+            let walker = automation
+                .ControlViewWalker()
+                .map_err(|e| format!("ControlViewWalker failed: {e}"))?;
+
+            let mut visited = 0usize;
+            let mut best_by_point: Option<(i64, usize, MatchedElement)> = None;
+            let mut exact_by_id: Option<MatchedElement> = None;
+
+            #[allow(clippy::too_many_arguments)]
+            fn visit(
+                walker: &IUIAutomationTreeWalker,
+                el: &IUIAutomationElement,
+                depth: usize,
+                max_depth: usize,
+                max_nodes: usize,
+                visited: &mut usize,
+                wanted_id: Option<usize>,
+                wanted_pt: Option<(i32, i32)>,
+                exact_by_id: &mut Option<MatchedElement>,
+                best_by_point: &mut Option<(i64, usize, MatchedElement)>,
+            ) {
+                if *visited >= max_nodes || depth > max_depth || exact_by_id.is_some() {
+                    return;
+                }
+                unsafe {
+                    let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                    let automation_id = el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
+                    let class_name = el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
+                    let control_type = el
+                        .CurrentLocalizedControlType()
+                        .map(|b| b.to_string())
+                        .unwrap_or_default();
+                    let rect = el.CurrentBoundingRectangle().unwrap_or_default();
+                    let is_enabled = el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false);
+                    let is_offscreen = el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+                    let width = rect.right - rect.left;
+                    let height = rect.bottom - rect.top;
+
+                    if !name.is_empty() || !automation_id.is_empty() || (width > 0 && height > 0 && depth <= 2) {
+                        let idx = *visited;
+                        *visited += 1;
+
+                        let make_node = || UiNode {
+                            index: idx,
+                            depth,
+                            control_type: control_type.clone(),
+                            name: name.chars().take(120).collect(),
+                            automation_id: automation_id.chars().take(80).collect(),
+                            class_name: class_name.chars().take(60).collect(),
+                            x: rect.left,
+                            y: rect.top,
+                            width,
+                            height,
+                            is_enabled,
+                            is_offscreen,
+                            patterns: probe_element_patterns(el),
+                        };
+
+                        if wanted_id == Some(idx) {
+                            *exact_by_id = Some(MatchedElement {
+                                element: el.clone(),
+                                node: make_node(),
+                            });
+                            return;
+                        }
+
+                        if let Some((px, py)) = wanted_pt
+                            && !is_offscreen
+                            && width > 0
+                            && height > 0
+                            && px >= rect.left
+                            && px <= rect.right
+                            && py >= rect.top
+                            && py <= rect.bottom
+                        {
+                            let area = (width as i64).saturating_mul(height as i64);
+                            let better = match best_by_point {
+                                None => true,
+                                Some((best_area, best_depth, _)) => {
+                                    area < *best_area || (area == *best_area && depth >= *best_depth)
+                                }
+                            };
+                            if better {
+                                *best_by_point = Some((
+                                    area,
+                                    depth,
+                                    MatchedElement {
+                                        element: el.clone(),
+                                        node: make_node(),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+
+                    if depth == max_depth || *visited >= max_nodes || exact_by_id.is_some() {
+                        return;
+                    }
+                    if let Ok(mut child) = walker.GetFirstChildElement(el) {
+                        loop {
+                            if *visited >= max_nodes || exact_by_id.is_some() {
+                                break;
+                            }
+                            visit(
+                                walker,
+                                &child,
+                                depth + 1,
+                                max_depth,
+                                max_nodes,
+                                visited,
+                                wanted_id,
+                                wanted_pt,
+                                exact_by_id,
+                                best_by_point,
+                            );
+                            match walker.GetNextSiblingElement(&child) {
+                                Ok(next) => child = next,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            }
+
+            visit(
+                &walker,
+                &root,
+                0,
+                max_depth,
+                max_nodes,
+                &mut visited,
+                element_id,
+                point,
+                &mut exact_by_id,
+                &mut best_by_point,
+            );
+            Ok(exact_by_id.or_else(|| best_by_point.map(|(_, _, m)| m)))
+        }
+    }
+
+    fn resolve_child_hwnd_at(parent: HWND, sx: i32, sy: i32) -> (HWND, i32, i32) {
+        unsafe {
+            let mut pt = POINT { x: sx, y: sy };
+            let mut current = parent;
+            // Walk down child windows using client coordinates so PostMessage
+            // reaches the exact child control without activating the window.
+            for _ in 0..8 {
+                let mut client_pt = pt;
+                if ScreenToClient(current, &mut client_pt) == 0 {
+                    break;
+                }
+                let child = ChildWindowFromPointEx(current, client_pt, CWP_SKIPINVISIBLE);
+                if child == 0 || child == current {
+                    return (current, client_pt.x, client_pt.y);
+                }
+                current = child;
+                pt = POINT { x: sx, y: sy };
+            }
+            let mut final_pt = POINT { x: sx, y: sy };
+            let _ = ScreenToClient(current, &mut final_pt);
+            (current, final_pt.x, final_pt.y)
+        }
+    }
+
+    fn pack_lparam(x: i32, y: i32) -> LPARAM {
+        (((y as u16) as isize) << 16) | ((x as u16) as isize)
+    }
+
+    /// Click using either `Background` (UIA Control Patterns + PostMessageW
+    /// fallback, zero focus steal / zero cursor movement) or `Foreground`
+    /// (`SendInput` + cursor yield + visual pointer ripple).
+    #[allow(clippy::too_many_arguments)]
+    pub fn click_with_mode(
+        hwnd: i64,
+        expected_process: &str,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        button: MouseButton,
+        double: bool,
+        element_id: Option<usize>,
+        mode: ComputerUseMode,
+    ) -> Result<ClickOutcome, String> {
+        if mode == ComputerUseMode::Foreground {
+            let (sx, sy) = click(hwnd, expected_process, x, y, coord_space, button, double)?;
+            return Ok(ClickOutcome {
+                screen_x: sx,
+                screen_y: sy,
+                execution_mode: ComputerUseMode::Foreground,
+                method: "send_input".into(),
+            });
+        }
+
+        check_desktop_interactive()?;
+        check_kill_switch()?;
+        let (target_hwnd, _proc, _title) = verify_window_process(hwnd, expected_process)?;
+        ensure_window_renderable_no_activate(target_hwnd);
+
+        let (mut sx, mut sy) = resolve_screen_point(target_hwnd, x, y, coord_space)?;
+
+        // Primary background path: UIA Control Patterns (left single-click).
+        if button == MouseButton::Left && !double {
+            let uia_method = with_uia(|automation| {
+                let Some(matched) = find_element_in_hwnd(automation, hwnd, element_id, Some((sx, sy)), 8, 220)? else {
+                    return Ok(None);
+                };
+                if element_id.is_some() && matched.node.width > 0 && matched.node.height > 0 {
+                    sx = matched.node.x + matched.node.width / 2;
+                    sy = matched.node.y + matched.node.height / 2;
+                }
+                let el = &matched.element;
+                unsafe {
+                    if let Ok(pat) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                        && pat.Invoke().is_ok()
+                    {
+                        return Ok(Some("uia_invoke".to_string()));
+                    }
+                    if let Ok(pat) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                        && pat.Toggle().is_ok()
+                    {
+                        return Ok(Some("uia_toggle".to_string()));
+                    }
+                    if let Ok(pat) =
+                        el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                        && pat.Select().is_ok()
+                    {
+                        return Ok(Some("uia_select".to_string()));
+                    }
+                    if let Ok(pat) =
+                        el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                    {
+                        let expanded = pat
+                            .CurrentExpandCollapseState()
+                            .map(|s| s == ExpandCollapseState_Expanded)
+                            .unwrap_or(false);
+                        let res = if expanded { pat.Collapse() } else { pat.Expand() };
+                        if res.is_ok() {
+                            return Ok(Some("uia_expand_collapse".to_string()));
+                        }
+                    }
+                    if let Ok(pat) =
+                        el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+                        && pat.DoDefaultAction().is_ok()
+                    {
+                        return Ok(Some("uia_legacy_default_action".to_string()));
+                    }
+                }
+                Ok(None)
+            })
+            .unwrap_or(None);
+
+            if let Some(method) = uia_method {
+                return Ok(ClickOutcome {
+                    screen_x: sx,
+                    screen_y: sy,
+                    execution_mode: ComputerUseMode::Background,
+                    method,
+                });
+            }
+        }
+
+        // Secondary background path: PostMessageW to child HWND in client coords
+        // without stealing focus or moving the user's cursor.
+        let (child_hwnd, cx, cy) = resolve_child_hwnd_at(target_hwnd, sx, sy);
+        let lparam = pack_lparam(cx, cy);
+        let (down_msg, up_msg, wparam) = match button {
+            MouseButton::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
+            MouseButton::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
+            MouseButton::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
+        };
+        unsafe {
+            let ok_down = PostMessageW(child_hwnd, down_msg, wparam, lparam) != 0;
+            let ok_up = PostMessageW(child_hwnd, up_msg, 0, lparam) != 0;
+            if double && button == MouseButton::Left {
+                let _ = PostMessageW(child_hwnd, WM_LBUTTONDBLCLK, MK_LBUTTON, lparam);
+                let _ = PostMessageW(child_hwnd, WM_LBUTTONUP, 0, lparam);
+            }
+            if !ok_down || !ok_up {
+                return Err(
+                    "Background click via UIA and PostMessageW was rejected by the target window (possibly elevated/UIPI); \
+                     switch execution_mode to `foreground` if foreground takeover is desired."
+                        .into(),
+                );
+            }
+        }
+        Ok(ClickOutcome {
+            screen_x: sx,
+            screen_y: sy,
+            execution_mode: ComputerUseMode::Background,
+            method: "post_message".into(),
+        })
+    }
+
+    /// Type text using either `Background` (UIA `ValuePattern::SetValue` /
+    /// `PostMessageW(WM_CHAR)`, zero clipboard touch and zero focus steal) or
+    /// `Foreground` (clipboard paste + foreground guard).
+    #[allow(clippy::too_many_arguments)]
+    pub fn type_text_with_mode(
+        hwnd: i64,
+        expected_process: &str,
+        text: &str,
+        submit_enter: bool,
+        restore_clipboard: bool,
+        element_id: Option<usize>,
+        mode: ComputerUseMode,
+    ) -> Result<TypeOutcome, String> {
+        let char_count = text.chars().count();
+        if mode == ComputerUseMode::Foreground {
+            type_text(hwnd, expected_process, text, submit_enter, restore_clipboard)?;
+            return Ok(TypeOutcome {
+                typed_chars: char_count,
+                submitted_enter: submit_enter,
+                execution_mode: ComputerUseMode::Foreground,
+                method: "clipboard_paste".into(),
+            });
+        }
+
+        check_desktop_interactive()?;
+        check_kill_switch()?;
+        let (target_hwnd, _proc, _title) = verify_window_process(hwnd, expected_process)?;
+        ensure_window_renderable_no_activate(target_hwnd);
+
+        let uia_result = with_uia(|automation| {
+            // If element_id was supplied, locate it directly; otherwise scan
+            // for an enabled editable element exposing `ValuePattern`.
+            let candidate = if let Some(id) = element_id {
+                find_element_in_hwnd(automation, hwnd, Some(id), None, 8, 220)?
+            } else {
+                find_first_value_element(automation, hwnd, 8, 220)?
+            };
+            let Some(matched) = candidate else {
+                return Ok(None);
+            };
+            unsafe {
+                let Ok(val) = matched
+                    .element
+                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                else {
+                    return Ok(None);
+                };
+                if val.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(false) {
+                    return Ok(None);
+                }
+                let bstr = BSTR::from(text);
+                val.SetValue(&bstr)
+                    .map_err(|e| format!("UIA ValuePattern::SetValue failed: {e}"))?;
+                if submit_enter {
+                    let native_hwnd = matched
+                        .element
+                        .CurrentNativeWindowHandle()
+                        .ok()
+                        .map(|h| h.0 as HWND)
+                        .filter(|&h| h != 0)
+                        .unwrap_or(target_hwnd);
+                    let _ = PostMessageW(native_hwnd, WM_KEYDOWN, VK_RETURN as WPARAM, 0);
+                    let _ = PostMessageW(native_hwnd, WM_KEYUP, VK_RETURN as WPARAM, 0);
+                }
+                Ok(Some("uia_value_pattern".to_string()))
+            }
+        })?;
+
+        if let Some(method) = uia_result {
+            return Ok(TypeOutcome {
+                typed_chars: char_count,
+                submitted_enter: submit_enter,
+                execution_mode: ComputerUseMode::Background,
+                method,
+            });
+        }
+
+        Err(
+            "Background text input failed: no writable UIA ValuePattern input control was found in the target window. \
+             Pass `element_id` from `computer_inspect_ui` or switch execution_mode to `foreground`."
+                .into(),
+        )
+    }
+
+    fn find_first_value_element(
+        automation: &IUIAutomation,
+        hwnd: i64,
+        max_depth: usize,
+        max_nodes: usize,
+    ) -> Result<Option<MatchedElement>, String> {
+        unsafe {
+            let root = automation
+                .ElementFromHandle(WinHwnd(hwnd as isize))
+                .map_err(|e| format!("UIAutomation ElementFromHandle({hwnd}) failed: {e}"))?;
+            let walker = automation
+                .ControlViewWalker()
+                .map_err(|e| format!("ControlViewWalker failed: {e}"))?;
+            let mut visited = 0usize;
+            let mut found = None;
+
+            fn scan(
+                walker: &IUIAutomationTreeWalker,
+                el: &IUIAutomationElement,
+                depth: usize,
+                max_depth: usize,
+                max_nodes: usize,
+                visited: &mut usize,
+                found: &mut Option<MatchedElement>,
+            ) {
+                if *visited >= max_nodes || depth > max_depth || found.is_some() {
+                    return;
+                }
+                *visited += 1;
+                unsafe {
+                    let is_enabled = el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false);
+                    let is_offscreen = el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+                    if is_enabled
+                        && !is_offscreen
+                        && let Ok(val) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                        && !val.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true)
+                    {
+                        let rect = el.CurrentBoundingRectangle().unwrap_or_default();
+                        *found = Some(MatchedElement {
+                            element: el.clone(),
+                            node: UiNode {
+                                index: *visited - 1,
+                                depth,
+                                control_type: el
+                                    .CurrentLocalizedControlType()
+                                    .map(|b| b.to_string())
+                                    .unwrap_or_default(),
+                                name: el.CurrentName().map(|b| b.to_string()).unwrap_or_default(),
+                                automation_id: el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default(),
+                                class_name: el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default(),
+                                x: rect.left,
+                                y: rect.top,
+                                width: rect.right - rect.left,
+                                height: rect.bottom - rect.top,
+                                is_enabled,
+                                is_offscreen,
+                                patterns: vec!["value".into()],
+                            },
+                        });
+                        return;
+                    }
+                    if depth == max_depth || *visited >= max_nodes || found.is_some() {
+                        return;
+                    }
+                    if let Ok(mut child) = walker.GetFirstChildElement(el) {
+                        loop {
+                            if *visited >= max_nodes || found.is_some() {
+                                break;
+                            }
+                            scan(walker, &child, depth + 1, max_depth, max_nodes, visited, found);
+                            match walker.GetNextSiblingElement(&child) {
+                                Ok(next) => child = next,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            }
+
+            scan(&walker, &root, 0, max_depth, max_nodes, &mut visited, &mut found);
+            Ok(found)
+        }
+    }
+
+    /// Scroll using either `Background` (UIA `ScrollPattern` + `PostMessageW(WM_MOUSEWHEEL)`)
+    /// or `Foreground` (`SendInput` + visual pointer feedback).
+    pub fn scroll_with_mode(
+        hwnd: i64,
+        expected_process: &str,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        delta_y: i32,
+        mode: ComputerUseMode,
+    ) -> Result<ScrollOutcome, String> {
+        if mode == ComputerUseMode::Foreground {
+            scroll(hwnd, expected_process, x, y, coord_space, delta_y)?;
+            return Ok(ScrollOutcome {
+                scrolled_notches: delta_y,
+                execution_mode: ComputerUseMode::Foreground,
+                method: "send_input".into(),
+            });
+        }
+
+        check_desktop_interactive()?;
+        check_kill_switch()?;
+        let (target_hwnd, _proc, _title) = verify_window_process(hwnd, expected_process)?;
+        ensure_window_renderable_no_activate(target_hwnd);
+        let (sx, sy) = resolve_screen_point(target_hwnd, x, y, coord_space)?;
+
+        let uia_scrolled = with_uia(|automation| {
+            let Some(matched) = find_element_in_hwnd(automation, hwnd, None, Some((sx, sy)), 8, 220)? else {
+                return Ok(false);
+            };
+            let walker = unsafe { automation.ControlViewWalker().ok() };
+            let mut cur = Some(matched.element);
+            while let Some(el) = cur {
+                unsafe {
+                    if let Ok(pat) = el.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) {
+                        let amount = if delta_y >= 4 {
+                            ScrollAmount_LargeDecrement
+                        } else if delta_y > 0 {
+                            ScrollAmount_SmallDecrement
+                        } else if delta_y <= -4 {
+                            ScrollAmount_LargeIncrement
+                        } else {
+                            ScrollAmount_SmallIncrement
+                        };
+                        if pat.Scroll(ScrollAmount_NoAmount, amount).is_ok() {
+                            return Ok(true);
+                        }
+                    }
+                    cur = walker.as_ref().and_then(|w| w.GetParentElement(&el).ok());
+                }
+            }
+            Ok(false)
+        })
+        .unwrap_or(false);
+
+        if uia_scrolled {
+            return Ok(ScrollOutcome {
+                scrolled_notches: delta_y,
+                execution_mode: ComputerUseMode::Background,
+                method: "uia_scroll".into(),
+            });
+        }
+
+        let (child_hwnd, _cx, _cy) = resolve_child_hwnd_at(target_hwnd, sx, sy);
+        let wheel_delta = ((delta_y.clamp(-20, 20) * 120) as i16 as u16) as WPARAM;
+        let wparam = wheel_delta << 16;
+        let lparam = pack_lparam(sx, sy);
+        unsafe {
+            if PostMessageW(child_hwnd, WM_MOUSEWHEEL, wparam, lparam) == 0 {
+                return Err(
+                    "Background scroll via UIA and PostMessageW failed; switch execution_mode to `foreground`.".into(),
+                );
+            }
+        }
+        Ok(ScrollOutcome {
+            scrolled_notches: delta_y,
+            execution_mode: ComputerUseMode::Background,
+            method: "post_message".into(),
+        })
+    }
+
+    /// Press key(s) using either `Background` (`PostMessageW` for single non-chord
+    /// navigation keys) or `Foreground` (`SendInput`).
+    pub fn press_keys_with_mode(
+        hwnd: i64,
+        expected_process: &str,
+        keys: &[String],
+        mode: ComputerUseMode,
+    ) -> Result<String, String> {
+        if mode == ComputerUseMode::Foreground {
+            press_keys(hwnd, expected_process, keys)?;
+            return Ok("send_input".into());
+        }
+        if keys.len() != 1 {
+            return Err(
+                "Multi-key chords cannot be injected safely in `background` mode without stealing focus; \
+                 use a UIA click or switch execution_mode to `foreground`."
+                    .into(),
+            );
+        }
+        check_desktop_interactive()?;
+        check_kill_switch()?;
+        let (target_hwnd, _proc, _title) = verify_window_process(hwnd, expected_process)?;
+        let vk = parse_vk(&keys[0])?;
+        if matches!(vk, VK_CONTROL | VK_SHIFT | VK_MENU) {
+            return Err("Bare modifier keys require `foreground` mode.".into());
+        }
+        unsafe {
+            let ok_down = PostMessageW(target_hwnd, WM_KEYDOWN, vk as WPARAM, 0) != 0;
+            let ok_up = PostMessageW(target_hwnd, WM_KEYUP, vk as WPARAM, 0) != 0;
+            if !ok_down || !ok_up {
+                return Err("Background PostMessageW key press was rejected by the target window.".into());
+            }
+        }
+        Ok("post_message".into())
+    }
+
+    /// Live OS-verified control probe for Auto-Review (`DenyAskScope::ComputerUse`).
+    ///
+    /// Queries `hwnd`'s UIA tree directly (so it works accurately even when the
+    /// window is occluded behind a fullscreen game or video player) and returns
+    /// the verified window identity plus the control under `(x, y)` or `element_id`.
+    pub fn inspect_target_for_review(
+        hwnd: i64,
+        expected_process: &str,
+        x: Option<i32>,
+        y: Option<i32>,
+        coord_space: CoordSpace,
+        element_id: Option<usize>,
+    ) -> serde_json::Value {
+        let (target_hwnd, actual_proc, title) = match verify_window_process(hwnd, expected_process) {
+            Ok(info) => info,
+            Err(reason) => {
+                return serde_json::json!({
+                    "status": "unavailable",
+                    "reason": reason,
+                });
+            }
+        };
+        let point = match (x, y) {
+            (Some(px), Some(py)) => resolve_screen_point(target_hwnd, px, py, coord_space).ok(),
+            _ => None,
+        };
+        let probed = with_uia(|automation| find_element_in_hwnd(automation, hwnd, element_id, point, 8, 220));
+        match probed {
+            Ok(Some(matched)) => serde_json::json!({
+                "status": "verified",
+                "window": {
+                    "hwnd": hwnd,
+                    "process_name": actual_proc,
+                    "title": title,
+                },
+                "target_element": {
+                    "index": matched.node.index,
+                    "name": matched.node.name,
+                    "control_type": matched.node.control_type,
+                    "automation_id": matched.node.automation_id,
+                    "class_name": matched.node.class_name,
+                    "patterns": matched.node.patterns,
+                }
+            }),
+            Ok(None) => serde_json::json!({
+                "status": "unmatched",
+                "window": {
+                    "hwnd": hwnd,
+                    "process_name": actual_proc,
+                    "title": title,
+                },
+                "reason": "no UIA control matched the target coordinates or element_id",
+            }),
+            Err(reason) => serde_json::json!({
+                "status": "unavailable",
+                "window": {
+                    "hwnd": hwnd,
+                    "process_name": actual_proc,
+                    "title": title,
+                },
+                "reason": reason,
+            }),
+        }
+    }
+
+    fn collect_lnk_files(dir: &Path, depth: usize, out: &mut Vec<InstalledApp>) {
+        if depth > 3 || out.len() >= 400 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if out.len() >= 400 {
+                break;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                collect_lnk_files(&path, depth + 1, out);
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                let lower = stem.to_ascii_lowercase();
+                if lower.contains("uninstall") || stem.contains("卸载") {
+                    continue;
+                }
+                out.push(InstalledApp {
+                    name: stem.to_string(),
+                    target_path: path.to_string_lossy().into_owned(),
+                });
+            }
+        }
+    }
+
+    /// Enumerate Start Menu shortcuts and well-known Windows built-in apps.
+    pub fn list_installed_apps(filter: Option<&str>) -> Vec<InstalledApp> {
+        let mut apps = vec![
+            InstalledApp {
+                name: "记事本 (Notepad)".into(),
+                target_path: "notepad.exe".into(),
+            },
+            InstalledApp {
+                name: "计算器 (Calculator)".into(),
+                target_path: "calc.exe".into(),
+            },
+            InstalledApp {
+                name: "文件资源管理器 (Explorer)".into(),
+                target_path: "explorer.exe".into(),
+            },
+            InstalledApp {
+                name: "Windows 设置 (Settings)".into(),
+                target_path: "ms-settings:".into(),
+            },
+        ];
+
+        for env_key in ["ProgramData", "APPDATA"] {
+            if let Ok(base) = std::env::var(env_key) {
+                let start_menu = PathBuf::from(base)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs");
+                collect_lnk_files(&start_menu, 0, &mut apps);
+            }
+        }
+
+        let needle = filter.map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
+        let mut seen = std::collections::HashSet::new();
+        apps.retain(|app| {
+            let key = app.name.to_lowercase();
+            if !seen.insert(key.clone()) {
+                return false;
+            }
+            match &needle {
+                Some(q) => key.contains(q) || app.target_path.to_lowercase().contains(q),
+                None => true,
+            }
+        });
+        apps
+    }
+
+    /// Launch an installed Windows application by display name or target path.
+    /// When `background` is true, requests `SW_SHOWNOACTIVATE` so it avoids
+    /// stealing foreground focus from a fullscreen game or video.
+    pub fn launch_app(query: &str, background: bool) -> Result<InstalledApp, String> {
+        check_desktop_interactive()?;
+        check_kill_switch()?;
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err("`app` query cannot be empty".into());
+        }
+        let q_lower = trimmed.to_lowercase();
+        let all = list_installed_apps(None);
+        let matched = all
+            .iter()
+            .find(|a| a.name.to_lowercase() == q_lower)
+            .or_else(|| all.iter().find(|a| a.name.to_lowercase().contains(&q_lower)))
+            .or_else(|| all.iter().find(|a| a.target_path.to_lowercase().contains(&q_lower)))
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "No Start Menu shortcut or built-in app matched `{trimmed}`. \
+                     Try calling `computer_list_windows` if the app is already open."
+                )
+            })?;
+
+        let verb: Vec<u16> = OsString::from("open").encode_wide().chain(std::iter::once(0)).collect();
+        let file: Vec<u16> = OsString::from(&matched.target_path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let show_cmd = if background { SW_SHOWNOACTIVATE } else { SW_SHOWNORMAL };
+        unsafe {
+            let hinst = ShellExecuteW(
+                0,
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                show_cmd,
+            );
+            if hinst <= 32 {
+                return Err(format!(
+                    "ShellExecuteW failed to launch `{}` (`{}`), code={hinst}",
+                    matched.name, matched.target_path
+                ));
+            }
+        }
+        Ok(matched)
+    }
 }
 
 #[cfg(target_os = "windows")]
 pub use win::{
-    assert_foreground_target, capture_window, check_desktop_interactive, check_kill_switch, click,
-    ensure_target_foreground, focus_window, inspect_ui_tree, list_windows, press_keys, scroll, type_text,
+    assert_foreground_target, capture_window, check_desktop_interactive, check_kill_switch, click, click_with_mode,
+    ensure_target_foreground, focus_window, foreground_window_info, inspect_target_for_review, inspect_ui_tree,
+    launch_app, list_installed_apps, list_windows, press_keys, press_keys_with_mode, scroll, scroll_with_mode,
+    type_text, type_text_with_mode,
 };
+
+#[cfg(not(target_os = "windows"))]
+pub fn foreground_window_info() -> Option<WindowInfo> {
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
+pub fn click_with_mode(
+    _hwnd: i64,
+    _expected_process: &str,
+    _x: i32,
+    _y: i32,
+    _coord_space: CoordSpace,
+    _button: MouseButton,
+    _double: bool,
+    _element_id: Option<usize>,
+    _mode: ComputerUseMode,
+) -> Result<ClickOutcome, String> {
+    Err("Computer Use is currently implemented on Windows only.".into())
+}
+
+#[cfg(not(target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
+pub fn type_text_with_mode(
+    _hwnd: i64,
+    _expected_process: &str,
+    _text: &str,
+    _submit_enter: bool,
+    _restore_clipboard: bool,
+    _element_id: Option<usize>,
+    _mode: ComputerUseMode,
+) -> Result<TypeOutcome, String> {
+    Err("Computer Use is currently implemented on Windows only.".into())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn scroll_with_mode(
+    _hwnd: i64,
+    _expected_process: &str,
+    _x: i32,
+    _y: i32,
+    _coord_space: CoordSpace,
+    _delta_y: i32,
+    _mode: ComputerUseMode,
+) -> Result<ScrollOutcome, String> {
+    Err("Computer Use is currently implemented on Windows only.".into())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn press_keys_with_mode(
+    _hwnd: i64,
+    _expected_process: &str,
+    _keys: &[String],
+    _mode: ComputerUseMode,
+) -> Result<String, String> {
+    Err("Computer Use is currently implemented on Windows only.".into())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn inspect_target_for_review(
+    _hwnd: i64,
+    _expected_process: &str,
+    _x: Option<i32>,
+    _y: Option<i32>,
+    _coord_space: CoordSpace,
+    _element_id: Option<usize>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "status": "unavailable",
+        "reason": "Computer Use is currently implemented on Windows only.",
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn list_installed_apps(_filter: Option<&str>) -> Vec<InstalledApp> {
+    Vec::new()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn launch_app(_query: &str, _background: bool) -> Result<InstalledApp, String> {
+    Err("Computer Use is currently implemented on Windows only.".into())
+}
 
 #[cfg(not(target_os = "windows"))]
 pub fn list_windows(_filter_process: Option<&str>) -> Result<Vec<WindowInfo>, String> {

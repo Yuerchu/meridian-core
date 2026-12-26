@@ -175,3 +175,217 @@ fn capture_thread(
         let _ = done.send(Ok(Captured { samples, sample_rate }));
     }
 }
+
+// ============================================================================
+// Live 16 kHz streaming capture for desktop Voice Assist (Silero VAD + ASR)
+// ============================================================================
+
+/// Target sample rate required by Silero VAD v5 and streaming Zipformer ASR.
+pub const STREAMING_SAMPLE_RATE: u32 = super::vad::VAD_SAMPLE_RATE;
+/// Frame size matching Silero VAD v5's 32 ms window at 16 kHz.
+pub const STREAMING_FRAME_SAMPLES: usize = super::vad::SILERO_WINDOW_SIZE;
+
+/// Stateful linear resampler converting arbitrary mono input sample rates
+/// (e.g. 48 kHz or 44.1 kHz WASAPI) to 16 kHz mono frames in real time.
+pub struct StreamingResampler {
+    src_rate: u32,
+    dst_rate: u32,
+    step: f64,
+    phase: f64,
+    prev_sample: Option<f32>,
+    out_buf: Vec<f32>,
+}
+
+impl StreamingResampler {
+    pub fn new(src_rate: u32, dst_rate: u32) -> Self {
+        let src = src_rate.max(1);
+        let dst = dst_rate.max(1);
+        Self {
+            src_rate: src,
+            dst_rate: dst,
+            step: src as f64 / dst as f64,
+            phase: 0.0,
+            prev_sample: None,
+            out_buf: Vec::with_capacity(STREAMING_FRAME_SAMPLES * 2),
+        }
+    }
+
+    /// Push mono input samples at `src_rate` and invoke `on_frame` for every
+    /// complete `frame_size`-sample chunk at `dst_rate`.
+    pub fn push_mono(&mut self, input: &[f32], frame_size: usize, mut on_frame: impl FnMut(&[f32])) {
+        if input.is_empty() {
+            return;
+        }
+        if self.src_rate == self.dst_rate {
+            self.out_buf.extend_from_slice(input);
+        } else {
+            // Build a continuous virtual index space where index -1 is `prev_sample`
+            // and 0..input.len() is `input`.
+            let len = input.len();
+            let first = self.prev_sample.unwrap_or(input[0]);
+            while self.phase < len as f64 {
+                let idx = self.phase.floor() as isize;
+                let frac = (self.phase - idx as f64) as f32;
+                let s0 = if idx < 0 { first } else { input[idx as usize] };
+                let s1 = if idx + 1 < len as isize {
+                    input[(idx + 1).max(0) as usize]
+                } else {
+                    input[len - 1]
+                };
+                self.out_buf.push(s0 + (s1 - s0) * frac);
+                self.phase += self.step;
+            }
+            self.phase -= len as f64;
+            self.prev_sample = Some(input[len - 1]);
+        }
+
+        let chunk = frame_size.max(1);
+        while self.out_buf.len() >= chunk {
+            let frame: Vec<f32> = self.out_buf.drain(..chunk).collect();
+            on_frame(&frame);
+        }
+    }
+}
+
+/// Live microphone capture session that streams 16 kHz mono 512-sample `f32`
+/// frames directly into a caller-supplied sink (e.g. `StreamingVoiceSession`).
+pub struct StreamingCaptureSession {
+    stop_tx: Option<mpsc::Sender<()>>,
+    running: Arc<AtomicBool>,
+}
+
+/// Callback invoked for each 16 kHz mono audio frame.
+pub type AudioFrameSink = Box<dyn FnMut(&[f32]) + Send + 'static>;
+
+impl StreamingCaptureSession {
+    /// Open the default input device and begin streaming 16 kHz mono 32 ms
+    /// frames into `on_frame`. Returns once the audio stream is confirmed active.
+    pub fn start(mut on_frame: AudioFrameSink) -> Result<Self, String> {
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let running = Arc::new(AtomicBool::new(true));
+        let running_thread = running.clone();
+
+        std::thread::Builder::new()
+            .name("voice-stream-capture".into())
+            .spawn(move || {
+                let setup = (|| {
+                    let host = cpal::default_host();
+                    let device = host.default_input_device().ok_or("No microphone found".to_string())?;
+                    let config = device
+                        .default_input_config()
+                        .map_err(|e| format!("Cannot read microphone config: {e}"))?;
+
+                    let sample_rate = config.sample_rate();
+                    let channels = (config.channels() as usize).max(1);
+                    let mut resampler = StreamingResampler::new(sample_rate, STREAMING_SAMPLE_RATE);
+                    let running_cb = running_thread.clone();
+
+                    let stream = device
+                        .build_input_stream(
+                            config.into(),
+                            move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                                if !running_cb.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                let mono: Vec<f32> = if channels == 1 {
+                                    data.to_vec()
+                                } else {
+                                    data.chunks_exact(channels)
+                                        .map(|frame| frame.iter().copied().sum::<f32>() / channels as f32)
+                                        .collect()
+                                };
+                                resampler.push_mono(&mono, STREAMING_FRAME_SAMPLES, |frame| {
+                                    on_frame(frame);
+                                });
+                            },
+                            |err| tracing::warn!("streaming voice capture error: {err}"),
+                            None,
+                        )
+                        .map_err(|e| format!("Cannot open microphone: {e}"))?;
+                    stream
+                        .play()
+                        .map_err(|e| format!("Cannot start streaming recording: {e}"))?;
+                    Ok::<_, String>(stream)
+                })();
+
+                let stream = match setup {
+                    Ok(s) => {
+                        let _ = ready_tx.send(Ok(()));
+                        s
+                    }
+                    Err(e) => {
+                        running_thread.store(false, Ordering::Relaxed);
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+
+                let _ = stop_rx.recv();
+                running_thread.store(false, Ordering::Relaxed);
+                drop(stream);
+            })
+            .map_err(|e| format!("Failed to spawn streaming capture thread: {e}"))?;
+
+        ready_rx
+            .recv()
+            .map_err(|_| "Streaming capture thread died before starting".to_string())??;
+
+        Ok(Self {
+            stop_tx: Some(stop_tx),
+            running,
+        })
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    pub fn stop(mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for StreamingCaptureSession {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resampler_48khz_to_16khz_decimates_accurately() {
+        let mut resampler = StreamingResampler::new(48_000, 16_000);
+        // 4800 samples at 48 kHz = 100 ms = 1600 samples at 16 kHz -> 3 full 512-sample frames.
+        let input: Vec<f32> = (0..4800).map(|i| (i as f32 / 4800.0).sin()).collect();
+        let mut frames = Vec::new();
+        resampler.push_mono(&input, STREAMING_FRAME_SAMPLES, |frame| {
+            frames.push(frame.to_vec());
+        });
+        assert_eq!(frames.len(), 3);
+        assert!(frames.iter().all(|f| f.len() == STREAMING_FRAME_SAMPLES));
+        // Sample 0 matches input[0], sample 1 matches input[3].
+        assert!((frames[0][0] - input[0]).abs() < 1e-5);
+        assert!((frames[0][1] - input[3]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn resampler_passthrough_at_16khz_preserves_exact_samples() {
+        let mut resampler = StreamingResampler::new(16_000, 16_000);
+        let input: Vec<f32> = (0..1024).map(|i| i as f32 * 0.001).collect();
+        let mut total = Vec::new();
+        resampler.push_mono(&input, STREAMING_FRAME_SAMPLES, |frame| {
+            total.extend_from_slice(frame);
+        });
+        assert_eq!(total, input);
+    }
+}
