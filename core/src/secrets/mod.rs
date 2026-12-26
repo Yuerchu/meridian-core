@@ -11,13 +11,17 @@ use anyhow::Result;
 use sha2::Digest;
 use sha2::Sha256;
 
+pub mod cli;
 pub(crate) mod envelope;
 mod local;
 pub(crate) mod private_fs;
+pub mod recovery;
 /// Also the last line of defence for the log file, which is why it is reachable
 /// outside this module (`logging::redact`).
 pub(crate) mod sanitizer;
+pub mod vault_state;
 
+pub use envelope::SecretKeyBytes;
 pub use local::LocalSecretsBackend;
 
 use crate::keyring::{DefaultKeyringStore, KeyringStore};
@@ -86,6 +90,23 @@ pub struct SecretListEntry {
     pub name: SecretName,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultSlotKdfKind {
+    KeyringHkdfSha256,
+    PassphraseScrypt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultSlotSummary {
+    pub id: String,
+    pub kdf_kind: VaultSlotKdfKind,
+}
+
+pub struct VaultDekOutcome {
+    pub dek: SecretKeyBytes,
+    pub created: bool,
+}
+
 #[async_trait::async_trait]
 pub trait SecretsBackend: Send + Sync {
     async fn set(&self, scope: &SecretScope, name: &SecretName, value: &str) -> Result<()>;
@@ -94,6 +115,22 @@ pub trait SecretsBackend: Send + Sync {
     /// No secrets-listing UI yet; ported store contract.
     #[allow(dead_code)]
     async fn list(&self, scope_filter: Option<&SecretScope>) -> Result<Vec<SecretListEntry>>;
+
+    async fn ensure_vault_dek(&self) -> Result<VaultDekOutcome> {
+        anyhow::bail!("this secrets backend does not manage a local encrypted vault DEK")
+    }
+
+    async fn read_vault_dek(&self) -> Result<Option<SecretKeyBytes>> {
+        anyhow::bail!("this secrets backend does not manage a local encrypted vault DEK")
+    }
+
+    async fn rebind_primary_slot_with_dek(&self, _dek: &SecretKeyBytes) -> Result<()> {
+        anyhow::bail!("this secrets backend does not support vault slot rebinding")
+    }
+
+    async fn list_vault_slots(&self) -> Result<Vec<VaultSlotSummary>> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Clone)]
@@ -135,6 +172,28 @@ impl SecretsManager {
     #[allow(dead_code)]
     pub async fn list(&self, scope_filter: Option<&SecretScope>) -> Result<Vec<SecretListEntry>> {
         self.backend.list(scope_filter).await
+    }
+
+    /// Ensure `local.vault` exists and return its 256-bit Master DEK.
+    pub async fn ensure_vault_dek(&self) -> Result<VaultDekOutcome> {
+        self.backend.ensure_vault_dek().await
+    }
+
+    /// Return the 256-bit Master DEK if `local.vault` (or legacy `local.age`)
+    /// exists on disk, or `None` if no vault has been initialized yet.
+    pub async fn read_vault_dek(&self) -> Result<Option<SecretKeyBytes>> {
+        self.backend.read_vault_dek().await
+    }
+
+    /// Re-bind the primary OS keyring / passphrase slot in `local.vault` using a
+    /// verified Master DEK (e.g., decoded from the user's Recovery Key).
+    pub async fn rebind_primary_slot_with_dek(&self, dek: &SecretKeyBytes) -> Result<()> {
+        self.backend.rebind_primary_slot_with_dek(dek).await
+    }
+
+    /// Read non-secret key slot metadata from `local.vault`.
+    pub async fn list_vault_slots(&self) -> Result<Vec<VaultSlotSummary>> {
+        self.backend.list_vault_slots().await
     }
 }
 

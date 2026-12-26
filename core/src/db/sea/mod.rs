@@ -6,6 +6,7 @@
 
 pub mod bridge;
 pub mod cap;
+pub mod cipher;
 /// Public for `examples/gen_baseline.rs`, which replays it; nothing outside this
 /// crate should otherwise need the legacy SQL.
 pub mod legacy;
@@ -56,13 +57,17 @@ const MAX_CONNECTIONS: u32 = 5;
 ///
 /// Statement logging is off: a slow-statement warning would carry the SQL into
 /// the log file, and what leaves the machine is lengths, not text.
-fn options(filename: impl AsRef<Path>) -> SqliteConnectOptions {
-    SqliteConnectOptions::new()
+fn options(filename: impl AsRef<Path>, key: Option<&cipher::DbKey>) -> SqliteConnectOptions {
+    let mut opts = SqliteConnectOptions::new()
         .filename(filename)
         .create_if_missing(true)
         .busy_timeout(Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)))
         .foreign_keys(true)
-        .disable_statement_logging()
+        .disable_statement_logging();
+    if let Some(key) = key {
+        opts = opts.pragma("key", key.pragma_key_value().as_str().to_owned());
+    }
+    opts
 }
 
 fn connection_error(error: sqlx::Error) -> DbErr {
@@ -82,7 +87,24 @@ fn connection_error(error: sqlx::Error) -> DbErr {
 /// lock `busy_timeout` does not wait for, should something outside ever switch
 /// the file while the pool happened to hold no connection at all.
 pub async fn open(path: &Path) -> Result<Db, DbErr> {
-    let setup = options(path)
+    open_with_key(path, None).await
+}
+
+/// Opens an encrypted SQLCipher database file as the SeaORM pool.
+pub async fn open_encrypted(path: &Path, key: &cipher::DbKey) -> Result<Db, DbErr> {
+    open_with_key(path, Some(key)).await
+}
+
+/// Flush and truncate the SQLite WAL on an open SeaORM connection.
+pub(super) async fn checkpoint_wal(conn: &sea_orm::DatabaseConnection) -> Result<(), DbErr> {
+    use sea_orm::ConnectionTrait;
+    conn.execute_unprepared("PRAGMA wal_checkpoint(TRUNCATE)").await?;
+    Ok(())
+}
+
+/// Opens the database file as the SeaORM pool, optionally keyed with SQLCipher.
+pub async fn open_with_key(path: &Path, key: Option<&cipher::DbKey>) -> Result<Db, DbErr> {
+    let setup = options(path, key)
         .journal_mode(SqliteJournalMode::Wal)
         .connect()
         .await
@@ -93,7 +115,7 @@ pub async fn open(path: &Path) -> Result<Db, DbErr> {
         .max_connections(MAX_CONNECTIONS)
         .min_connections(1)
         .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
-        .connect_with(options(path))
+        .connect_with(options(path, key))
         .await
         .map_err(connection_error)?;
     Ok(Db::new(SqlxSqliteConnector::from_sqlx_sqlite_pool(pool)))
@@ -134,7 +156,7 @@ pub async fn memory_connection() -> sea_orm::DatabaseConnection {
         .max_connections(1)
         .idle_timeout(None)
         .max_lifetime(None)
-        .connect_with(options(":memory:"))
+        .connect_with(options(":memory:", None))
         .await
         .expect("failed to open the in-memory test database");
     SqlxSqliteConnector::from_sqlx_sqlite_pool(pool)

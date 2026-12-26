@@ -134,10 +134,76 @@ pub async fn bootstrap_with_secrets(
     std::fs::create_dir_all(&skills_root).expect("failed to create skills dir");
 
     let db_path = data_dir.join("meridian.db");
+    // Default at-rest encryption (#57):
+    // - Recover any interrupted plaintext -> SQLCipher swap before touching the file.
+    // - Fresh install: ensure Master DEK exists in `local.vault` and create encrypted DB.
+    // - Existing plaintext install: safely migrate via `sqlcipher_export` + integrity/row
+    //   verification + atomic `.pre-encrypt.bak` swap, never mutating in place.
+    // - Existing encrypted install: unwrap Master DEK from `local.vault` and open keyed.
+    let recovery_action = db::sea::cipher::recover_interrupted_migration(&db_path)?;
+    let db_file_state = db::sea::cipher::inspect_db_file(&db_path)
+        .map_err(|error| format!("could not inspect the database file: {error}"))?;
+    let dek = match db_file_state {
+        db::sea::cipher::DbFileState::Encrypted => mgr
+            .read_vault_dek()
+            .await
+            .map_err(|error| {
+                format!(
+                    "could not unlock the encrypted database vault: {error}. \
+                     If the OS keystore was reset or this data directory moved from another machine, \
+                     run `meridian --vault repair-slots` (or `meridian-recover`) with your Recovery Key."
+                )
+            })?
+            .ok_or_else(|| {
+                "meridian.db is encrypted, but local.vault is missing. \
+                 Run `meridian --vault repair-slots` (or `meridian-recover`) with your Recovery Key to recover."
+                    .to_string()
+            })?,
+        db::sea::cipher::DbFileState::Missing | db::sea::cipher::DbFileState::Plaintext => {
+            let outcome = mgr.ensure_vault_dek().await.map_err(|error| {
+                format!(
+                    "could not initialize the encrypted database vault: {error}. \
+                     Meridian refuses to silently fall back to an unencrypted database."
+                )
+            })?;
+            outcome.dek
+        }
+    };
+    let db_key = db::sea::cipher::DbKey::from_master_dek(&dek)?;
+    if db_file_state == db::sea::cipher::DbFileState::Plaintext {
+        tracing::info!("migrating existing plaintext meridian.db to SQLCipher encryption");
+        match db::sea::cipher::migrate_plaintext_to_encrypted(&db_path, &db_key).await? {
+            db::sea::cipher::EncryptionMigrationOutcome::AlreadyEncrypted => {}
+            db::sea::cipher::EncryptionMigrationOutcome::Migrated(report) => {
+                tracing::info!(
+                    tables = report.tables_verified,
+                    rows = report.total_rows_verified,
+                    source_bytes = report.source_bytes,
+                    encrypted_bytes = report.encrypted_bytes,
+                    "migrated meridian.db to SQLCipher encryption"
+                );
+            }
+        }
+    }
+    if recovery_action == db::sea::cipher::MigrationRecoveryAction::KeptEncryptedWithStaleBackup {
+        let _ = db::sea::cipher::cleanup_stale_backup_if_verified(&db_path, &db_key).await?;
+    }
+
+    // Persist non-secret vault metadata (preserving prior Recovery Key backup timestamp if same DEK).
+    let fingerprint = crate::secrets::recovery::dek_fingerprint(&dek);
+    let existing_state = crate::secrets::vault_state::read_vault_state(&data_dir).ok().flatten();
+    let backed_up_at = existing_state
+        .filter(|s| s.dek_fingerprint == fingerprint)
+        .and_then(|s| s.recovery_key_backed_up_at);
+    let next_state = crate::secrets::vault_state::VaultStateMetadata::new_encrypted(fingerprint, backed_up_at);
+    if let Err(error) = crate::secrets::vault_state::write_vault_state(&data_dir, &next_state) {
+        tracing::warn!(error = %error, "could not persist vault-state.json");
+    }
+
     // The schema first, on a connection of its own: a database Diesel migrated
     // is bridged to the SeaORM baseline, a new one is built from it. Nothing
     // below opens the file before this has returned.
-    let ledger = db::sea::bridge::migrate_file(&db_path)
+    let ledger = db::sea::bridge::migrate_file_with_key(&db_path, Some(&db_key))
         .await
         .map_err(|error| format!("could not migrate the database: {error}"))?;
     if let db::sea::bridge::Ledger::Diesel { applied } = ledger {
@@ -147,9 +213,11 @@ pub async fn bootstrap_with_secrets(
         );
     }
     let plan_files = Arc::new(crate::plan_files::PlanFileStore::new(&data_dir));
-    let sea = db::sea::open(&db_path)
+    let sea = db::sea::open_with_key(&db_path, Some(&db_key))
         .await
         .map_err(|error| format!("could not open the database through SeaORM: {error}"))?;
+    drop(db_key);
+    drop(dek);
     sea.write(async |tx| db::sea::ops::notification::scrub_legacy_webhook_errors(tx).await)
         .await
         .map_err(|_| "could not scrub legacy webhook status".to_string())?;

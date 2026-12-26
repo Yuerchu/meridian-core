@@ -187,9 +187,8 @@ impl KeyType for KeyLen32 {
 
 /// Derive a 32-byte domain-separated subkey using HKDF-SHA256.
 ///
-/// Exposed so future subsystems (#57 SQLCipher database encryption) can derive
-/// domain-isolated keys from the same unwrapped vault DEK.
-#[allow(dead_code)]
+/// Used by #57 SQLCipher database encryption to derive domain-isolated keys
+/// from the unwrapped vault Master DEK.
 pub fn derive_domain_key(dek: &[u8; KEY_LEN], domain: &str) -> Result<Zeroizing<[u8; KEY_LEN]>> {
     ensure!(!domain.is_empty(), "HKDF domain label must not be empty");
     derive_hkdf_sha256(dek, b"", domain.as_bytes())
@@ -330,6 +329,32 @@ pub fn build_key_slot(
     })
 }
 
+/// Seal a fresh vault with a caller-provided 256-bit DEK and one initial slot.
+pub fn seal_new_vault_with_dek(
+    dek: &[u8; KEY_LEN],
+    plaintext: &[u8],
+    secret: &[u8],
+    kind: KeyMaterialKind,
+    kek_cache: &KekCache,
+) -> Result<VaultEnvelope> {
+    let slot_id = primary_slot_id_for_kind(kind);
+    let slot = build_key_slot(dek, slot_id, secret, kind, kek_cache)?;
+    reseal_payload(vec![slot], dek, plaintext)
+}
+
+/// Seal a fresh vault with a newly generated 256-bit DEK and one initial slot,
+/// returning both the envelope and the generated DEK.
+pub fn seal_new_vault_returning_dek(
+    plaintext: &[u8],
+    secret: &[u8],
+    kind: KeyMaterialKind,
+    kek_cache: &KekCache,
+) -> Result<(VaultEnvelope, SecretKeyBytes)> {
+    let dek = random_bytes::<KEY_LEN>()?;
+    let envelope = seal_new_vault_with_dek(&dek, plaintext, secret, kind, kek_cache)?;
+    Ok((envelope, dek))
+}
+
 /// Seal a fresh vault with a newly generated 256-bit DEK and one initial slot.
 pub fn seal_new_vault(
     plaintext: &[u8],
@@ -337,13 +362,42 @@ pub fn seal_new_vault(
     kind: KeyMaterialKind,
     kek_cache: &KekCache,
 ) -> Result<VaultEnvelope> {
-    let dek = random_bytes::<KEY_LEN>()?;
-    let slot_id = match kind {
+    seal_new_vault_returning_dek(plaintext, secret, kind, kek_cache).map(|(env, _)| env)
+}
+
+pub fn primary_slot_id_for_kind(kind: KeyMaterialKind) -> &'static str {
+    match kind {
         KeyMaterialKind::HighEntropyKeyring => DEFAULT_KEYRING_SLOT_ID,
         KeyMaterialKind::UserPassphrase => DEFAULT_PASSPHRASE_SLOT_ID,
-    };
-    let slot = build_key_slot(&dek, slot_id, secret, kind, kek_cache)?;
-    reseal_payload(vec![slot], &dek, plaintext)
+    }
+}
+
+/// Decrypt the vault payload directly using an already-known Master DEK
+/// (for example, decoded from the user's Recovery Key).
+pub fn open_vault_with_dek(envelope: &VaultEnvelope, dek: &[u8; KEY_LEN]) -> Result<Zeroizing<Vec<u8>>> {
+    ensure!(
+        envelope.version == VAULT_VERSION,
+        "unsupported secrets vault version {} (expected {VAULT_VERSION})",
+        envelope.version
+    );
+    ensure!(
+        envelope.cipher == VAULT_CIPHER_AES_256_GCM,
+        "unsupported secrets vault cipher `{}`",
+        envelope.cipher
+    );
+    let payload_salt = decode_fixed_b64::<SALT_LEN>(&envelope.payload_salt, "payload_salt")?;
+    let nonce = decode_fixed_b64::<NONCE_LEN>(&envelope.nonce, "nonce")?;
+    let ciphertext = BASE64_STANDARD
+        .decode(&envelope.ciphertext)
+        .context("invalid base64 in vault field `ciphertext`")?;
+    let payload_key = derive_hkdf_sha256(
+        &dek[..],
+        &payload_salt,
+        format!("meridian-vault-v{VAULT_VERSION}|payload|{}", envelope.cipher).as_bytes(),
+    )?;
+    let aad = payload_aad(envelope.version, &envelope.cipher, &envelope.payload_salt);
+    aead_open(&payload_key, &nonce, aad.as_bytes(), &ciphertext)
+        .context("failed to decrypt secrets vault payload with provided Master DEK")
 }
 
 /// Re-encrypt `plaintext` under a fresh per-write subkey derived from `dek`,

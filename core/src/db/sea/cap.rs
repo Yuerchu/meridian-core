@@ -243,6 +243,15 @@ impl Db {
         let out = ACTIVE_TX.scope(TxMode::Read, f(&tx)).await;
         settle(tx.0, out).await
     }
+    /// Flush the SQLite WAL (`PRAGMA wal_checkpoint(TRUNCATE)`) and close the
+    /// underlying connection pool across all clones. Used during safe locking,
+    /// shutdown, and encryption/rekey transitions.
+    pub async fn checkpoint_and_close(&self) -> Result<(), DbErr> {
+        if self.pool.inner.get_database_backend() == DbBackend::Sqlite {
+            let _ = super::checkpoint_wal(&self.pool.inner).await;
+        }
+        self.pool.inner.clone().close().await
+    }
 }
 
 impl WriteTx {

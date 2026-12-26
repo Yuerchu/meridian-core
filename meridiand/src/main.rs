@@ -412,6 +412,12 @@ mod tests {
             send_test(&services, id).await.unwrap_err(),
             "notification endpoint lookup failed: not_found"
         );
+        // Verify meridiand's database is encrypted at rest by default (#57).
+        services.db.checkpoint_and_close().await.unwrap();
+        assert_eq!(
+            meridian_core::db::sea::cipher::inspect_db_file(&dir.path().join("meridian.db")).unwrap(),
+            meridian_core::db::sea::cipher::DbFileState::Encrypted
+        );
     }
 
     #[test]

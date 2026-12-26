@@ -96,8 +96,8 @@ similar = "3"
 # OneBot WebSocket server (desktop only)
 axum = { version = "0.8", features = ["ws"] }
 percent-encoding = "2"
-# Database
-libsqlite3-sys = { version = "0.40", features = ["bundled"] }
+# Database (SQLCipher 4 with vendored static OpenSSL for at-rest encryption; #57)
+libsqlite3-sys = { version = "0.40", features = ["bundled-sqlcipher-vendored-openssl"] }
 # SeaORM, over sqlx. No
 # `with-bigdecimal`: on SQLite its reader goes through f64, and money is a
 # `Decimal` with its own TEXT mapping in `decimal.rs`.

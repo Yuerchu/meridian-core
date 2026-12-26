@@ -286,7 +286,7 @@ async fn migrate_file_leaves_a_wal_file_and_no_open_connection() {
 
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
-        .connect_with(super::options(&path))
+        .connect_with(super::options(&path, None))
         .await
         .unwrap();
     let conn = sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
@@ -314,7 +314,7 @@ async fn the_previous_release_finds_nothing_pending_on_a_bridged_database() {
 
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
-        .connect_with(super::options(&path))
+        .connect_with(super::options(&path, None))
         .await
         .unwrap();
     let conn = sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);

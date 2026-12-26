@@ -203,10 +203,16 @@ pub async fn migrate(conn: &DatabaseConnection) -> Result<Ledger, DbErr> {
 /// closed before this returns: foreign keys off for the migration run only,
 /// and WAL set on the file before any pool opens it.
 pub async fn migrate_file(path: &Path) -> Result<Ledger, DbErr> {
+    migrate_file_with_key(path, None).await
+}
+
+/// Migrates the database file at `path` on a connection of its own, optionally
+/// encrypted with SQLCipher.
+pub async fn migrate_file_with_key(path: &Path, key: Option<&super::cipher::DbKey>) -> Result<Ledger, DbErr> {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
-            super::options(path)
+            super::options(path, key)
                 .journal_mode(SqliteJournalMode::Wal)
                 .foreign_keys(false),
         )
@@ -237,7 +243,7 @@ pub async fn replay_as_diesel(conn: &DatabaseConnection, applied: usize) -> Resu
 pub async fn previous_release_file(path: &Path, applied: usize) -> Result<(), DbErr> {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
-        .connect_with(super::options(path).foreign_keys(false))
+        .connect_with(super::options(path, None).foreign_keys(false))
         .await
         .map_err(super::connection_error)?;
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
@@ -252,7 +258,7 @@ pub async fn previous_release_file_with(path: &Path, applied: usize, rows: &str)
     previous_release_file(path, applied).await?;
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
-        .connect_with(super::options(path))
+        .connect_with(super::options(path, None))
         .await
         .map_err(super::connection_error)?;
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);

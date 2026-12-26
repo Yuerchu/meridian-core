@@ -19,10 +19,16 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::envelope::{KekCache, KeySlot, SecretKeyBytes, VaultEnvelope, open_vault, reseal_payload, seal_new_vault};
+use super::envelope::{
+    KekCache, KeySlot, KeySlotKdf, SecretKeyBytes, VaultEnvelope, build_key_slot, open_vault, open_vault_with_dek,
+    primary_slot_id_for_kind, reseal_payload, seal_new_vault, seal_new_vault_returning_dek, seal_new_vault_with_dek,
+};
 use super::private_fs::{create_private_dir_all, write_private_atomically};
-use super::{SecretListEntry, SecretName, SecretScope, SecretsBackend, compute_keyring_account, keyring_service};
-use crate::keyring::KeyringStore;
+use super::{
+    SecretListEntry, SecretName, SecretScope, SecretsBackend, VaultDekOutcome, VaultSlotKdfKind, VaultSlotSummary,
+    compute_keyring_account, keyring_service,
+};
+use crate::keyring::{KeyMaterialKind, KeyringStore};
 
 const SECRETS_SCHEMA_VERSION: u8 = 1;
 const LOCAL_VAULT_FILENAME: &str = "local.vault";
@@ -290,6 +296,112 @@ impl LocalSecretsBackend {
         }
         Ok(entries)
     }
+
+    fn ensure_vault_dek_sync(&self) -> Result<VaultDekOutcome> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let loaded = self.load_vault_locked()?;
+        if let Some((_, dek)) = loaded.state {
+            return Ok(VaultDekOutcome { dek, created: false });
+        }
+
+        let dir = self.secrets_dir();
+        create_private_dir_all(&dir)?;
+        let empty = SecretsFile::new_empty();
+        let plaintext = Zeroizing::new(serde_json::to_vec(&empty).context("failed to serialize empty secrets file")?);
+        let passphrase = self.load_or_create_passphrase()?;
+        let (envelope, dek) = seal_new_vault_returning_dek(
+            &plaintext,
+            passphrase.as_bytes(),
+            self.keyring_store.key_material_kind(),
+            &self.kek_cache,
+        )?;
+        let encoded = serde_json::to_vec(&envelope).context("failed to serialize v2 secrets vault")?;
+        write_private_atomically(&self.vault_path(), &encoded)?;
+        Ok(VaultDekOutcome { dek, created: true })
+    }
+
+    fn read_vault_dek_sync(&self) -> Result<Option<SecretKeyBytes>> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let loaded = self.load_vault_locked()?;
+        Ok(loaded.state.map(|(_, dek)| dek))
+    }
+
+    fn rebind_primary_slot_with_dek_sync(&self, dek: &SecretKeyBytes) -> Result<()> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let vault_path = self.vault_path();
+        let kind = self.keyring_store.key_material_kind();
+        let primary_slot_id = primary_slot_id_for_kind(kind);
+
+        let credential = match kind {
+            KeyMaterialKind::HighEntropyKeyring => {
+                // Mint a fresh OS keyring secret and save it under the standard account.
+                let account = compute_keyring_account(&self.data_dir);
+                let generated = generate_passphrase()?;
+                self.keyring_store
+                    .save(keyring_service(), &account, &generated)
+                    .map_err(|err| anyhow::anyhow!(err.message()))
+                    .context("failed to persist new secrets key in OS keyring during recovery rebind")?;
+                generated
+            }
+            KeyMaterialKind::UserPassphrase => self.load_existing_passphrase()?,
+        };
+
+        let new_primary_slot = build_key_slot(dek, primary_slot_id, credential.as_bytes(), kind, &self.kek_cache)?;
+
+        let envelope = if vault_path.exists() {
+            let raw = fs::read(&vault_path)
+                .with_context(|| format!("failed to read secrets vault at {}", vault_path.display()))?;
+            let existing: VaultEnvelope = serde_json::from_slice(&raw)
+                .with_context(|| format!("failed to parse secrets vault at {}", vault_path.display()))?;
+            // Verify that the provided Master DEK actually decrypts the existing vault payload
+            // before mutating any slots on disk.
+            let plaintext = open_vault_with_dek(&existing, dek)?;
+            let mut slots: Vec<KeySlot> = existing
+                .slots
+                .into_iter()
+                .filter(|slot| slot.id != primary_slot_id)
+                .collect();
+            slots.insert(0, new_primary_slot);
+            reseal_payload(slots, dek, &plaintext)?
+        } else {
+            create_private_dir_all(&self.secrets_dir())?;
+            let empty = SecretsFile::new_empty();
+            let plaintext =
+                Zeroizing::new(serde_json::to_vec(&empty).context("failed to serialize empty secrets file")?);
+            seal_new_vault_with_dek(dek, &plaintext, credential.as_bytes(), kind, &self.kek_cache)?
+        };
+
+        let encoded = serde_json::to_vec(&envelope).context("failed to serialize rebound secrets vault")?;
+        write_private_atomically(&vault_path, &encoded)?;
+        info!(
+            slot_id = primary_slot_id,
+            "rebound primary vault key slot from Master DEK"
+        );
+        Ok(())
+    }
+
+    fn list_vault_slots_sync(&self) -> Result<Vec<VaultSlotSummary>> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let vault_path = self.vault_path();
+        if !vault_path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read(&vault_path)
+            .with_context(|| format!("failed to read secrets vault at {}", vault_path.display()))?;
+        let envelope: VaultEnvelope = serde_json::from_slice(&raw)
+            .with_context(|| format!("failed to parse secrets vault at {}", vault_path.display()))?;
+        Ok(envelope
+            .slots
+            .into_iter()
+            .map(|slot| VaultSlotSummary {
+                id: slot.id,
+                kdf_kind: match slot.kdf {
+                    KeySlotKdf::KeyringHkdfSha256 { .. } => VaultSlotKdfKind::KeyringHkdfSha256,
+                    KeySlotKdf::PassphraseScrypt { .. } => VaultSlotKdfKind::PassphraseScrypt,
+                },
+            })
+            .collect())
+    }
 }
 
 #[async_trait::async_trait]
@@ -328,6 +440,35 @@ impl SecretsBackend for LocalSecretsBackend {
         tokio::task::spawn_blocking(move || this.list_sync(scope_filter.as_ref()))
             .await
             .context("local secrets list task failed")?
+    }
+
+    async fn ensure_vault_dek(&self) -> Result<VaultDekOutcome> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.ensure_vault_dek_sync())
+            .await
+            .context("local secrets ensure_vault_dek task failed")?
+    }
+
+    async fn read_vault_dek(&self) -> Result<Option<SecretKeyBytes>> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.read_vault_dek_sync())
+            .await
+            .context("local secrets read_vault_dek task failed")?
+    }
+
+    async fn rebind_primary_slot_with_dek(&self, dek: &SecretKeyBytes) -> Result<()> {
+        let this = self.clone();
+        let dek = dek.clone();
+        tokio::task::spawn_blocking(move || this.rebind_primary_slot_with_dek_sync(&dek))
+            .await
+            .context("local secrets rebind_primary_slot_with_dek task failed")?
+    }
+
+    async fn list_vault_slots(&self) -> Result<Vec<VaultSlotSummary>> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.list_vault_slots_sync())
+            .await
+            .context("local secrets list_vault_slots task failed")?
     }
 }
 
