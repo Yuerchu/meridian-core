@@ -73,6 +73,11 @@ struct LoadedVault {
 pub struct LocalSecretsBackend {
     data_dir: PathBuf,
     keyring_store: Arc<dyn KeyringStore>,
+    /// Underlying OS keyring store used only when cleaning up a matching
+    /// `os-keyring` slot or restoring silent keyring unlock. Injected rather
+    /// than hardcoding `DefaultKeyringStore` so tests and isolated profiles
+    /// never mutate the host OS credential manager.
+    os_keyring: Arc<dyn KeyringStore>,
     /// Serializes read-modify-write operations and legacy `local.age` migration
     /// so concurrent writers cannot lose updates or double-migrate.
     io_lock: Arc<Mutex<()>>,
@@ -83,12 +88,39 @@ pub struct LocalSecretsBackend {
 
 impl LocalSecretsBackend {
     pub fn new(data_dir: PathBuf, keyring_store: Arc<dyn KeyringStore>) -> Self {
+        let os_keyring: Arc<dyn KeyringStore> =
+            if keyring_store.key_material_kind() == KeyMaterialKind::HighEntropyKeyring {
+                keyring_store.clone()
+            } else {
+                Arc::new(DefaultKeyringStore)
+            };
+        Self::new_with_os_keyring(data_dir, keyring_store, os_keyring)
+    }
+
+    pub fn new_with_os_keyring(
+        data_dir: PathBuf,
+        keyring_store: Arc<dyn KeyringStore>,
+        os_keyring: Arc<dyn KeyringStore>,
+    ) -> Self {
         Self {
             data_dir,
             keyring_store,
+            os_keyring,
             io_lock: Arc::new(Mutex::new(())),
             kek_cache: Arc::new(KekCache::new()),
         }
+    }
+
+    fn build_manager(
+        &self,
+        keyring_store: Arc<dyn KeyringStore>,
+        os_keyring: Arc<dyn KeyringStore>,
+    ) -> Arc<SecretsManager> {
+        Arc::new(SecretsManager::with_backend(Arc::new(Self::new_with_os_keyring(
+            self.data_dir.clone(),
+            keyring_store,
+            os_keyring,
+        ))))
     }
 
     fn secrets_dir(&self) -> PathBuf {
@@ -414,6 +446,7 @@ impl LocalSecretsBackend {
         let normalized = Zeroizing::new(normalized);
 
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let prior_envelope = read_existing_envelope(&self.vault_path())?;
         let loaded = self.load_vault_locked()?;
         let (existing_slots, dek) = loaded
             .state
@@ -438,17 +471,15 @@ impl LocalSecretsBackend {
         let encoded = serde_json::to_vec(&envelope).context("failed to serialize secrets vault")?;
         write_private_atomically(&self.vault_path(), &encoded)?;
 
-        // Best-effort remove the old silent OS keyring entry so another process
-        // cannot read it while Meridian is locked.
-        let account = compute_keyring_account(&self.data_dir);
-        if let Err(err) = os_keyring.delete(keyring_service(), &account) {
-            warn!(error = %err, "enabled passphrase lock, but could not delete prior OS keyring entry");
+        // Only delete the OS keyring entry if this exact vault actually had an
+        // `os-keyring` slot AND the currently stored keyring secret unlocks it.
+        // This guarantees a secondary data_dir or test profile can never delete
+        // another Meridian installation's shared OS keyring entry.
+        if let Some(ref prior) = prior_envelope {
+            delete_matching_os_keyring_entry(prior, os_keyring.as_ref(), &self.data_dir);
         }
         info!("enabled interactive PassphraseScrypt vault lock slot");
-        Ok(Arc::new(SecretsManager::new_with_keyring_store(
-            self.data_dir.clone(),
-            Arc::new(store),
-        )))
+        Ok(self.build_manager(Arc::new(store), os_keyring))
     }
 
     /// Verify `current_passphrase`, replace the `user-passphrase` slot with
@@ -499,10 +530,7 @@ impl LocalSecretsBackend {
         write_private_atomically(&vault_path, &encoded)?;
         info!("rotated interactive PassphraseScrypt vault lock slot");
 
-        Ok(Arc::new(SecretsManager::new_with_keyring_store(
-            self.data_dir.clone(),
-            Arc::new(new_store),
-        )))
+        Ok(self.build_manager(Arc::new(new_store), self.os_keyring.clone()))
     }
 
     /// Verify `current_passphrase`, re-bind a fresh high-entropy `os-keyring`
@@ -551,10 +579,7 @@ impl LocalSecretsBackend {
             let encoded = serde_json::to_vec(&envelope).context("failed to serialize secrets vault")?;
             write_private_atomically(&vault_path, &encoded)?;
             info!("disabled fallback passphrase lock while keeping platform biometric vault slot active");
-            return Ok(Arc::new(SecretsManager::new_with_keyring_store(
-                self.data_dir.clone(),
-                self.keyring_store.clone(),
-            )));
+            return Ok(self.build_manager(self.keyring_store.clone(), os_keyring));
         }
 
         let account = compute_keyring_account(&self.data_dir);
@@ -578,10 +603,7 @@ impl LocalSecretsBackend {
         write_private_atomically(&vault_path, &encoded)?;
         info!("disabled passphrase lock and restored OS keyring vault slot");
 
-        Ok(Arc::new(SecretsManager::new_with_keyring_store(
-            self.data_dir.clone(),
-            os_keyring,
-        )))
+        Ok(self.build_manager(os_keyring.clone(), os_keyring))
     }
 
     /// Enroll a platform biometric / hardware-backed key slot wrapping the
@@ -605,6 +627,7 @@ impl LocalSecretsBackend {
         );
 
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let prior_envelope = read_existing_envelope(&self.vault_path())?;
         let loaded = self.load_vault_locked()?;
         let (existing_slots, dek) = loaded
             .state
@@ -629,18 +652,14 @@ impl LocalSecretsBackend {
         let encoded = serde_json::to_vec(&envelope).context("failed to serialize secrets vault")?;
         write_private_atomically(&self.vault_path(), &encoded)?;
 
-        let account = compute_keyring_account(&self.data_dir);
-        if let Err(err) = os_keyring.delete(keyring_service(), &account) {
-            warn!(error = %err, "enabled biometric lock, but could not delete prior OS keyring entry");
+        if let Some(ref prior) = prior_envelope {
+            delete_matching_os_keyring_entry(prior, os_keyring.as_ref(), &self.data_dir);
         }
         info!(
             provider = provider.as_str(),
             "enabled platform biometric vault lock slot"
         );
-        Ok(Arc::new(SecretsManager::new_with_keyring_store(
-            self.data_dir.clone(),
-            Arc::new(store),
-        )))
+        Ok(self.build_manager(Arc::new(store), os_keyring))
     }
 
     /// Remove the `platform-biometric` slot and return its prior descriptor
@@ -686,10 +705,7 @@ impl LocalSecretsBackend {
         let plaintext = Zeroizing::new(serde_json::to_vec(&loaded.file).context("failed to serialize secrets file")?);
         if has_passphrase_slot {
             let next_mgr = if self.keyring_store.key_material_kind() == KeyMaterialKind::UserPassphrase {
-                Arc::new(SecretsManager::new_with_keyring_store(
-                    self.data_dir.clone(),
-                    self.keyring_store.clone(),
-                ))
+                self.build_manager(self.keyring_store.clone(), os_keyring)
             } else {
                 let passphrase = current_passphrase
                     .map(str::trim)
@@ -710,10 +726,7 @@ impl LocalSecretsBackend {
                     &verify_cache,
                 )
                 .context("current passphrase is incorrect")?;
-                Arc::new(SecretsManager::new_with_keyring_store(
-                    self.data_dir.clone(),
-                    Arc::new(store),
-                ))
+                self.build_manager(Arc::new(store), os_keyring)
             };
 
             let envelope = reseal_payload(remaining_slots, &dek, &plaintext)?;
@@ -745,13 +758,7 @@ impl LocalSecretsBackend {
         write_private_atomically(&self.vault_path(), &encoded)?;
         info!("disabled platform biometric lock and restored OS keyring vault slot");
 
-        Ok((
-            removed_descriptor,
-            Arc::new(SecretsManager::new_with_keyring_store(
-                self.data_dir.clone(),
-                os_keyring,
-            )),
-        ))
+        Ok((removed_descriptor, self.build_manager(os_keyring.clone(), os_keyring)))
     }
 }
 
@@ -1019,7 +1026,7 @@ impl SecretsBackend for LocalSecretsBackend {
     async fn enable_passphrase_lock(&self, new_passphrase: &str) -> Result<Arc<SecretsManager>> {
         let this = self.clone();
         let new_passphrase = Zeroizing::new(new_passphrase.to_owned());
-        let os_keyring: Arc<dyn KeyringStore> = Arc::new(DefaultKeyringStore);
+        let os_keyring = self.os_keyring.clone();
         tokio::task::spawn_blocking(move || this.enable_passphrase_lock_sync(&new_passphrase, os_keyring))
             .await
             .context("local secrets enable_passphrase_lock task failed")?
@@ -1037,7 +1044,7 @@ impl SecretsBackend for LocalSecretsBackend {
     async fn disable_passphrase_lock(&self, current_passphrase: &str) -> Result<Arc<SecretsManager>> {
         let this = self.clone();
         let current_passphrase = Zeroizing::new(current_passphrase.to_owned());
-        let os_keyring: Arc<dyn KeyringStore> = Arc::new(DefaultKeyringStore);
+        let os_keyring = self.os_keyring.clone();
         tokio::task::spawn_blocking(move || this.disable_passphrase_lock_sync(&current_passphrase, os_keyring))
             .await
             .context("local secrets disable_passphrase_lock task failed")?
@@ -1051,7 +1058,7 @@ impl SecretsBackend for LocalSecretsBackend {
         unwrapped_kek_secret: Zeroizing<[u8; 32]>,
     ) -> Result<Arc<SecretsManager>> {
         let this = self.clone();
-        let os_keyring: Arc<dyn KeyringStore> = Arc::new(DefaultKeyringStore);
+        let os_keyring = self.os_keyring.clone();
         tokio::task::spawn_blocking(move || {
             this.enable_biometric_lock_sync(provider, key_id, wrapped_kek, unwrapped_kek_secret, os_keyring)
         })
@@ -1065,12 +1072,62 @@ impl SecretsBackend for LocalSecretsBackend {
     ) -> Result<(Option<PlatformBiometricSlotDescriptor>, Arc<SecretsManager>)> {
         let this = self.clone();
         let current_passphrase = current_passphrase.map(|s| Zeroizing::new(s.to_owned()));
-        let os_keyring: Arc<dyn KeyringStore> = Arc::new(DefaultKeyringStore);
+        let os_keyring = self.os_keyring.clone();
         tokio::task::spawn_blocking(move || {
             this.disable_biometric_lock_sync(current_passphrase.as_deref().map(String::as_str), os_keyring)
         })
         .await
         .context("local secrets disable_biometric_lock task failed")?
+    }
+}
+
+fn read_existing_envelope(vault_path: &std::path::Path) -> Result<Option<VaultEnvelope>> {
+    if !vault_path.exists() {
+        return Ok(None);
+    }
+    let raw =
+        fs::read(vault_path).with_context(|| format!("failed to read secrets vault at {}", vault_path.display()))?;
+    let env: VaultEnvelope = serde_json::from_slice(&raw)
+        .with_context(|| format!("failed to parse secrets vault at {}", vault_path.display()))?;
+    Ok(Some(env))
+}
+
+/// Delete the shared OS keyring entry (`secrets|meridian`) ONLY if `prior`
+/// actually contained an `os-keyring` slot AND the currently stored OS keyring
+/// secret unlocks `prior`.
+fn delete_matching_os_keyring_entry(prior: &VaultEnvelope, os_keyring: &dyn KeyringStore, data_dir: &std::path::Path) {
+    let had_keyring_slot = prior
+        .slots
+        .iter()
+        .any(|s| matches!(s.kdf, KeySlotKdf::KeyringHkdfSha256 { .. }));
+    if !had_keyring_slot {
+        return;
+    }
+    let account = compute_keyring_account(data_dir);
+    let candidate = match os_keyring.load(keyring_service(), &account) {
+        Ok(Some(secret)) => Zeroizing::new(secret),
+        Ok(None) => return,
+        Err(err) => {
+            warn!(error = %err, "could not verify prior OS keyring entry before cleanup; leaving keyring untouched");
+            return;
+        }
+    };
+    let verify_cache = KekCache::new();
+    if open_vault(
+        prior,
+        candidate.as_bytes(),
+        KeyMaterialKind::HighEntropyKeyring,
+        &verify_cache,
+    )
+    .is_err()
+    {
+        warn!(
+            "OS keyring entry does not match this vault's removed os-keyring slot; leaving OS keyring untouched to protect other profiles"
+        );
+        return;
+    }
+    if let Err(err) = os_keyring.delete(keyring_service(), &account) {
+        warn!(error = %err, "enabled interactive vault lock, but could not delete matching OS keyring entry");
     }
 }
 
@@ -1629,6 +1686,43 @@ mod tests {
         assert_eq!(
             pp_only_mgr.get(&scope, &name).await.unwrap().as_deref(),
             Some("sk-phase4-tpm")
+        );
+    }
+
+    #[tokio::test]
+    async fn default_keyring_is_blocked_in_tests_and_mismatched_keyring_entry_is_never_deleted() {
+        // 1. DefaultKeyringStore must refuse all operations in unit tests so tests
+        //    can never mutate the developer's host OS credential manager.
+        let default_store = DefaultKeyringStore;
+        assert!(default_store.load("meridian", "secrets|meridian").is_err());
+        assert!(default_store.save("meridian", "secrets|meridian", "x").is_err());
+        assert!(default_store.delete("meridian", "secrets|meridian").is_err());
+
+        // 2. If another profile's credential occupies the shared OS keyring slot,
+        //    enabling passphrase or biometric lock on a different vault must NOT delete it.
+        let shared_os_keyring = Arc::new(MockKeyringStore::new());
+        let dir_a = tempfile::tempdir().unwrap();
+        let backend_a = LocalSecretsBackend::new(dir_a.path().to_path_buf(), shared_os_keyring.clone());
+        let scope = SecretScope::Global;
+        let name = SecretName::new("PROFILE_KEY").unwrap();
+        backend_a.set(&scope, &name, "profile-a-secret").await.unwrap();
+
+        // Profile B has its own local.vault originally bound to a different keyring secret,
+        // while `shared_os_keyring` holds Profile A's credential.
+        let dir_b = tempfile::tempdir().unwrap();
+        let keyring_b = Arc::new(MockKeyringStore::new());
+        let backend_b = LocalSecretsBackend::new_with_os_keyring(
+            dir_b.path().to_path_buf(),
+            keyring_b.clone(),
+            shared_os_keyring.clone(),
+        );
+        backend_b.set(&scope, &name, "profile-b-secret").await.unwrap();
+
+        // Enable passphrase lock on Profile B -> must NOT delete Profile A's entry in shared_os_keyring!
+        let _pp_b = backend_b.enable_passphrase_lock("profile-b-pass").await.unwrap();
+        assert_eq!(
+            backend_a.get(&scope, &name).await.unwrap().as_deref(),
+            Some("profile-a-secret")
         );
     }
 }
