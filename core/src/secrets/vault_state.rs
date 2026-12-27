@@ -14,7 +14,8 @@ use super::private_fs::write_private_atomically;
 
 pub const VAULT_STATE_FILENAME: &str = "vault-state.json";
 pub const VAULT_STATE_VERSION_V1: u8 = 1;
-pub const VAULT_STATE_VERSION: u8 = 2;
+pub const VAULT_STATE_VERSION_V2: u8 = 2;
+pub const VAULT_STATE_VERSION: u8 = 3;
 pub const VAULT_DB_FORMAT_SQLCIPHER4_RAWKEY_V1: &str = "sqlcipher4-rawkey-v1";
 
 /// Non-secret interactive lock & auto-lock policy stored alongside vault state.
@@ -23,7 +24,11 @@ pub const VAULT_DB_FORMAT_SQLCIPHER4_RAWKEY_V1: &str = "sqlcipher4-rawkey-v1";
 pub struct VaultLockPolicy {
     /// Whether the user has enabled a local `PassphraseScrypt` lock slot.
     pub passphrase_enabled: bool,
-    /// Require unlocking with the passphrase on cold start.
+    /// Whether the user has enabled a platform biometric/hardware lock slot
+    /// (Windows TPM 2.0 + Hello, Windows DPAPI + Hello fallback, Android
+    /// Keystore BiometricPrompt, or macOS Touch ID).
+    pub biometric_enabled: bool,
+    /// Require unlocking interactively on cold start.
     pub lock_on_startup: bool,
     /// Auto-lock after this many minutes of OS inactivity (`None` = disabled).
     pub idle_lock_minutes: Option<u32>,
@@ -38,6 +43,7 @@ impl Default for VaultLockPolicy {
     fn default() -> Self {
         Self {
             passphrase_enabled: false,
+            biometric_enabled: false,
             lock_on_startup: false,
             idle_lock_minutes: None,
             lock_on_suspend_or_screen_lock: false,
@@ -77,6 +83,27 @@ struct VaultStateMetadataV1 {
     format: String,
     dek_fingerprint: String,
     recovery_key_backed_up_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VaultLockPolicyV2 {
+    passphrase_enabled: bool,
+    lock_on_startup: bool,
+    idle_lock_minutes: Option<u32>,
+    lock_on_suspend_or_screen_lock: bool,
+    defer_idle_lock_during_active_turn: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VaultStateMetadataV2 {
+    version: u8,
+    db_encrypted: bool,
+    format: String,
+    dek_fingerprint: String,
+    recovery_key_backed_up_at: Option<i64>,
+    lock_policy: VaultLockPolicyV2,
 }
 
 impl VaultStateMetadata {
@@ -137,10 +164,33 @@ pub fn read_vault_state(data_dir: &Path) -> Result<Option<VaultStateMetadata>> {
                 lock_policy: VaultLockPolicy::default(),
             }
         }
+        VAULT_STATE_VERSION_V2 => {
+            let v2: VaultStateMetadataV2 = serde_json::from_slice(&raw)
+                .with_context(|| format!("invalid v2 vault state at {}", path.display()))?;
+            ensure!(
+                v2.version == VAULT_STATE_VERSION_V2,
+                "mismatched v2 vault state version"
+            );
+            VaultStateMetadata {
+                version: VAULT_STATE_VERSION,
+                db_encrypted: v2.db_encrypted,
+                format: v2.format,
+                dek_fingerprint: v2.dek_fingerprint,
+                recovery_key_backed_up_at: v2.recovery_key_backed_up_at,
+                lock_policy: VaultLockPolicy {
+                    passphrase_enabled: v2.lock_policy.passphrase_enabled,
+                    biometric_enabled: false,
+                    lock_on_startup: v2.lock_policy.lock_on_startup,
+                    idle_lock_minutes: v2.lock_policy.idle_lock_minutes,
+                    lock_on_suspend_or_screen_lock: v2.lock_policy.lock_on_suspend_or_screen_lock,
+                    defer_idle_lock_during_active_turn: v2.lock_policy.defer_idle_lock_during_active_turn,
+                },
+            }
+        }
         VAULT_STATE_VERSION => serde_json::from_slice::<VaultStateMetadata>(&raw)
-            .with_context(|| format!("invalid v2 vault state at {}", path.display()))?,
+            .with_context(|| format!("invalid v3 vault state at {}", path.display()))?,
         other => anyhow::bail!(
-            "unsupported vault state version {other} (expected {VAULT_STATE_VERSION_V1} or {VAULT_STATE_VERSION})"
+            "unsupported vault state version {other} (expected {VAULT_STATE_VERSION_V1}, {VAULT_STATE_VERSION_V2}, or {VAULT_STATE_VERSION})"
         ),
     };
 
@@ -220,9 +270,22 @@ mod tests {
         assert_eq!(upgraded.recovery_key_backed_up_at, Some(99));
         assert_eq!(upgraded.lock_policy, VaultLockPolicy::default());
 
+        // v2 file upgrades cleanly to v3 with biometric_enabled = false.
+        fs::write(
+            vault_state_path(dir.path()),
+            r#"{"version":2,"db_encrypted":true,"format":"sqlcipher4-rawkey-v1","dek_fingerprint":"AAAA-BBBB","recovery_key_backed_up_at":99,"lock_policy":{"passphrase_enabled":true,"lock_on_startup":true,"idle_lock_minutes":10,"lock_on_suspend_or_screen_lock":true,"defer_idle_lock_during_active_turn":false}}"#,
+        )
+        .unwrap();
+        let upgraded_v2 = read_vault_state(dir.path()).unwrap().unwrap();
+        assert_eq!(upgraded_v2.version, VAULT_STATE_VERSION);
+        assert!(upgraded_v2.lock_policy.passphrase_enabled);
+        assert!(!upgraded_v2.lock_policy.biometric_enabled);
+        assert_eq!(upgraded_v2.lock_policy.idle_lock_minutes, Some(10));
+
         // Policy updates persist cleanly.
         let policy = VaultLockPolicy {
             passphrase_enabled: true,
+            biometric_enabled: true,
             lock_on_startup: true,
             idle_lock_minutes: Some(15),
             lock_on_suspend_or_screen_lock: true,

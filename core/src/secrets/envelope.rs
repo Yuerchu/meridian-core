@@ -35,6 +35,40 @@ pub const VAULT_CIPHER_AES_256_GCM: &str = "aes-256-gcm";
 pub const DEFAULT_KEYRING_SLOT_ID: &str = "os-keyring";
 pub const DEFAULT_PASSPHRASE_SLOT_ID: &str = "supplied-passphrase";
 pub const USER_PASSPHRASE_SLOT_ID: &str = "user-passphrase";
+pub const PLATFORM_BIOMETRIC_SLOT_ID: &str = "platform-biometric";
+
+/// Platform hardware / biometric provider backing a [`KeySlotKdf::PlatformBiometric`] slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformBiometricProvider {
+    WindowsTpmHello,
+    WindowsDpapiHello,
+    AndroidBiometricKeystore,
+    MacosTouchIdKeychain,
+}
+
+impl PlatformBiometricProvider {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WindowsTpmHello => "windows_tpm_hello",
+            Self::WindowsDpapiHello => "windows_dpapi_hello",
+            Self::AndroidBiometricKeystore => "android_biometric_keystore",
+            Self::MacosTouchIdKeychain => "macos_touch_id_keychain",
+        }
+    }
+}
+
+/// Non-secret metadata for an enrolled [`KeySlotKdf::PlatformBiometric`] slot,
+/// read from `local.vault` while locked so the platform module can prompt the
+/// user and unwrap `wrapped_kek` inside hardware (TPM 2.0 / Android Keystore /
+/// Secure Enclave) or DPAPI fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformBiometricSlotDescriptor {
+    pub id: String,
+    pub provider: PlatformBiometricProvider,
+    pub key_id: String,
+    pub wrapped_kek: String,
+}
 
 const KEY_LEN: usize = 32;
 const SALT_LEN: usize = 32;
@@ -85,8 +119,21 @@ pub struct KeySlot {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum KeySlotKdf {
-    KeyringHkdfSha256 { salt: String },
-    PassphraseScrypt { salt: String, log_n: u8, r: u32, p: u32 },
+    KeyringHkdfSha256 {
+        salt: String,
+    },
+    PassphraseScrypt {
+        salt: String,
+        log_n: u8,
+        r: u32,
+        p: u32,
+    },
+    PlatformBiometric {
+        provider: PlatformBiometricProvider,
+        salt: String,
+        key_id: String,
+        wrapped_kek: String,
+    },
 }
 
 impl KeySlotKdf {
@@ -94,6 +141,7 @@ impl KeySlotKdf {
         match self {
             Self::KeyringHkdfSha256 { .. } => "keyring_hkdf_sha256",
             Self::PassphraseScrypt { .. } => "passphrase_scrypt",
+            Self::PlatformBiometric { .. } => "platform_biometric",
         }
     }
 
@@ -102,6 +150,7 @@ impl KeySlotKdf {
             (self, kind),
             (Self::KeyringHkdfSha256 { .. }, KeyMaterialKind::HighEntropyKeyring)
                 | (Self::PassphraseScrypt { .. }, KeyMaterialKind::UserPassphrase)
+                | (Self::PlatformBiometric { .. }, KeyMaterialKind::PlatformBiometricSecret)
         )
     }
 
@@ -111,6 +160,12 @@ impl KeySlotKdf {
             Self::PassphraseScrypt { salt, log_n, r, p } => {
                 format!("passphrase_scrypt|{salt}|{log_n}|{r}|{p}")
             }
+            Self::PlatformBiometric {
+                provider,
+                salt,
+                key_id,
+                wrapped_kek,
+            } => format!("platform_biometric|{}|{key_id}|{salt}|{wrapped_kek}", provider.as_str()),
         }
     }
 }
@@ -303,6 +358,16 @@ fn derive_slot_kek(
             let salt_bytes = decode_fixed_b64::<SALT_LEN>(salt, "slot.kdf.salt")?;
             kek_cache.get_or_derive_scrypt(secret, &salt_bytes, *log_n, *r, *p)
         }
+        KeySlotKdf::PlatformBiometric {
+            provider, salt, key_id, ..
+        } => {
+            let salt_bytes = decode_fixed_b64::<SALT_LEN>(salt, "slot.kdf.salt")?;
+            let info = format!(
+                "meridian-vault-v{VAULT_VERSION}|slot|{slot_id}|platform_biometric|{}|{key_id}",
+                provider.as_str()
+            );
+            derive_hkdf_sha256(secret, &salt_bytes, info.as_bytes())
+        }
     }
 }
 
@@ -324,6 +389,9 @@ pub fn build_key_slot(
             r: DEFAULT_SCRYPT_R,
             p: DEFAULT_SCRYPT_P,
         },
+        KeyMaterialKind::PlatformBiometricSecret => {
+            bail!("use build_platform_biometric_slot to construct a PlatformBiometric slot")
+        }
     };
     let kek = derive_slot_kek(slot_id, &kdf, secret, kek_cache)?;
     let nonce = random_bytes::<NONCE_LEN>()?;
@@ -334,6 +402,60 @@ pub fn build_key_slot(
         kdf,
         nonce: BASE64_STANDARD.encode(&nonce[..]),
         wrapped_dek: BASE64_STANDARD.encode(wrapped),
+    })
+}
+
+/// Build an authenticated `PlatformBiometric` key slot wrapping `dek` under a
+/// hardware/platform-protected 256-bit slot KEK secret.
+pub fn build_platform_biometric_slot(
+    dek: &[u8; KEY_LEN],
+    slot_id: &str,
+    provider: PlatformBiometricProvider,
+    key_id: String,
+    wrapped_kek: String,
+    unwrapped_kek_secret_b64: &[u8],
+) -> Result<KeySlot> {
+    ensure!(!slot_id.trim().is_empty(), "key slot id must not be empty");
+    ensure!(!key_id.trim().is_empty(), "biometric key_id must not be empty");
+    ensure!(
+        !wrapped_kek.trim().is_empty(),
+        "biometric wrapped_kek must not be empty"
+    );
+    let salt = random_bytes::<SALT_LEN>()?;
+    let kdf = KeySlotKdf::PlatformBiometric {
+        provider,
+        salt: BASE64_STANDARD.encode(&salt[..]),
+        key_id,
+        wrapped_kek,
+    };
+    let cache = KekCache::new();
+    let kek = derive_slot_kek(slot_id, &kdf, unwrapped_kek_secret_b64, &cache)?;
+    let nonce = random_bytes::<NONCE_LEN>()?;
+    let aad = slot_aad(slot_id, &kdf);
+    let wrapped = aead_seal(&kek, &nonce, aad.as_bytes(), dek)?;
+    Ok(KeySlot {
+        id: slot_id.to_owned(),
+        kdf,
+        nonce: BASE64_STANDARD.encode(&nonce[..]),
+        wrapped_dek: BASE64_STANDARD.encode(wrapped),
+    })
+}
+
+/// Extract non-secret platform biometric metadata from an envelope, if enrolled.
+pub fn find_platform_biometric_slot(envelope: &VaultEnvelope) -> Option<PlatformBiometricSlotDescriptor> {
+    envelope.slots.iter().find_map(|slot| match &slot.kdf {
+        KeySlotKdf::PlatformBiometric {
+            provider,
+            key_id,
+            wrapped_kek,
+            ..
+        } => Some(PlatformBiometricSlotDescriptor {
+            id: slot.id.clone(),
+            provider: *provider,
+            key_id: key_id.clone(),
+            wrapped_kek: wrapped_kek.clone(),
+        }),
+        _ => None,
     })
 }
 
@@ -377,6 +499,7 @@ pub fn primary_slot_id_for_kind(kind: KeyMaterialKind) -> &'static str {
     match kind {
         KeyMaterialKind::HighEntropyKeyring => DEFAULT_KEYRING_SLOT_ID,
         KeyMaterialKind::UserPassphrase => DEFAULT_PASSPHRASE_SLOT_ID,
+        KeyMaterialKind::PlatformBiometricSecret => PLATFORM_BIOMETRIC_SLOT_ID,
     }
 }
 

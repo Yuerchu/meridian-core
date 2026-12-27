@@ -1,6 +1,7 @@
 // Ported from codex-rs/keyring-store (Apache-2.0, OpenAI)
 // NOTICE: This file contains code derived from the OpenAI Codex project.
 
+#[cfg(not(test))]
 use keyring::Entry;
 use keyring::Error as KeyringError;
 use std::error::Error;
@@ -60,6 +61,7 @@ impl Error for CredentialStoreError {}
 pub enum KeyMaterialKind {
     HighEntropyKeyring,
     UserPassphrase,
+    PlatformBiometricSecret,
 }
 
 pub trait KeyringStore: Debug + Send + Sync {
@@ -80,57 +82,87 @@ pub struct DefaultKeyringStore;
 
 impl KeyringStore for DefaultKeyringStore {
     fn load(&self, service: &str, account: &str) -> Result<Option<String>, CredentialStoreError> {
-        trace!("keyring.load start, service={service}, account={account}");
-        let entry = Entry::new(service, account).map_err(CredentialStoreError::new)?;
-        match entry.get_password() {
-            Ok(password) => {
-                trace!("keyring.load success, service={service}, account={account}");
-                Ok(Some(password))
-            }
-            Err(keyring::Error::NoEntry) => {
-                trace!("keyring.load no entry, service={service}, account={account}");
-                Ok(None)
-            }
-            Err(error) => {
-                tracing::warn!(service, account, %error, "keyring load failed");
-                Err(CredentialStoreError::new(error))
+        #[cfg(test)]
+        {
+            let _ = (service, account);
+            Err(CredentialStoreError::refused(
+                "DefaultKeyringStore is disabled under #[cfg(test)] to protect the host OS keyring; inject MockKeyringStore instead",
+            ))
+        }
+        #[cfg(not(test))]
+        {
+            trace!("keyring.load start, service={service}, account={account}");
+            let entry = Entry::new(service, account).map_err(CredentialStoreError::new)?;
+            match entry.get_password() {
+                Ok(password) => {
+                    trace!("keyring.load success, service={service}, account={account}");
+                    Ok(Some(password))
+                }
+                Err(keyring::Error::NoEntry) => {
+                    trace!("keyring.load no entry, service={service}, account={account}");
+                    Ok(None)
+                }
+                Err(error) => {
+                    tracing::warn!(service, account, %error, "keyring load failed");
+                    Err(CredentialStoreError::new(error))
+                }
             }
         }
     }
 
     fn save(&self, service: &str, account: &str, value: &str) -> Result<(), CredentialStoreError> {
-        trace!(
-            "keyring.save start, service={service}, account={account}, value_len={}",
-            value.len()
-        );
-        let entry = Entry::new(service, account).map_err(CredentialStoreError::new)?;
-        match entry.set_password(value) {
-            Ok(()) => {
-                trace!("keyring.save success, service={service}, account={account}");
-                Ok(())
-            }
-            Err(error) => {
-                tracing::warn!(service, account, %error, "keyring save failed");
-                Err(CredentialStoreError::new(error))
+        #[cfg(test)]
+        {
+            let _ = (service, account, value);
+            Err(CredentialStoreError::refused(
+                "DefaultKeyringStore is disabled under #[cfg(test)] to protect the host OS keyring; inject MockKeyringStore instead",
+            ))
+        }
+        #[cfg(not(test))]
+        {
+            trace!(
+                "keyring.save start, service={service}, account={account}, value_len={}",
+                value.len()
+            );
+            let entry = Entry::new(service, account).map_err(CredentialStoreError::new)?;
+            match entry.set_password(value) {
+                Ok(()) => {
+                    trace!("keyring.save success, service={service}, account={account}");
+                    Ok(())
+                }
+                Err(error) => {
+                    tracing::warn!(service, account, %error, "keyring save failed");
+                    Err(CredentialStoreError::new(error))
+                }
             }
         }
     }
 
     fn delete(&self, service: &str, account: &str) -> Result<bool, CredentialStoreError> {
-        trace!("keyring.delete start, service={service}, account={account}");
-        let entry = Entry::new(service, account).map_err(CredentialStoreError::new)?;
-        match entry.delete_credential() {
-            Ok(()) => {
-                trace!("keyring.delete success, service={service}, account={account}");
-                Ok(true)
-            }
-            Err(keyring::Error::NoEntry) => {
-                trace!("keyring.delete no entry, service={service}, account={account}");
-                Ok(false)
-            }
-            Err(error) => {
-                tracing::warn!(service, account, %error, "keyring delete failed");
-                Err(CredentialStoreError::new(error))
+        #[cfg(test)]
+        {
+            let _ = (service, account);
+            Err(CredentialStoreError::refused(
+                "DefaultKeyringStore is disabled under #[cfg(test)] to protect the host OS keyring; inject MockKeyringStore instead",
+            ))
+        }
+        #[cfg(not(test))]
+        {
+            trace!("keyring.delete start, service={service}, account={account}");
+            let entry = Entry::new(service, account).map_err(CredentialStoreError::new)?;
+            match entry.delete_credential() {
+                Ok(()) => {
+                    trace!("keyring.delete success, service={service}, account={account}");
+                    Ok(true)
+                }
+                Err(keyring::Error::NoEntry) => {
+                    trace!("keyring.delete no entry, service={service}, account={account}");
+                    Ok(false)
+                }
+                Err(error) => {
+                    tracing::warn!(service, account, %error, "keyring delete failed");
+                    Err(CredentialStoreError::new(error))
+                }
             }
         }
     }
@@ -238,6 +270,72 @@ impl KeyringStore for SuppliedPassphraseStore {
     fn clear_cached_secret(&self) {
         let mut guard = self.passphrase.lock().unwrap_or_else(|e| e.into_inner());
         // Dropping `Zeroizing<String>` wipes its buffer before deallocation.
+        guard.take();
+    }
+}
+
+/// Process-local in-memory store for a 256-bit slot KEK secret unwrapped by a
+/// platform hardware/biometric backend (Windows TPM 2.0 KSP + Windows Hello,
+/// Windows DPAPI + Windows Hello fallback, Android Keystore `BiometricPrompt`,
+/// or macOS Touch ID Keychain).
+///
+/// Held only while the vault is unlocked and wiped immediately via
+/// [`KeyringStore::clear_cached_secret`] when Meridian locks.
+pub struct SessionBiometricSecretStore {
+    secret_b64: Mutex<Option<Zeroizing<String>>>,
+    source: String,
+}
+
+impl Debug for SessionBiometricSecretStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionBiometricSecretStore")
+            .field("source", &self.source)
+            .field("loaded", &self.secret_b64.lock().map(|g| g.is_some()).unwrap_or(false))
+            .finish()
+    }
+}
+
+impl SessionBiometricSecretStore {
+    pub fn new(secret: Zeroizing<[u8; 32]>, source: impl Into<String>) -> Self {
+        use base64::Engine as _;
+        let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(&secret[..]));
+        Self {
+            secret_b64: Mutex::new(Some(encoded)),
+            source: source.into(),
+        }
+    }
+}
+
+impl KeyringStore for SessionBiometricSecretStore {
+    fn load(&self, service: &str, account: &str) -> Result<Option<String>, CredentialStoreError> {
+        trace!("biometric session secret load, service={service}, account={account}");
+        let guard = self.secret_b64.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(secret) => Ok(Some((**secret).clone())),
+            None => Err(CredentialStoreError::refused(
+                "vault is locked; biometric session secret has been cleared from memory",
+            )),
+        }
+    }
+
+    fn save(&self, _service: &str, _account: &str, _value: &str) -> Result<(), CredentialStoreError> {
+        Err(CredentialStoreError::refused(format!(
+            "biometric session secret from {} is ephemeral in RAM and cannot be saved back to an OS keyring",
+            self.source
+        )))
+    }
+
+    fn delete(&self, _service: &str, _account: &str) -> Result<bool, CredentialStoreError> {
+        self.clear_cached_secret();
+        Ok(true)
+    }
+
+    fn key_material_kind(&self) -> KeyMaterialKind {
+        KeyMaterialKind::PlatformBiometricSecret
+    }
+
+    fn clear_cached_secret(&self) {
+        let mut guard = self.secret_b64.lock().unwrap_or_else(|e| e.into_inner());
         guard.take();
     }
 }
