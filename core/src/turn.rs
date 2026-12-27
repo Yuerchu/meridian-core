@@ -138,11 +138,12 @@ struct ActiveTurn {
 
 enum Occupant {
     Turn(ActiveTurn),
-    /// A short write that is not a turn: compaction, a subtree delete, a branch
-    /// switch. No cancellation token — nothing sends these a stop.
+    /// A write that is not a turn: compaction (cancellable via Stop), a subtree
+    /// delete, a branch switch.
     Mutation {
         operation_id: String,
         kind: &'static str,
+        cancel: Option<CancellationToken>,
     },
 }
 
@@ -396,6 +397,27 @@ impl TurnCoordinator {
         conversation_id: &str,
         kind: &'static str,
     ) -> Result<MutationLease, Busy> {
+        self.acquire_mutation_inner(conversation_id, kind, None)
+    }
+
+    /// Take the conversation for a long-running non-turn write (such as manual
+    /// compaction) that the user can cancel with the Stop button.
+    pub fn try_acquire_cancellable_mutation(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        kind: &'static str,
+    ) -> Result<(MutationLease, CancellationToken), Busy> {
+        let cancel = CancellationToken::new();
+        let lease = self.acquire_mutation_inner(conversation_id, kind, Some(cancel.clone()))?;
+        Ok((lease, cancel))
+    }
+
+    fn acquire_mutation_inner(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        kind: &'static str,
+        cancel: Option<CancellationToken>,
+    ) -> Result<MutationLease, Busy> {
         let operation_id = uuid::Uuid::new_v4().to_string();
         {
             let mut map = self.lock();
@@ -407,6 +429,7 @@ impl TurnCoordinator {
                 Occupant::Mutation {
                     operation_id: operation_id.clone(),
                     kind,
+                    cancel,
                 },
             );
             map.bump(conversation_id);
@@ -463,6 +486,7 @@ impl TurnCoordinator {
                 Occupant::Mutation {
                     operation_id: operation_id.clone(),
                     kind,
+                    cancel: None,
                 },
             );
             map.bump(id);
@@ -491,6 +515,12 @@ impl TurnCoordinator {
         match map.by_conversation.get(conversation_id) {
             Some(Occupant::Turn(t)) if turn_id.is_none_or(|id| id == t.turn_id) => {
                 t.cancel.cancel();
+                true
+            }
+            Some(Occupant::Mutation {
+                cancel: Some(cancel), ..
+            }) if turn_id.is_none() => {
+                cancel.cancel();
                 true
             }
             _ => false,
@@ -966,6 +996,21 @@ mod tests {
         })
         .join();
 
+        assert!(c.try_acquire_turn("conv-1", TurnOrigin::Desktop).is_ok());
+    }
+
+    #[test]
+    fn cancellable_mutation_can_be_cancelled_without_turn_id() {
+        let c = coordinator();
+        let (lease, token) = c.try_acquire_cancellable_mutation("conv-1", "compaction").unwrap();
+        assert!(!token.is_cancelled());
+        // Targeting a specific turn_id does not cancel a non-turn mutation.
+        assert!(!c.cancel("conv-1", Some("turn-1")));
+        assert!(!token.is_cancelled());
+        // Stopping the conversation without a turn_id cancels it.
+        assert!(c.cancel("conv-1", None));
+        assert!(token.is_cancelled());
+        drop(lease);
         assert!(c.try_acquire_turn("conv-1", TurnOrigin::Desktop).is_ok());
     }
 }

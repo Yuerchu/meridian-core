@@ -21,16 +21,20 @@
 use std::sync::Arc;
 
 use crate::agent::{
-    CompactCircuitBreaker, TokenBudget, mid_turn_compact, mid_turn_compact_remote, trim_to_context_limit,
+    CompactCircuitBreaker, TokenBudget, mid_turn_compact, mid_turn_compact_remote, persist_mid_turn_summary,
+    trim_to_context_limit,
 };
+use crate::db::sea::cap::Db;
 use crate::events::{CompactDoneEvent, CompactOutcome, CompactStartEvent, CompactTrigger};
-use crate::provider::{ChatMessage, ChatParams, ChatProvider};
+use crate::provider::{ChatMessage, ChatParams, ChatProvider, ToolDefinition};
+use tokio_util::sync::CancellationToken;
 
 use super::Emit;
 
 /// Everything a compaction pass is allowed to touch.
 pub(crate) struct Compacting<'a> {
     pub messages: &'a mut Vec<ChatMessage>,
+    pub tools: &'a [ToolDefinition],
     pub budget: &'a mut TokenBudget,
     /// The turn's own provider. A summary written by a different model than the
     /// one being summarised for would be counted against the wrong tokenizer.
@@ -41,6 +45,12 @@ pub(crate) struct Compacting<'a> {
     pub context_limit: usize,
     pub emit: Option<&'a dyn Emit>,
     pub conversation_id: &'a str,
+    pub db: Option<&'a Db>,
+    pub turn_id: Option<&'a str>,
+    pub head_id: Option<&'a str>,
+    pub provider_id: Option<&'a str>,
+    pub provider_name: Option<&'a str>,
+    pub cancel: Option<&'a CancellationToken>,
 }
 
 impl Compacting<'_> {
@@ -85,6 +95,31 @@ impl Compacting<'_> {
             return Err(crate::agent::CompactError::NotSupported);
         }
         mid_turn_compact_remote(self.messages, self.budget, self.provider, self.params, self.keep_recent).await
+    }
+
+    async fn persist_summary(&self, summary: &str, usage: Option<crate::provider::TokenUsage>) {
+        let Some(db) = self.db else { return };
+        if let Err(error) = persist_mid_turn_summary(
+            db,
+            self.conversation_id,
+            self.turn_id,
+            self.head_id,
+            self.keep_recent,
+            &self.budget.counter,
+            summary,
+            usage,
+            self.provider_id,
+            self.provider_name,
+            &self.params.model,
+        )
+        .await
+        {
+            tracing::warn!(
+                conversation_id = %self.conversation_id,
+                error = %error,
+                "could not persist mid-turn compaction summary"
+            );
+        }
     }
 
     fn announce_start(&self, trigger: CompactTrigger) {
@@ -156,19 +191,29 @@ impl CompactionPolicy {
                     c.report("api_error", before, "remote");
                     return;
                 }
-                let (rung, outcome, error) =
-                    match mid_turn_compact(c.messages, c.budget, c.provider, c.params, c.keep_recent).await {
-                        Ok(_) => {
-                            breaker.record_success();
-                            c.budget.update_estimate(c.messages);
-                            ("summary", CompactOutcome::Completed, None)
-                        }
-                        Err(error) => {
-                            breaker.record_failure();
-                            c.trim();
-                            ("trim", CompactOutcome::Fallback, Some(error.to_string()))
-                        }
-                    };
+                let (rung, outcome, error) = match mid_turn_compact(
+                    c.messages,
+                    c.tools,
+                    c.budget,
+                    c.provider,
+                    c.params,
+                    c.keep_recent,
+                    c.cancel,
+                )
+                .await
+                {
+                    Ok(done) => {
+                        breaker.record_success();
+                        c.budget.update_estimate(c.messages);
+                        c.persist_summary(&done.summary, done.usage).await;
+                        ("summary", CompactOutcome::Completed, None)
+                    }
+                    Err(error) => {
+                        breaker.record_failure();
+                        c.trim();
+                        ("trim", CompactOutcome::Fallback, Some(error.to_string()))
+                    }
+                };
                 c.announce_done(CompactTrigger::ApiError, outcome, None, error);
                 c.report("api_error", before, rung);
             }
@@ -187,11 +232,27 @@ impl CompactionPolicy {
                 let mut rung = "summary";
                 if c.try_remote_compact().await.is_ok() {
                     rung = "remote";
-                } else if let Err(e) = mid_turn_compact(c.messages, c.budget, c.provider, c.params, c.keep_recent).await
-                {
-                    tracing::warn!("Unattended mid-turn compact failed: {e}");
-                    rung = "trim";
-                    c.trim();
+                } else {
+                    match mid_turn_compact(
+                        c.messages,
+                        c.tools,
+                        c.budget,
+                        c.provider,
+                        c.params,
+                        c.keep_recent,
+                        c.cancel,
+                    )
+                    .await
+                    {
+                        Ok(done) => {
+                            c.persist_summary(&done.summary, done.usage).await;
+                        }
+                        Err(e) => {
+                            tracing::warn!("Unattended mid-turn compact failed: {e}");
+                            rung = "trim";
+                            c.trim();
+                        }
+                    }
                 }
                 c.budget.update_estimate(c.messages);
                 c.report("threshold", before, rung);
@@ -213,11 +274,27 @@ impl CompactionPolicy {
                     c.report("threshold", before, "remote");
                     return;
                 }
-                match mid_turn_compact(c.messages, c.budget, c.provider, c.params, c.keep_recent).await {
-                    Ok(more) => {
+                match mid_turn_compact(
+                    c.messages,
+                    c.tools,
+                    c.budget,
+                    c.provider,
+                    c.params,
+                    c.keep_recent,
+                    c.cancel,
+                )
+                .await
+                {
+                    Ok(done) => {
                         breaker.record_success();
                         c.budget.update_estimate(c.messages);
-                        c.announce_done(CompactTrigger::Threshold, CompactOutcome::Completed, Some(more), None);
+                        c.persist_summary(&done.summary, done.usage).await;
+                        c.announce_done(
+                            CompactTrigger::Threshold,
+                            CompactOutcome::Completed,
+                            Some(done.reclaimed),
+                            None,
+                        );
                         c.report("threshold", before, "summary");
                     }
                     Err(e) => {
@@ -292,6 +369,7 @@ mod tests {
     ) -> Compacting<'a> {
         Compacting {
             messages,
+            tools: &[],
             budget,
             provider,
             params,
@@ -299,6 +377,12 @@ mod tests {
             context_limit: LIMIT,
             emit: None,
             conversation_id: "c1",
+            db: None,
+            turn_id: None,
+            head_id: None,
+            provider_id: None,
+            provider_name: None,
+            cancel: None,
         }
     }
 

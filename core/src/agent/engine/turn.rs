@@ -896,6 +896,7 @@ async fn run(
                 rules: redaction_report.hits.iter().map(|h| h.name.clone()).collect(),
             });
         }
+        budget.set_tools_tokens(&tool_defs);
         budget.update_estimate(&chat_messages);
 
         // A prompt that already fills the window has nowhere to put an answer,
@@ -908,6 +909,7 @@ async fn run(
             compaction
                 .on_overflow(Compacting {
                     messages: &mut chat_messages,
+                    tools: &tool_defs,
                     budget: &mut budget,
                     provider,
                     params: &params,
@@ -915,6 +917,12 @@ async fn run(
                     context_limit,
                     emit,
                     conversation_id: &conversation_id,
+                    db: Some(pool),
+                    turn_id: Some(&turn_id),
+                    head_id: parent_cursor.as_deref(),
+                    provider_id: provider_id.as_deref(),
+                    provider_name: provider_name.as_deref(),
+                    cancel: Some(&cancel),
                 })
                 .await;
             if budget.room_for_reply() < MIN_REPLY_TOKENS {
@@ -1057,6 +1065,7 @@ async fn run(
                         compaction
                             .on_overflow(Compacting {
                                 messages: &mut chat_messages,
+                                tools: &tool_defs,
                                 budget: &mut budget,
                                 provider,
                                 params: &params,
@@ -1064,6 +1073,12 @@ async fn run(
                                 context_limit,
                                 emit,
                                 conversation_id: &conversation_id,
+                                db: Some(pool),
+                                turn_id: Some(&turn_id),
+                                head_id: parent_cursor.as_deref(),
+                                provider_id: provider_id.as_deref(),
+                                provider_name: provider_name.as_deref(),
+                                cancel: Some(&cancel),
                             })
                             .await;
                         crate::agent::context::cap_user_provided_context(&mut chat_messages, context_limit);
@@ -2332,9 +2347,11 @@ async fn run(
             &conversation_id,
             services.redaction_mappings,
         );
+        budget.set_tools_tokens(&tool_defs);
         compaction
             .between_rounds(Compacting {
                 messages: &mut chat_messages,
+                tools: &tool_defs,
                 budget: &mut budget,
                 provider,
                 params: &params,
@@ -2342,6 +2359,12 @@ async fn run(
                 context_limit,
                 emit,
                 conversation_id: &conversation_id,
+                db: Some(pool),
+                turn_id: Some(&turn_id),
+                head_id: parent_cursor.as_deref(),
+                provider_id: provider_id.as_deref(),
+                provider_name: provider_name.as_deref(),
+                cancel: Some(&cancel),
             })
             .await;
     }
@@ -2802,6 +2825,27 @@ mod tests {
             tools: Vec<ToolDefinition>,
             params: ChatParams,
         ) -> Result<crate::provider::ChatStream, ProviderError> {
+            let is_compaction = messages
+                .last()
+                .is_some_and(|m| m.origin == crate::provider::MessageOrigin::CompactInstruction)
+                || messages
+                    .first()
+                    .is_some_and(|m| m.role == "system" && m.content.starts_with("You are a summarization assistant"));
+            if is_compaction {
+                return match self.summary {
+                    Some(ref s) => {
+                        let events = vec![
+                            Ok(crate::provider::StreamEvent::Text { content: s.clone() }),
+                            Ok(crate::provider::StreamEvent::Stop {
+                                usage: None,
+                                reason: "stop".into(),
+                            }),
+                        ];
+                        Ok(Box::pin(futures::stream::iter(events)))
+                    }
+                    None => Err(ProviderError::NotImplemented("not used by the loop".into())),
+                };
+            }
             self.sent
                 .lock()
                 .unwrap()

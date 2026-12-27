@@ -28,8 +28,12 @@ fn tokenizers() -> &'static Tokenizers {
 pub fn tokenizer_for_model(provider_type: &str, model: &str) -> TokenizerKind {
     let m = model.to_lowercase();
     let _ = provider_type;
-    if m.starts_with("gpt-4.1")
+    if m.starts_with("gpt-4o")
+        || m.starts_with("chatgpt-4o")
+        || m.starts_with("gpt-4.1")
         || m.starts_with("gpt-4.5")
+        || m.starts_with("gpt-5")
+        || m.starts_with("gpt-6")
         || m.starts_with("o3")
         || m.starts_with("o4")
         || m.starts_with("o1")
@@ -42,25 +46,70 @@ pub fn tokenizer_for_model(provider_type: &str, model: &str) -> TokenizerKind {
 
 const MESSAGE_OVERHEAD: usize = 4;
 const MULTIMODAL_PART_OVERHEAD: usize = 4;
-const IMAGE_PART_TOKENS: usize = 4_096;
-const FILE_PART_TOKENS: usize = 16_384;
+const TOOL_DEFINITION_OVERHEAD: usize = 12;
+
+/// Per-model token estimates for inline media attachments.
+///
+/// Providers charge images and binary files by their own tiling / page rules
+/// rather than prose BPE over Base64 bytes, so each protocol ships a sensible
+/// default and individual models can override it via `capability_overrides`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaTokenEstimates {
+    pub image: usize,
+    pub file: usize,
+}
+
+impl Default for MediaTokenEstimates {
+    fn default() -> Self {
+        Self {
+            image: crate::provider::ProviderCapabilities::DEFAULT_IMAGE_TOKEN_ESTIMATE as usize,
+            file: crate::provider::ProviderCapabilities::DEFAULT_FILE_TOKEN_ESTIMATE as usize,
+        }
+    }
+}
+
+impl MediaTokenEstimates {
+    pub fn from_capabilities(caps: &crate::provider::ProviderCapabilities) -> Self {
+        Self {
+            image: caps.effective_image_tokens(),
+            file: caps.effective_file_tokens(),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct TokenCounter {
     kind: TokenizerKind,
+    media: MediaTokenEstimates,
     correction_factor: Arc<AtomicU32>,
 }
 
 impl TokenCounter {
     pub fn new(kind: TokenizerKind) -> Self {
+        Self::with_media_estimates(kind, MediaTokenEstimates::default())
+    }
+
+    pub fn with_media_estimates(kind: TokenizerKind, media: MediaTokenEstimates) -> Self {
         Self {
             kind,
+            media,
             correction_factor: Arc::new(AtomicU32::new(f32::to_bits(1.0))),
         }
     }
 
     pub fn for_model(provider_type: &str, model: &str) -> Self {
         Self::new(tokenizer_for_model(provider_type, model))
+    }
+
+    pub fn for_model_with_caps(provider_type: &str, model: &str, caps: &crate::provider::ProviderCapabilities) -> Self {
+        Self::with_media_estimates(
+            tokenizer_for_model(provider_type, model),
+            MediaTokenEstimates::from_capabilities(caps),
+        )
+    }
+
+    pub fn media_estimates(&self) -> MediaTokenEstimates {
+        self.media
     }
 
     fn factor(&self) -> f32 {
@@ -87,11 +136,17 @@ impl TokenCounter {
     /// adapter; providers charge images and files by their media rules, not by
     /// tokenising the base64 transport encoding.
     pub fn count_content(&self, content: &str) -> usize {
+        let (text, media) = self.count_content_parts(content);
+        text + media
+    }
+
+    /// Split a message body's token count into `(text_tokens, media_tokens)`.
+    pub fn count_content_parts(&self, content: &str) -> (usize, usize) {
         if !content.starts_with('[') {
-            return self.count(content);
+            return (self.count(content), 0);
         }
         let Ok(parts) = serde_json::from_str::<Vec<serde_json::Value>>(content) else {
-            return self.count(content);
+            return (self.count(content), 0);
         };
         if parts.is_empty()
             || !parts
@@ -103,21 +158,64 @@ impl TokenCounter {
                     _ => false,
                 })
         {
-            return self.count(content);
+            return (self.count(content), 0);
         }
 
-        parts
-            .iter()
-            .map(|part| {
-                MULTIMODAL_PART_OVERHEAD
-                    + match part.get("type").and_then(|value| value.as_str()) {
-                        Some("text") => self.count(part.get("text").and_then(|value| value.as_str()).unwrap_or("")),
-                        Some("image_url") => IMAGE_PART_TOKENS,
-                        Some("file") => FILE_PART_TOKENS,
-                        _ => unreachable!("part types were validated above"),
-                    }
-            })
-            .sum()
+        let mut text = 0usize;
+        let mut media = 0usize;
+        for part in &parts {
+            match part.get("type").and_then(|value| value.as_str()) {
+                Some("text") => {
+                    text += MULTIMODAL_PART_OVERHEAD
+                        + self.count(part.get("text").and_then(|value| value.as_str()).unwrap_or(""));
+                }
+                Some("image_url") => {
+                    media += MULTIMODAL_PART_OVERHEAD + self.media.image;
+                }
+                Some("file") => {
+                    media += MULTIMODAL_PART_OVERHEAD + self.media.file;
+                }
+                _ => unreachable!("part types were validated above"),
+            }
+        }
+        (text, media)
+    }
+
+    /// Count a tool definition's wire schema footprint (name, description, and
+    /// JSON parameter schema) using the active BPE tokenizer.
+    pub fn count_tool(&self, tool: &crate::provider::ToolDefinition) -> usize {
+        let params_json = serde_json::to_string(&tool.parameters).unwrap_or_default();
+        TOOL_DEFINITION_OVERHEAD + self.count(&tool.name) + self.count(&tool.description) + self.count(&params_json)
+    }
+
+    pub fn count_tools(&self, tools: &[crate::provider::ToolDefinition]) -> usize {
+        tools.iter().map(|tool| self.count_tool(tool)).sum()
+    }
+
+    /// Count a persisted DB message row (content via `count_content`, reasoning,
+    /// serialized tool calls, and persisted provider state) for compaction
+    /// boundary sizing.
+    pub fn count_db_message(&self, row: &crate::db::entity::message::Model) -> usize {
+        let mut tokens = MESSAGE_OVERHEAD + self.count_content(&row.content);
+        if let Some(ref reasoning) = row.reasoning_content {
+            tokens += self.count(reasoning);
+        }
+        if let Some(ref tool_calls_json) = row.tool_calls {
+            tokens += self.count(tool_calls_json);
+        }
+        if row.tool_call_id.is_some() {
+            tokens += 2;
+        }
+        if let Some(ref raw_state) = row.provider_state
+            && let Ok(state) = crate::provider::state::ProviderState::from_storage_json(raw_state)
+        {
+            tokens += self.count_provider_state(
+                &state,
+                row.reasoning_content.as_deref().is_some_and(|r| !r.is_empty()),
+                !row.content.is_empty(),
+            );
+        }
+        tokens
     }
 
     pub fn count_message(&self, msg: &ChatMessage) -> usize {
@@ -266,20 +364,31 @@ const OUTPUT_RESERVE_CAP: usize = 32_000;
 /// and the gap between our tokenizer and the provider's.
 const HEADROOM_CAP: usize = 8_000;
 
+/// Maximum share of a large context window to fill before auto-compaction
+/// triggers. On 1M-token windows a fixed 40k reserve alone waits until 96%,
+/// leaving too little margin for a large tool result plus the compaction
+/// summary itself.
+const MAX_COMPACT_RATIO_NUM: usize = 85;
+const MAX_COMPACT_RATIO_DEN: usize = 100;
+
 /// The latest a turn can start compacting and still have somewhere to put the
 /// answer.
 ///
-/// Not a percentage of the window. A flat 90% is what Codex uses and it works
-/// there because nothing in that path claims output space; we send `max_tokens`
-/// on every request, and most providers count it against the same window — so
-/// the same 90% leaves a request the provider has to refuse.
+/// Not a percentage alone. On smaller windows we reserve reply output + fixed
+/// headroom; on very large windows (e.g. 512k–1M+) we also cap at 85% so a
+/// single big tool output does not push the live prefix past 100% before
+/// forked warm-cache compaction has room to run.
 pub(crate) fn safe_threshold(context_limit: usize, max_output: usize) -> usize {
     let reserve = max_output.min(OUTPUT_RESERVE_CAP);
     let headroom = (context_limit / 20).min(HEADROOM_CAP);
+    let ratio_cap = context_limit.saturating_mul(MAX_COMPACT_RATIO_NUM) / MAX_COMPACT_RATIO_DEN;
     // Never below half the window. A configuration that would put it there is
     // one no amount of compacting can rescue — the reply simply does not fit —
     // and compacting on every single turn would hide that rather than fix it.
-    context_limit.saturating_sub(reserve + headroom).max(context_limit / 2)
+    context_limit
+        .saturating_sub(reserve + headroom)
+        .min(ratio_cap)
+        .max(context_limit / 2)
 }
 
 /// The smallest reply worth making a request for.
@@ -293,6 +402,8 @@ pub struct TokenBudget {
     pub context_limit: usize,
     pub compact_threshold: usize,
     pub current_estimate: usize,
+    /// Measured BPE token footprint of the offered tool definitions.
+    pub tools_tokens: usize,
     pub counter: TokenCounter,
 }
 
@@ -300,6 +411,36 @@ impl TokenBudget {
     pub fn new(
         provider_type: &str,
         model: &str,
+        context_limit: usize,
+        max_output: usize,
+        compact_threshold_override: Option<usize>,
+    ) -> Self {
+        Self::with_counter(
+            TokenCounter::for_model(provider_type, model),
+            context_limit,
+            max_output,
+            compact_threshold_override,
+        )
+    }
+
+    pub fn new_with_caps(
+        provider_type: &str,
+        model: &str,
+        caps: &crate::provider::ProviderCapabilities,
+        context_limit: usize,
+        max_output: usize,
+        compact_threshold_override: Option<usize>,
+    ) -> Self {
+        Self::with_counter(
+            TokenCounter::for_model_with_caps(provider_type, model, caps),
+            context_limit,
+            max_output,
+            compact_threshold_override,
+        )
+    }
+
+    fn with_counter(
+        counter: TokenCounter,
         context_limit: usize,
         max_output: usize,
         compact_threshold_override: Option<usize>,
@@ -315,8 +456,13 @@ impl TokenBudget {
             context_limit,
             compact_threshold,
             current_estimate: 0,
-            counter: TokenCounter::for_model(provider_type, model),
+            tools_tokens: 0,
+            counter,
         }
+    }
+
+    pub fn set_tools_tokens(&mut self, tools: &[crate::provider::ToolDefinition]) {
+        self.tools_tokens = self.counter.count_tools(tools);
     }
 
     /// What is left of the window with this prompt in it.
@@ -344,7 +490,7 @@ impl TokenBudget {
     }
 
     pub fn update_estimate(&mut self, messages: &[ChatMessage]) {
-        self.current_estimate = self.counter.count_messages(messages);
+        self.current_estimate = self.counter.count_messages(messages) + self.tools_tokens;
     }
 
     pub fn calibrate_from_usage(&mut self, usage: &crate::provider::TokenUsage) {
@@ -377,14 +523,17 @@ mod tests {
 
     #[test]
     fn test_tokenizer_for_model_o200k() {
+        assert_eq!(tokenizer_for_model("openai", "gpt-4o"), TokenizerKind::O200kBase);
         assert_eq!(tokenizer_for_model("openai", "gpt-4.1-mini"), TokenizerKind::O200kBase);
+        assert_eq!(tokenizer_for_model("openai", "gpt-5.4"), TokenizerKind::O200kBase);
+        assert_eq!(tokenizer_for_model("openai", "gpt-6.3-astra"), TokenizerKind::O200kBase);
         assert_eq!(tokenizer_for_model("openai", "o3-mini"), TokenizerKind::O200kBase);
         assert_eq!(tokenizer_for_model("openai", "o4-mini"), TokenizerKind::O200kBase);
     }
 
     #[test]
     fn test_tokenizer_for_model_cl100k() {
-        assert_eq!(tokenizer_for_model("openai", "gpt-4o"), TokenizerKind::Cl100kBase);
+        assert_eq!(tokenizer_for_model("openai", "gpt-4-turbo"), TokenizerKind::Cl100kBase);
         assert_eq!(
             tokenizer_for_model("anthropic", "claude-sonnet-4-20250514"),
             TokenizerKind::Cl100kBase
@@ -443,8 +592,19 @@ mod tests {
         let two = counter.count_content(&image_content("QUJD", "short", 2));
         let long_caption = counter.count_content(&image_content("QUJD", &"caption ".repeat(200), 1));
 
-        assert_eq!(two - one, IMAGE_PART_TOKENS + MULTIMODAL_PART_OVERHEAD);
+        assert_eq!(two - one, counter.media_estimates().image + MULTIMODAL_PART_OVERHEAD);
         assert!(long_caption > one);
+
+        let gemini_counter = TokenCounter::with_media_estimates(
+            TokenizerKind::Cl100kBase,
+            MediaTokenEstimates {
+                image: 258,
+                file: 4_096,
+            },
+        );
+        let g1 = gemini_counter.count_content(&image_content("QUJD", "short", 1));
+        let g2 = gemini_counter.count_content(&image_content("QUJD", "short", 2));
+        assert_eq!(g2 - g1, 258 + MULTIMODAL_PART_OVERHEAD);
     }
 
     #[test]
@@ -493,6 +653,12 @@ mod tests {
             budget.compact_threshold > 256_000 / 2,
             "a big window has to stay usable: {}",
             budget.compact_threshold,
+        );
+
+        let huge = TokenBudget::new("openai", "gpt-6.3-astra", 1_000_000, 128_000, Some(1_010_000));
+        assert_eq!(
+            huge.compact_threshold, 850_000,
+            "1M windows cap auto-compact at 85% so a big tool output + summary still fit"
         );
     }
 

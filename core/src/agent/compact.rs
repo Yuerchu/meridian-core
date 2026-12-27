@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use super::context::{data_uri_re, remove_orphan_tool_messages, render_message_context_items};
 use super::provider_config::{
-    TurnParamsResolveRequest, resolve_provider_config, resolve_turn_params, without_thinking,
+    TurnParamsResolveRequest, resolve_provider_config, resolve_turn_params, resolve_with_overrides, without_thinking,
 };
 use super::stream::is_context_window_error;
-use super::tokenizer::TokenBudget;
+use super::tokenizer::{TokenBudget, TokenCounter};
+use crate::agent::{InlineHiddenTagParser, InlineTagSpec};
 use crate::db;
 use crate::db::entity::assistant;
 use crate::db::entity::message_context_item;
@@ -25,6 +26,8 @@ use crate::db::types::SqlBool;
 use crate::provider::{self, ChatMessage, ChatProvider};
 use crate::secrets::SecretsManager;
 use crate::util::now_ms;
+use futures::StreamExt;
+use tokio_util::sync::CancellationToken;
 
 pub(crate) const COMPACT_PROMPT: &str = "\
 You are a summarization assistant for an AI coding agent conversation. \
@@ -77,6 +80,17 @@ const SUMMARY_OUTPUT_CAP: usize = 16_384;
 const MIN_SUMMARY_TOKENS: usize = 512;
 const MAX_SUMMARY_TRANSIENT_RETRIES: u32 = 2;
 const SUMMARY_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(500);
+/// Chunk-level idle timeout for streaming compaction summaries. Matches the
+/// turn loop's `STREAM_IDLE_TIMEOUT` so a reasoning model can think while a
+/// half-open proxy socket cannot hang forever.
+const SUMMARY_STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn build_forked_instruction(custom_instructions: Option<&str>) -> String {
+    match custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(extra) => format!("{FORKED_COMPACT_INSTRUCTION}\n\nAdditional instructions: {extra}"),
+        None => FORKED_COMPACT_INSTRUCTION.to_string(),
+    }
+}
 
 /// The gap between our tokenizer and the provider's, which scales with the
 /// input. Same shape as the compaction threshold's own headroom.
@@ -241,21 +255,18 @@ fn prepare_chat_compact_input(messages: &[ChatMessage]) -> Result<Vec<CompactSec
     Ok(sections)
 }
 
-/// The first message the compacted tail keeps, measured in tokens.
+/// The first message the compacted tail keeps, measured in tokens with `tiktoken`.
 ///
-/// The old boundary counted message pairs, which says nothing about how much
-/// context survives: two tool results can outweigh forty short exchanges. The
-/// walk never starts the tail on a `tool` row, so a call and its result stay on
-/// the same side of the anchor.
-///
-/// `estimate_tokens` is the character heuristic rather than the model's
-/// tokenizer: this runs before the summariser's model is resolved, and Pi's
-/// `estimateTokens` makes the same trade.
-fn compact_boundary(messages: &[&db::entity::message::Model], keep_tokens: usize) -> usize {
+/// The old boundary counted message pairs (and later a character heuristic),
+/// which says nothing about how much context survives: two tool results or
+/// encrypted reasoning blobs can outweigh forty short exchanges. The walk never
+/// starts the tail on a `tool` row, so a call and its result stay on the same
+/// side of the anchor.
+fn compact_boundary(messages: &[&db::entity::message::Model], keep_tokens: usize, counter: &TokenCounter) -> usize {
     let mut total = 0usize;
     let mut boundary = messages.len();
     while boundary > 1 {
-        let cost = super::context::estimate_tokens(&messages[boundary - 1].content);
+        let cost = counter.count_db_message(messages[boundary - 1]);
         if total + cost > keep_tokens && boundary < messages.len() {
             break;
         }
@@ -268,6 +279,15 @@ fn compact_boundary(messages: &[&db::entity::message::Model], keep_tokens: usize
     boundary
 }
 
+/// Optional inputs that let `do_compact_with_options` reuse the live warm
+/// prompt cache and respect user cancellation.
+#[derive(Default)]
+pub struct CompactOptions<'a> {
+    pub custom_instructions: Option<&'a str>,
+    pub warm_prefix: Option<crate::agent::cache_lifecycle::WarmPrefixRecord>,
+    pub cancel: Option<&'a CancellationToken>,
+}
+
 pub async fn do_compact(
     db: &Db,
     secrets: &Arc<SecretsManager>,
@@ -276,11 +296,39 @@ pub async fn do_compact(
     keep_recent: usize,
     custom_instructions: Option<&str>,
 ) -> Result<String, String> {
+    do_compact_with_options(
+        db,
+        secrets,
+        conversation_id,
+        assistant,
+        keep_recent,
+        CompactOptions {
+            custom_instructions,
+            warm_prefix: None,
+            cancel: None,
+        },
+    )
+    .await
+}
+
+pub async fn do_compact_with_options(
+    db: &Db,
+    secrets: &Arc<SecretsManager>,
+    conversation_id: &str,
+    assistant: Option<&assistant::Model>,
+    keep_recent: usize,
+    options: CompactOptions<'_>,
+) -> Result<String, String> {
+    let CompactOptions {
+        custom_instructions,
+        warm_prefix,
+        cancel,
+    } = options;
     // Only the active path is summarised. Folding in a branch the user has
     // switched away from would put events in the summary that never happened on
     // the conversation being continued. One snapshot: the head, the rows it
     // names and their items are read at the same instant.
-    let (ctx, context_items, sender_names) = db
+    let (conv, ctx, context_items, sender_names) = db
         .read(async |tx| {
             let Some(conv) = sea_ops::conversation::get(tx, conversation_id).await? else {
                 return Ok(Err(format!("conversation {conversation_id} not found")));
@@ -290,7 +338,7 @@ pub async fn do_compact(
             let path_ids = ctx.path.iter().map(|message| message.id.clone()).collect::<Vec<_>>();
             let context_items = sea_ops::message_context_item::list_for_messages(tx, &path_ids).await?;
             let sender_names = crate::agent::load_sender_names(tx).await?;
-            Ok::<_, DbErr>(Ok((ctx, context_items, sender_names)))
+            Ok::<_, DbErr>(Ok((conv, ctx, context_items, sender_names)))
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -300,50 +348,82 @@ pub async fn do_compact(
     // on early; kept in the tail, it eats into the turns `keep_recent` is meant
     // to preserve; and worst, it can *be* `anchor_id` — leaving `live()` to start
     // at a delta row whose own cursor claims a history that is no longer there.
-    //
-    // Dropping it from the summary input is the other half: `prepare_compact_input`
-    // only labels user/assistant/tool and would skip these anyway, but that is a
-    // property of a match arm rather than a decision, and `<owner_notes>` going
-    // through a summariser is not something to leave resting on one.
     let active_messages: Vec<&db::entity::message::Model> = ctx.path.iter().filter(|m| m.role != "context").collect();
 
-    let boundary_idx = compact_boundary(&active_messages, keep_recent);
-    // An anchor at either end means there is nothing on both sides of it: no
-    // history to summarise, or no tail worth keeping.
-    if boundary_idx == 0 || boundary_idx >= active_messages.len() {
-        return Err("Not enough messages to compact".into());
+    // Always compact with the conversation's own model (never `auxiliary.model`)
+    // so the summariser can reuse the warm prompt cache rather than throwing it
+    // away across providers.
+    let matching_warm = warm_prefix.filter(|w| ctx.head_id.as_deref() == Some(w.snapshot.message_id.as_str()));
+
+    struct WarmForkInputs {
+        warm_messages: Vec<ChatMessage>,
+        last_assistant: Option<ChatMessage>,
+        tools: Vec<provider::ToolDefinition>,
+        prompt_tokens: usize,
     }
-    let anchor_id = active_messages[boundary_idx].id.clone();
-
-    let to_compact = &active_messages[..boundary_idx];
-    let compact_sections = prepare_compact_input(to_compact, &context_items, &sender_names)?;
-
-    let mut compact_system = COMPACT_PROMPT.to_string();
-    if let Some(instructions) = custom_instructions {
-        compact_system.push_str(&format!("\n\nAdditional instructions: {instructions}"));
+    struct CompactTarget {
+        prov: Arc<dyn ChatProvider>,
+        provider_id: Option<String>,
+        provider_name: Option<String>,
+        model: String,
+        params: provider::ChatParams,
+        budget: TokenBudget,
+        warm_fork_inputs: Option<WarmForkInputs>,
     }
 
-    // The turn parameters use the same resolution as a normal turn: a
-    // summarisation request that invents its own temperature or output ceiling
-    // is rejected by models the chat path already knows how to talk to.
-    //
-    // The auxiliary model first (`agent::auxiliary`): when one is chosen the
-    // summary is written by it and sized against *its* window — the budget
-    // below is built from whichever model actually runs, and
-    // `compact_with_retry` drops the oldest sections when a smaller window
-    // cannot take them all. Configured but unusable is an error from here,
-    // not a quiet fall back to the conversation's model.
-    let auxiliary = crate::agent::auxiliary::configured(
-        secrets,
-        db,
-        crate::provider::codex_metadata::CodexRequestKind::Compaction,
-    )
-    .await?;
-    let (resolved, turn) = if let Some(crate::agent::auxiliary::AuxiliaryModel { resolved, turn }) = auxiliary {
-        (resolved, turn)
+    let CompactTarget {
+        prov,
+        provider_id,
+        provider_name,
+        model,
+        params,
+        budget,
+        warm_fork_inputs,
+    } = if let Some(warm) = matching_warm {
+        let mut budget = TokenBudget::new("openai", &warm.model_id, warm.context_limit, SUMMARY_OUTPUT_CAP, None);
+        budget.set_tools_tokens(&warm.snapshot.tools);
+        CompactTarget {
+            prov: warm.provider,
+            provider_id: warm.provider_id,
+            provider_name: warm.provider_name,
+            model: warm.model_id,
+            params: warm.snapshot.params,
+            budget,
+            warm_fork_inputs: Some(WarmForkInputs {
+                warm_messages: warm.snapshot.warm_messages,
+                last_assistant: warm.snapshot.last_assistant,
+                tools: warm.snapshot.tools,
+                prompt_tokens: warm.snapshot.prompt_tokens,
+            }),
+        }
     } else {
-        let resolved = resolve_provider_config(secrets, db, assistant).await?;
-        let turn = resolve_turn_params(
+        // When no in-memory warm snapshot is available (e.g. after a restart),
+        // prefer the model the conversation was actually answering with on its
+        // active path before falling back to the assistant's default.
+        let last_model_pair = if conv.pinned_model().is_none() {
+            active_messages.iter().rev().find_map(|m| {
+                if m.role == "assistant" {
+                    match (m.provider_id.as_deref(), m.model_id.as_deref()) {
+                        (Some(pid), Some(mid)) if !pid.is_empty() && !mid.is_empty() => {
+                            Some((pid.to_string(), mid.to_string()))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let resolved = match last_model_pair {
+            Some((pid, mid)) => match resolve_with_overrides(secrets, db, assistant, Some(mid), Some(&pid)).await {
+                Ok(r) => r,
+                Err(_) => resolve_provider_config(secrets, db, assistant).await?,
+            },
+            None => resolve_provider_config(secrets, db, assistant).await?,
+        };
+        let mut turn = resolve_turn_params(
             db,
             TurnParamsResolveRequest {
                 assistant,
@@ -355,28 +435,112 @@ pub async fn do_compact(
                 codex_request_kind: crate::provider::codex_metadata::CodexRequestKind::Compaction,
                 codex_thread_source: crate::provider::codex_metadata::CodexThreadSource::User,
                 model: &resolved.model,
-                thinking_level: None,
-                fast: false,
+                thinking_level: conv.thinking_level.as_deref(),
+                fast: conv.fast_mode.get(),
             },
         )
         .await?;
-        (resolved, turn)
+        turn.params.cache_key = Some(conversation_id.to_string());
+        let prov: Arc<dyn ChatProvider> = Arc::from(provider::registry::create_provider(resolved.wire())?);
+        let budget = TokenBudget::new_with_caps(
+            &resolved.provider_type,
+            &resolved.model,
+            &turn.caps,
+            turn.context_limit,
+            turn.max_output,
+            turn.compact_threshold,
+        );
+        // Without a live in-memory warm prefix snapshot (e.g. after an app
+        // restart or branch switch) we have neither the exact frozen system
+        // prompt/tools to hit the provider cache nor resolved inline media
+        // bytes for `ToolParts`/user attachments. Fall straight through to
+        // same-model `compact_with_retry` (`prepare_compact_input` converts
+        // persisted media parts to text descriptions safely).
+        CompactTarget {
+            prov,
+            provider_id: Some(resolved.provider_id),
+            provider_name: Some(resolved.provider_name),
+            model: resolved.model,
+            params: turn.params,
+            budget,
+            warm_fork_inputs: None,
+        }
     };
-    let prov = provider::registry::create_provider(resolved.wire())?;
-    let crate::agent::ResolvedProvider {
-        provider_type,
-        model,
-        provider_id,
-        provider_name,
-        ..
-    } = resolved;
-    let params = without_thinking(turn.params);
-    // The same window and the same tokenizer the turn would use. A summariser
-    // sized against a different one is sized against nothing.
-    let budget = TokenBudget::new(&provider_type, &model, turn.context_limit, turn.max_output, None);
 
-    let (summary, summary_usage) =
-        compact_with_retry(&*prov, &compact_system, &compact_sections, &params, &budget).await?;
+    let boundary_idx = compact_boundary(&active_messages, keep_recent, &budget.counter);
+    // An anchor at either end means there is nothing on both sides of it: no
+    // history to summarise, or no tail worth keeping.
+    if boundary_idx == 0 || boundary_idx >= active_messages.len() {
+        return Err("Not enough messages to compact".into());
+    }
+    let anchor_id = active_messages[boundary_idx].id.clone();
+
+    let (summary, summary_usage) = if let Some(WarmForkInputs {
+        warm_messages,
+        last_assistant,
+        tools,
+        prompt_tokens,
+    }) = warm_fork_inputs
+    {
+        match try_forked_summary(
+            &*prov,
+            warm_messages,
+            last_assistant,
+            tools,
+            params.clone(),
+            custom_instructions,
+            prompt_tokens,
+            budget.context_limit,
+            cancel,
+        )
+        .await
+        {
+            Ok(answer) => (answer.text, answer.usage),
+            Err(ForkedSummaryError::Cancelled) => return Err("Compaction cancelled".into()),
+            Err(ForkedSummaryError::NoRoom(why)) => {
+                tracing::warn!(
+                    conversation_id = %conversation_id,
+                    model = %model,
+                    reason = %why,
+                    "warm-prefix compaction does not fit window; falling back to section-trimmed summary on same model"
+                );
+                let to_compact = &active_messages[..boundary_idx];
+                let compact_sections = prepare_compact_input(to_compact, &context_items, &sender_names)?;
+                let mut compact_system = COMPACT_PROMPT.to_string();
+                if let Some(instructions) = custom_instructions {
+                    compact_system.push_str(&format!("\n\nAdditional instructions: {instructions}"));
+                }
+                let fallback_params = without_thinking(params);
+                compact_with_retry(
+                    &*prov,
+                    &compact_system,
+                    &compact_sections,
+                    &fallback_params,
+                    &budget,
+                    cancel,
+                )
+                .await?
+            }
+            Err(ForkedSummaryError::Failed(err)) => return Err(format!("Compact summarization failed: {err}")),
+        }
+    } else {
+        let to_compact = &active_messages[..boundary_idx];
+        let compact_sections = prepare_compact_input(to_compact, &context_items, &sender_names)?;
+        let mut compact_system = COMPACT_PROMPT.to_string();
+        if let Some(instructions) = custom_instructions {
+            compact_system.push_str(&format!("\n\nAdditional instructions: {instructions}"));
+        }
+        let fallback_params = without_thinking(params);
+        compact_with_retry(
+            &*prov,
+            &compact_system,
+            &compact_sections,
+            &fallback_params,
+            &budget,
+            cancel,
+        )
+        .await?
+    };
 
     let project_context = extract_recent_files_from_db_messages(&active_messages[boundary_idx..])?;
 
@@ -393,38 +557,19 @@ pub async fn do_compact(
         sea_ops::message::delete_summaries_anchored_in(tx, conversation_id, &path_ids).await?;
         let msg_id = uuid::Uuid::new_v4().to_string();
         let mut row = sea_ops::message::new_row(&msg_id, conversation_id, "user", &final_summary, now_ms());
-        // A summary is not a node in the tree; it sits beside it and names the
-        // message it stands in front of. It has no speaker, and no turn: it
-        // outlives the turns whose history it replaced, and attributing it to
-        // whichever turn happened to trigger the compaction would make it
-        // disappear with that turn's record. -1 keeps it out of the sort-order
-        // trigger.
-        //
-        // The summarising request's usage is not this row's: the row is the
-        // summary, and it is written with `role = "user"` because that is how
-        // it re-enters the context. What the request cost is filed separately,
-        // below. (A comment here used to say the cost was already recorded by
-        // the turn that triggered the compaction. It was not — the summariser
-        // called `chat`, which returns a bare `String`, so its usage reached no
-        // ledger at all. On a long conversation it is the largest single
-        // request this app makes.)
         row.sort_order = -1;
         row.is_compact_summary = SqlBool::TRUE;
         row.compact_anchor_id = Some(anchor_id.clone());
         sea_ops::message::insert(tx, row).await?;
 
-        // Best effort, like every other audit write: a summary that was
-        // produced and not accounted for is a gap in the ledger, and refusing
-        // to save it would be a lost summary as well. In a savepoint, so a
-        // failed ledger write does not take the summary with it.
         if let Some(usage) = summary_usage {
             let cost = db::sea::ops::audit::SideRequestCost {
                 role: db::sea::ops::audit::COMPACTION_ROLE,
                 message_id: &msg_id,
                 conversation_id,
                 turn_id: None,
-                provider_id: Some(provider_id.as_str()),
-                provider_name: Some(provider_name.as_str()),
+                provider_id: provider_id.as_deref(),
+                provider_name: provider_name.as_deref(),
                 model_id: Some(&model),
                 usage: db::models::message::MessageUsage {
                     input_tokens: usage.prompt_tokens,
@@ -512,7 +657,8 @@ pub async fn do_compact_with_warm_cache(
     };
 
     let active_messages: Vec<&db::entity::message::Model> = ctx.path.iter().filter(|m| m.role != "context").collect();
-    let boundary_idx = compact_boundary(&active_messages, req.keep_recent);
+    let counter = TokenCounter::for_model("openai", &req.model_id);
+    let boundary_idx = compact_boundary(&active_messages, req.keep_recent, &counter);
     if boundary_idx == 0 || boundary_idx >= active_messages.len() {
         return Ok(None);
     }
@@ -524,66 +670,45 @@ pub async fn do_compact_with_warm_cache(
         trigger: crate::events::CompactTrigger::CacheExpiry,
     });
 
-    // Assemble the byte-identical warm prefix, append the final assistant reply
-    // (preserving provider_state/thinking blocks), then append the compaction
-    // instruction with `MessageOrigin::CompactInstruction` so Anthropic keeps
-    // `last_user` pinned on the cached user message.
-    let mut forked_messages = req.warm_messages;
-    if let Some(assistant) = req.last_assistant
-        && (!assistant.content.trim().is_empty()
-            || assistant.provider_state.is_some()
-            || assistant.tool_calls.is_some())
+    let answer = match try_forked_summary(
+        &*req.provider,
+        req.warm_messages,
+        req.last_assistant,
+        req.tools,
+        req.params,
+        None,
+        req.prompt_tokens,
+        req.context_limit,
+        None,
+    )
+    .await
     {
-        forked_messages.push(assistant);
-    }
-    forked_messages.push(ChatMessage::compact_instruction(FORKED_COMPACT_INSTRUCTION));
-
-    let headroom = summary_headroom(req.context_limit);
-    let room = req.context_limit.saturating_sub(req.prompt_tokens + headroom);
-    let budget_floor = if req.params.thinking_enabled
-        && req.params.thinking_style == provider::ThinkingStyle::Budget
-        && let Some(budget) = req.params.thinking_budget.filter(|b| *b > 0)
-    {
-        (budget as usize).saturating_add(1_024)
-    } else {
-        MIN_SUMMARY_TOKENS
-    };
-    let configured = req
-        .params
-        .max_tokens
-        .filter(|m| *m > 0)
-        // domain-default: summary output cap when params.max_tokens is unspecified (mirrors compact.rs ceiling)
-        .map_or(SUMMARY_OUTPUT_CAP, |m| m as usize);
-    let ceiling = configured.min(SUMMARY_OUTPUT_CAP.max(budget_floor)).min(room);
-    if ceiling < budget_floor {
-        let err = format!(
-            "warm-cache compaction skipped: {} tokens left only {} tokens in a {} window",
-            req.prompt_tokens, room, req.context_limit
-        );
-        let _ = services.events.emit_compact_done(&crate::events::CompactDoneEvent {
-            conversation_id: req.conversation_id.clone(),
-            mid_turn: false,
-            trigger: crate::events::CompactTrigger::CacheExpiry,
-            outcome: crate::events::CompactOutcome::Failed,
-            tokens_reclaimed: None,
-            error: Some(err.clone()),
-        });
-        return Err(err);
-    }
-
-    // Preserve `tools`, `thinking_*`, `cache_ttl`, `cache_key`, and
-    // `server_tools` verbatim so the upstream prefix hash matches 100%, while
-    // suppressing a new write breakpoint on the throwaway compaction tail.
-    let forked_params = provider::ChatParams {
-        max_tokens: Some(ceiling as i32),
-        cache_read_only_tail: true,
-        allow_server_store: false,
-        ..req.params
-    };
-
-    let answer = match send_summary_with_tools(&*req.provider, forked_messages, req.tools, forked_params).await {
         Ok(answer) => answer,
-        Err(error) => {
+        Err(ForkedSummaryError::Cancelled) => {
+            let err = "Warm-cache compaction cancelled".to_string();
+            let _ = services.events.emit_compact_done(&crate::events::CompactDoneEvent {
+                conversation_id: req.conversation_id.clone(),
+                mid_turn: false,
+                trigger: crate::events::CompactTrigger::CacheExpiry,
+                outcome: crate::events::CompactOutcome::Failed,
+                tokens_reclaimed: None,
+                error: Some(err.clone()),
+            });
+            return Err(err);
+        }
+        Err(ForkedSummaryError::NoRoom(why)) => {
+            let err = format!("warm-cache compaction skipped: {why}");
+            let _ = services.events.emit_compact_done(&crate::events::CompactDoneEvent {
+                conversation_id: req.conversation_id.clone(),
+                mid_turn: false,
+                trigger: crate::events::CompactTrigger::CacheExpiry,
+                outcome: crate::events::CompactOutcome::Failed,
+                tokens_reclaimed: None,
+                error: Some(err.clone()),
+            });
+            return Err(err);
+        }
+        Err(ForkedSummaryError::Failed(error)) => {
             let err = format!("Warm-cache compaction failed: {error}");
             let _ = services.events.emit_compact_done(&crate::events::CompactDoneEvent {
                 conversation_id: req.conversation_id.clone(),
@@ -596,19 +721,6 @@ pub async fn do_compact_with_warm_cache(
             return Err(err);
         }
     };
-
-    if answer.text.trim().is_empty() {
-        let err = "Warm-cache compaction returned an empty summary".to_string();
-        let _ = services.events.emit_compact_done(&crate::events::CompactDoneEvent {
-            conversation_id: req.conversation_id.clone(),
-            mid_turn: false,
-            trigger: crate::events::CompactTrigger::CacheExpiry,
-            outcome: crate::events::CompactOutcome::Failed,
-            tokens_reclaimed: None,
-            error: Some(err.clone()),
-        });
-        return Err(err);
-    }
 
     let project_context = extract_recent_files_from_db_messages(&active_messages[boundary_idx..])?;
     let final_summary = if project_context.is_empty() {
@@ -674,12 +786,99 @@ pub async fn do_compact_with_warm_cache(
     Ok(Some(anchor_id))
 }
 
+enum ForkedSummaryError {
+    Cancelled,
+    NoRoom(String),
+    Failed(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_forked_summary(
+    provider: &dyn ChatProvider,
+    warm_messages: Vec<ChatMessage>,
+    last_assistant: Option<ChatMessage>,
+    tools: Vec<provider::ToolDefinition>,
+    params: provider::ChatParams,
+    custom_instructions: Option<&str>,
+    prompt_tokens: usize,
+    context_limit: usize,
+    cancel: Option<&CancellationToken>,
+) -> Result<provider::AgentResponse, ForkedSummaryError> {
+    let mut forked_messages = warm_messages;
+    if let Some(assistant) = last_assistant
+        && (!assistant.content.trim().is_empty()
+            || assistant.provider_state.is_some()
+            || assistant.tool_calls.is_some())
+    {
+        forked_messages.push(assistant);
+    }
+    let instruction = build_forked_instruction(custom_instructions);
+    forked_messages.push(ChatMessage::compact_instruction(&instruction));
+
+    let headroom = summary_headroom(context_limit);
+    let room = context_limit.saturating_sub(prompt_tokens + headroom);
+    let budget_floor = if params.thinking_enabled
+        && params.thinking_style == provider::ThinkingStyle::Budget
+        && let Some(budget) = params.thinking_budget.filter(|b| *b > 0)
+    {
+        (budget as usize).saturating_add(1_024)
+    } else {
+        MIN_SUMMARY_TOKENS
+    };
+    let configured = params
+        .max_tokens
+        .filter(|m| *m > 0)
+        // domain-default: summary output cap when params.max_tokens is unspecified (mirrors compact.rs ceiling)
+        .map_or(SUMMARY_OUTPUT_CAP, |m| m as usize);
+    let ceiling = configured.min(SUMMARY_OUTPUT_CAP.max(budget_floor)).min(room);
+    if ceiling < budget_floor {
+        return Err(ForkedSummaryError::NoRoom(format!(
+            "{prompt_tokens} tokens left only {room} tokens in a {context_limit} window"
+        )));
+    }
+
+    // Preserve `tools`, `thinking_*`, `cache_ttl`, `cache_key`, and
+    // `server_tools` verbatim so the upstream prefix hash matches 100%, while
+    // suppressing a new write breakpoint on the throwaway compaction tail.
+    let forked_params = provider::ChatParams {
+        max_tokens: Some(ceiling as i32),
+        cache_read_only_tail: true,
+        allow_server_store: false,
+        ..params
+    };
+
+    let answer = match send_summary_with_tools(provider, forked_messages, tools, forked_params, cancel).await {
+        Ok(answer) => answer,
+        Err(SummaryCallError::Cancelled) => return Err(ForkedSummaryError::Cancelled),
+        Err(SummaryCallError::Provider(error)) => {
+            let err_str = error.to_string();
+            if is_context_window_error(&err_str) {
+                return Err(ForkedSummaryError::NoRoom(err_str));
+            }
+            return Err(ForkedSummaryError::Failed(err_str));
+        }
+    };
+
+    if answer.text.trim().is_empty() {
+        return Err(ForkedSummaryError::Failed(
+            "Compaction returned an empty summary".into(),
+        ));
+    }
+    Ok(answer)
+}
+
+enum SummaryCallError {
+    Cancelled,
+    Provider(provider::ProviderError),
+}
+
 async fn compact_with_retry(
     provider: &dyn ChatProvider,
     system: &str,
     sections: &[CompactSection],
     params: &provider::ChatParams,
     budget: &TokenBudget,
+    cancel: Option<&CancellationToken>,
 ) -> Result<(String, Option<provider::TokenUsage>), String> {
     // The turn's parameters come along because they already passed this model's
     // capability filter, but its output ceiling must not. A turn's `max_tokens`
@@ -701,6 +900,9 @@ async fn compact_with_retry(
     let mut no_room: Option<String> = None;
 
     for attempt in 0..=MAX_COMPACT_RETRIES {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err("Compaction cancelled".into());
+        }
         let drop_fraction = match attempt {
             0 => 0,
             1 => total_sections / 4,
@@ -752,9 +954,10 @@ async fn compact_with_retry(
             ..params.clone()
         };
 
-        match send_summary(provider, msgs, attempt_params).await {
+        match send_summary(provider, msgs, attempt_params, cancel).await {
             Ok(answer) => return Ok((answer.text, answer.usage)),
-            Err(e) => {
+            Err(SummaryCallError::Cancelled) => return Err("Compaction cancelled".into()),
+            Err(SummaryCallError::Provider(e)) => {
                 let err_str = e.to_string();
                 if is_context_window_error(&err_str) && attempt < MAX_COMPACT_RETRIES {
                     tracing::warn!(
@@ -765,9 +968,6 @@ async fn compact_with_retry(
                     );
                     continue;
                 }
-                // `model` is the field that mattered when this last went wrong:
-                // the summariser was being refused by one specific model while
-                // ordinary chat on the same provider worked fine.
                 tracing::error!(
                     model = %params.model,
                     attempt,
@@ -784,38 +984,39 @@ async fn compact_with_retry(
     })
 }
 
-/// One summarisation request, with the transient failures taken out of it.
-///
-/// Compaction gets one shot per pass and its failures open a circuit breaker,
-/// so a single 502 between the app and the gateway costs the whole pass and
-/// counts against the budget for trying again. The turn loop already retries
-/// its own stream this way; this path had nothing.
 async fn send_summary(
     provider: &dyn ChatProvider,
     msgs: Vec<ChatMessage>,
     params: provider::ChatParams,
-) -> Result<provider::AgentResponse, provider::ProviderError> {
-    send_summary_with_tools(provider, msgs, Vec::new(), params).await
+    cancel: Option<&CancellationToken>,
+) -> Result<provider::AgentResponse, SummaryCallError> {
+    send_summary_with_tools(provider, msgs, Vec::new(), params, cancel).await
 }
 
+/// One streaming summarisation request, with transient retries, chunk-level
+/// idle timeout, and cancellation.
+///
+/// Streaming is load-bearing rather than cosmetic: a non-streaming request
+/// (`stream: false`) sends zero bytes across NAT / proxy / CDN gateways while
+/// a reasoning model summarises a 100k+ token conversation, causing silent
+/// mid-flight disconnects and half-open sockets.
 async fn send_summary_with_tools(
     provider: &dyn ChatProvider,
     msgs: Vec<ChatMessage>,
     tools: Vec<provider::ToolDefinition>,
     params: provider::ChatParams,
-) -> Result<provider::AgentResponse, provider::ProviderError> {
+    cancel: Option<&CancellationToken>,
+) -> Result<provider::AgentResponse, SummaryCallError> {
     const LADDER: super::RetryLadder = super::RetryLadder::new(MAX_SUMMARY_TRANSIENT_RETRIES, SUMMARY_RETRY_BASE);
     let mut attempt = 0u32;
     loop {
-        // `chat_with_tools` rather than `chat`, for the usage it returns and
-        // nothing else: `chat` hands back a bare `String`, so what the summariser
-        // spent — the largest single request this app makes on its own behalf —
-        // was discarded at the adapter boundary and reached no bill at all.
-        let sent = provider
-            .chat_with_tools(msgs.clone(), tools.clone(), params.clone())
-            .await;
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(SummaryCallError::Cancelled);
+        }
+        let sent = stream_summary_once(provider, msgs.clone(), tools.clone(), params.clone(), cancel).await;
         match sent {
-            Err(ref e)
+            Err(SummaryCallError::Cancelled) => return Err(SummaryCallError::Cancelled),
+            Err(SummaryCallError::Provider(ref e))
                 if super::is_retryable_stream_error(&e.to_string())
                     && attempt < LADDER.for_error(&e.to_string()).max_retries =>
             {
@@ -824,28 +1025,127 @@ async fn send_summary_with_tools(
                 // No error body: a gateway's 502 page has been known to echo
                 // the request back, and this is a summary of a conversation.
                 tracing::warn!(attempt, "summarisation request failed; retrying");
-                tokio::time::sleep(delay).await;
+                if let Some(token) = cancel {
+                    tokio::select! {
+                        _ = token.cancelled() => return Err(SummaryCallError::Cancelled),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                } else {
+                    tokio::time::sleep(delay).await;
+                }
             }
             other => return other,
         }
     }
 }
 
+async fn stream_summary_once(
+    provider: &dyn ChatProvider,
+    msgs: Vec<ChatMessage>,
+    tools: Vec<provider::ToolDefinition>,
+    params: provider::ChatParams,
+    cancel: Option<&CancellationToken>,
+) -> Result<provider::AgentResponse, SummaryCallError> {
+    let stream_fut = provider.stream_chat_with_tools(msgs, tools, params);
+    let mut stream = if let Some(token) = cancel {
+        tokio::select! {
+            _ = token.cancelled() => return Err(SummaryCallError::Cancelled),
+            res = stream_fut => res.map_err(SummaryCallError::Provider)?,
+        }
+    } else {
+        stream_fut.await.map_err(SummaryCallError::Provider)?
+    };
+
+    let mut text = String::new();
+    let mut usage: Option<provider::TokenUsage> = None;
+    let mut think_parser = InlineHiddenTagParser::new_streaming(vec![
+        InlineTagSpec {
+            tag: (),
+            open: "<think>",
+            close: "</think>",
+        },
+        InlineTagSpec {
+            tag: (),
+            open: "<thought>",
+            close: "</thought>",
+        },
+    ]);
+
+    loop {
+        let next_chunk = if let Some(token) = cancel {
+            tokio::select! {
+                _ = token.cancelled() => return Err(SummaryCallError::Cancelled),
+                chunk = tokio::time::timeout(SUMMARY_STREAM_IDLE_TIMEOUT, stream.next()) => chunk,
+            }
+        } else {
+            tokio::time::timeout(SUMMARY_STREAM_IDLE_TIMEOUT, stream.next()).await
+        };
+
+        match next_chunk {
+            Err(_) => {
+                return Err(SummaryCallError::Provider(provider::ProviderError::Transport(
+                    meridian_provider_sdk::client::TransportError::Timeout,
+                )));
+            }
+            Ok(None) => break,
+            Ok(Some(Err(err))) => return Err(SummaryCallError::Provider(err)),
+            Ok(Some(Ok(event))) => match event {
+                provider::StreamEvent::Text { content } => {
+                    let parsed = think_parser.push_str(&content);
+                    if !parsed.visible_text.is_empty() {
+                        text.push_str(&parsed.visible_text);
+                    }
+                }
+                provider::StreamEvent::Stop { usage: u, .. } => {
+                    if u.is_some() {
+                        usage = u;
+                    }
+                }
+                provider::StreamEvent::Error { message } => {
+                    return Err(SummaryCallError::Provider(provider::ProviderError::Upstream(message)));
+                }
+                _ => {}
+            },
+        }
+    }
+
+    let tail = think_parser.finish();
+    if !tail.visible_text.is_empty() {
+        text.push_str(&tail.visible_text);
+    }
+
+    Ok(provider::AgentResponse {
+        text,
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        usage,
+        provider_state: None,
+    })
+}
+
+#[derive(Debug)]
+pub(crate) struct MidTurnCompactOutcome {
+    pub reclaimed: usize,
+    pub summary: String,
+    pub usage: Option<provider::TokenUsage>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn mid_turn_compact(
     messages: &mut Vec<ChatMessage>,
+    tools: &[provider::ToolDefinition],
     budget: &TokenBudget,
     provider: &dyn ChatProvider,
     params: &provider::ChatParams,
     keep_recent: usize,
-) -> Result<usize, CompactError> {
+    cancel: Option<&CancellationToken>,
+) -> Result<MidTurnCompactOutcome, CompactError> {
     let before = budget.counter.count_messages(messages);
 
-    // Injected background (the memory block) is held aside for the whole pass.
-    // Summarising it would both lose the memories and paraphrase <owner_notes>
-    // out of the wrapper that forbids quoting them. Every way out short of a
-    // finished summary puts the history back exactly as it was — the rows in
-    // their places, not appended — since a fallback trim may leave it alone
-    // and the next request would otherwise reorder a prefix the cache holds.
+    // Injected background (the memory block) is held aside for rebuilding the
+    // post-compaction history. Keep `original` intact so the warm-prefix forked
+    // request sends the exact live bytes the provider already cached, and so
+    // any failure restores `messages` byte for byte.
     let original = messages.clone();
     let injected = super::context::take_injected_context(messages);
 
@@ -869,32 +1169,66 @@ pub(crate) async fn mid_turn_compact(
         return Err(CompactError::NotEnoughMessages);
     }
 
-    let compact_sections = match prepare_chat_compact_input(&messages[system_offset..boundary]) {
-        Ok(sections) => sections,
-        Err(e) => {
+    // Tier 1: Fork directly from the live warm prefix (preserving `system`,
+    // `tools`, earlier messages, `thinking_*`, `cache_key`, `cache_ttl`, and
+    // `server_tools` verbatim).
+    // Tier 2: Only when the live prefix already overflows the window, fall back
+    // to section-trimmed summarisation on the same model.
+    let prompt_tokens = before + budget.tools_tokens;
+    let (summary, usage) = match try_forked_summary(
+        provider,
+        original.clone(),
+        None,
+        tools.to_vec(),
+        params.clone(),
+        None,
+        prompt_tokens,
+        budget.context_limit,
+        cancel,
+    )
+    .await
+    {
+        Ok(answer) => (answer.text, answer.usage),
+        Err(ForkedSummaryError::Cancelled) => {
             *messages = original;
-            return Err(CompactError::Input(e));
+            return Err(CompactError::Provider("Compaction cancelled".into()));
+        }
+        Err(ForkedSummaryError::NoRoom(why)) => {
+            tracing::warn!(
+                model = %params.model,
+                reason = %why,
+                "mid-turn warm-prefix compaction does not fit window; falling back to section-trimmed summary"
+            );
+            let compact_sections = match prepare_chat_compact_input(&messages[system_offset..boundary]) {
+                Ok(sections) => sections,
+                Err(e) => {
+                    *messages = original;
+                    return Err(CompactError::Input(e));
+                }
+            };
+            let compact_params = without_thinking(params.clone());
+            match compact_with_retry(
+                provider,
+                COMPACT_PROMPT,
+                &compact_sections,
+                &compact_params,
+                budget,
+                cancel,
+            )
+            .await
+            {
+                Ok(done) => done,
+                Err(e) => {
+                    *messages = original;
+                    return Err(CompactError::Provider(e));
+                }
+            }
+        }
+        Err(ForkedSummaryError::Failed(e)) => {
+            *messages = original;
+            return Err(CompactError::Provider(e));
         }
     };
-
-    // Inherits the turn's own parameters — they already passed the capability
-    // filter for this model.
-    let compact_params = without_thinking(params.clone());
-
-    // Mid-turn compaction happens inside a running turn and has no row of its
-    // own to hang a cost on. What it spent is dropped here and recorded by the
-    // standalone path only — a known gap, narrower than the one it replaced.
-    // This exit once returned without restoring anything, so a failed summary
-    // left the fallback trim working on a history with the memory, checklist
-    // and catalogs missing — blocks the database records as delivered.
-    let (summary, _usage) =
-        match compact_with_retry(provider, COMPACT_PROMPT, &compact_sections, &compact_params, budget).await {
-            Ok(done) => done,
-            Err(e) => {
-                *messages = original;
-                return Err(CompactError::Provider(e));
-            }
-        };
 
     let file_context = extract_recent_files_from_chat(messages);
     let summary_with_context = if file_context.is_empty() {
@@ -916,7 +1250,94 @@ pub(crate) async fn mid_turn_compact(
     *messages = new_messages;
 
     let after = budget.counter.count_messages(messages);
-    Ok(before.saturating_sub(after))
+    Ok(MidTurnCompactOutcome {
+        reclaimed: before.saturating_sub(after),
+        summary: summary_with_context,
+        usage,
+    })
+}
+
+/// Persist a mid-turn compaction summary row (anchored to the kept tail in DB)
+/// and record its side-request cost in `audit_messages` so SQLite and the UI
+/// context gauge stay in sync with the compacted in-memory transcript.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn persist_mid_turn_summary(
+    db: &Db,
+    conversation_id: &str,
+    turn_id: Option<&str>,
+    head_id: Option<&str>,
+    keep_recent: usize,
+    counter: &TokenCounter,
+    summary: &str,
+    usage: Option<provider::TokenUsage>,
+    provider_id: Option<&str>,
+    provider_name: Option<&str>,
+    model_id: &str,
+) -> Result<Option<String>, String> {
+    let ctx = db
+        .read(async |tx| {
+            let history = sea_ops::message::list(tx, conversation_id).await?;
+            let resolved_head = match head_id {
+                Some(id) => Some(id.to_string()),
+                None => sea_ops::conversation::get(tx, conversation_id)
+                    .await?
+                    .and_then(|c| c.head_message_id),
+            };
+            Ok::<_, DbErr>(sea_ops::message::active_context(&history, resolved_head.as_deref()))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let active_messages: Vec<&db::entity::message::Model> = ctx.path.iter().filter(|m| m.role != "context").collect();
+    let boundary_idx = compact_boundary(&active_messages, keep_recent, counter);
+    if boundary_idx == 0 || boundary_idx >= active_messages.len() {
+        return Ok(None);
+    }
+    let anchor_id = active_messages[boundary_idx].id.clone();
+    let path_ids: Vec<String> = ctx.path.iter().map(|m| m.id.clone()).collect();
+
+    db.write(async |tx| {
+        sea_ops::message::delete_summaries_anchored_in(tx, conversation_id, &path_ids).await?;
+        let msg_id = uuid::Uuid::new_v4().to_string();
+        let mut row = sea_ops::message::new_row(&msg_id, conversation_id, "user", summary, now_ms());
+        row.sort_order = -1;
+        row.is_compact_summary = SqlBool::TRUE;
+        row.compact_anchor_id = Some(anchor_id.clone());
+        sea_ops::message::insert(tx, row).await?;
+
+        if let Some(usage) = usage {
+            let cost = db::sea::ops::audit::SideRequestCost {
+                role: db::sea::ops::audit::COMPACTION_ROLE,
+                message_id: &msg_id,
+                conversation_id,
+                turn_id,
+                provider_id,
+                provider_name,
+                model_id: Some(model_id),
+                usage: db::models::message::MessageUsage {
+                    input_tokens: usage.prompt_tokens,
+                    output_tokens: usage.completion_tokens,
+                    cache_read_tokens: usage.cache_read_tokens,
+                    cache_write_tokens: usage.cache_write_tokens,
+                    cache_write_1h_tokens: usage.cache_write_1h_tokens,
+                    server_tool_calls: usage.billable_tool_calls,
+                },
+                peak_prompt_tokens: usage.prompt_tokens,
+                summary: "mid-turn compaction",
+            };
+            if let Err(e) = tx
+                .nested(async |tx| sea_ops::audit::record_side_request(tx, cost).await)
+                .await
+            {
+                tracing::warn!(error = %e, "could not record what the mid-turn compaction cost");
+            }
+        }
+        Ok::<_, DbErr>(())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(Some(anchor_id))
 }
 
 pub(crate) async fn mid_turn_compact_remote(
@@ -930,7 +1351,13 @@ pub(crate) async fn mid_turn_compact_remote(
 
     let injected = super::context::take_injected_context(messages);
 
-    let compact_params = without_thinking(params.clone());
+    // Preserve thinking / cache_key / cache_ttl / server_tools verbatim so
+    // remote compaction reuses the warm prefix cache instead of invalidating it.
+    let compact_params = provider::ChatParams {
+        cache_read_only_tail: true,
+        allow_server_store: false,
+        ..params.clone()
+    };
     let result = match provider.compact_remote(messages, &compact_params).await {
         Ok(r) => r,
         Err(crate::provider::ProviderError::NotImplemented(_)) => {
@@ -1164,11 +1591,19 @@ mod tests {
 
         async fn stream_chat_with_tools(
             &self,
-            _messages: Vec<ChatMessage>,
-            _tools: Vec<ToolDefinition>,
-            _params: provider::ChatParams,
+            messages: Vec<ChatMessage>,
+            tools: Vec<ToolDefinition>,
+            params: provider::ChatParams,
         ) -> Result<ChatStream, ProviderError> {
-            unreachable!("compaction does not stream")
+            let answer = self.chat_with_tools(messages, tools, params).await?;
+            let events = vec![
+                Ok(provider::StreamEvent::Text { content: answer.text }),
+                Ok(provider::StreamEvent::Stop {
+                    usage: answer.usage,
+                    reason: "stop".into(),
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
         }
 
         async fn chat(
@@ -1176,19 +1611,15 @@ mod tests {
             _messages: Vec<ChatMessage>,
             _params: provider::ChatParams,
         ) -> Result<String, ProviderError> {
-            unreachable!("compaction needs the usage, so it goes through chat_with_tools")
+            unreachable!("compaction streams through stream_chat_with_tools")
         }
 
-        /// Still no tools — the list is always empty. This is the path because
-        /// it is the one that returns usage, which is what makes a summary
-        /// something the ledger can see.
         async fn chat_with_tools(
             &self,
             messages: Vec<ChatMessage>,
-            tools: Vec<ToolDefinition>,
+            _tools: Vec<ToolDefinition>,
             params: provider::ChatParams,
         ) -> Result<crate::provider::AgentResponse, ProviderError> {
-            assert!(tools.is_empty(), "compaction offers no tools");
             let input = budget().counter.count_messages(&messages);
             self.sent.lock().unwrap().push((input, params.max_tokens));
             match self.fails.lock().unwrap().pop_front() {
@@ -1261,7 +1692,16 @@ mod tests {
             messages.iter().map(|m| (m.role.clone(), m.content.clone())).collect()
         };
         let before = shape(&messages);
-        let result = mid_turn_compact(&mut messages, &budget(), &prov, &provider::ChatParams::default(), 10).await;
+        let result = mid_turn_compact(
+            &mut messages,
+            &[],
+            &budget(),
+            &prov,
+            &provider::ChatParams::default(),
+            10,
+            None,
+        )
+        .await;
         assert!(matches!(result, Err(CompactError::Provider(_))), "{result:?}");
         assert_eq!(
             shape(&messages),
@@ -1283,7 +1723,7 @@ mod tests {
         };
 
         let sections = user_section("hello");
-        let out = compact_with_retry(&prov, "system", &sections, &params, &budget())
+        let out = compact_with_retry(&prov, "system", &sections, &params, &budget(), None)
             .await
             .unwrap();
 
@@ -1302,7 +1742,7 @@ mod tests {
         };
 
         let sections = user_section("hello");
-        compact_with_retry(&prov, "system", &sections, &params, &budget())
+        compact_with_retry(&prov, "system", &sections, &params, &budget(), None)
             .await
             .unwrap();
 
@@ -1322,7 +1762,7 @@ mod tests {
 
         // Comfortably inside a 32k window, but not by 16k.
         let history = history(24_000);
-        let out = compact_with_retry(&prov, "system", &history, &params, &budget())
+        let out = compact_with_retry(&prov, "system", &history, &params, &budget(), None)
             .await
             .unwrap();
 
@@ -1344,7 +1784,7 @@ mod tests {
         };
 
         let history = history(31_000);
-        let out = compact_with_retry(&prov, "system", &history, &params, &budget())
+        let out = compact_with_retry(&prov, "system", &history, &params, &budget(), None)
             .await
             .unwrap();
 
@@ -1368,7 +1808,7 @@ mod tests {
 
         // One indivisible section, larger than the window.
         let huge = vec![CompactSection::new("User", "word ".repeat(40_000))];
-        let err = compact_with_retry(&prov, "system", &huge, &params, &budget())
+        let err = compact_with_retry(&prov, "system", &huge, &params, &budget(), None)
             .await
             .expect_err("there was never room for a summary");
 
@@ -1390,7 +1830,7 @@ mod tests {
         };
 
         let sections = user_section("hello");
-        let out = compact_with_retry(&prov, "system", &sections, &params, &budget())
+        let out = compact_with_retry(&prov, "system", &sections, &params, &budget(), None)
             .await
             .unwrap();
 
@@ -1411,7 +1851,7 @@ mod tests {
         };
 
         let sections = user_section("hello");
-        let err = compact_with_retry(&prov, "system", &sections, &params, &budget())
+        let err = compact_with_retry(&prov, "system", &sections, &params, &budget(), None)
             .await
             .expect_err("401 is an answer, not a hiccup");
 
@@ -1781,12 +2221,12 @@ mod tests {
         )];
         assert!(extract_recent_files_from_chat(&msgs).contains("- src/lib.rs (edited)"));
     }
-    /// `do_compact` asks for the auxiliary model before anything else, and a
-    /// chosen one that cannot be used stops it there. Falling back would have
-    /// gone on to the assistant path — which, with no assistant and no provider,
-    /// fails with a different error, so the message is what tells them apart.
+    /// `do_compact` must never route through `auxiliary.model`: switching
+    /// models throws away the conversation's prompt cache. Even when
+    /// `auxiliary.model` points at an unusable provider, compaction stays on
+    /// the conversation's own model path.
     #[tokio::test]
-    async fn an_unusable_auxiliary_model_stops_compaction_rather_than_falling_back() {
+    async fn compaction_ignores_auxiliary_model_and_uses_conversation_model() {
         let db = crate::db::sea::sea_test_db().await;
         let dir = tempfile::tempdir().unwrap();
         let secrets = Arc::new(SecretsManager::new_with_keyring_store(
@@ -1809,8 +2249,11 @@ mod tests {
 
         let error = do_compact(&db, &secrets, "c1", None, 1, None)
             .await
-            .expect_err("nothing here can be resolved");
-        assert!(error.contains("gone:cheap"), "{error}");
+            .expect_err("no conversation provider is configured");
+        assert!(
+            !error.contains("gone:cheap"),
+            "compaction must ignore auxiliary.model: {error}"
+        );
     }
 
     type CapturedWarmRequest = (Vec<ChatMessage>, Vec<ToolDefinition>, provider::ChatParams);
@@ -1827,11 +2270,19 @@ mod tests {
 
         async fn stream_chat_with_tools(
             &self,
-            _messages: Vec<ChatMessage>,
-            _tools: Vec<ToolDefinition>,
-            _params: provider::ChatParams,
+            messages: Vec<ChatMessage>,
+            tools: Vec<ToolDefinition>,
+            params: provider::ChatParams,
         ) -> Result<ChatStream, ProviderError> {
-            unreachable!("warm compaction does not stream")
+            let answer = self.chat_with_tools(messages, tools, params).await?;
+            let events = vec![
+                Ok(provider::StreamEvent::Text { content: answer.text }),
+                Ok(provider::StreamEvent::Stop {
+                    usage: answer.usage,
+                    reason: "stop".into(),
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
         }
 
         async fn chat(
@@ -1936,5 +2387,149 @@ mod tests {
             .find(|m| m.is_compact_summary.get())
             .expect("summary persisted");
         assert!(summary_row.content.contains("warm cache summary"));
+    }
+
+    /// Cold compaction (no in-memory warm prefix, e.g. right after an app
+    /// restart) on a conversation containing persisted `ToolParts` with
+    /// unresolved `file://` image attachments must never feed raw unresolved
+    /// `ChatMessage` rows into the wire adapter. It falls straight through to
+    /// same-model `compact_with_retry`, which converts persisted media parts
+    /// to text descriptions safely.
+    #[tokio::test]
+    async fn cold_compaction_with_unresolved_tool_parts_does_not_fail_adapter() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16 * 1024];
+            let _ = socket.read(&mut buf).await;
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"cold summary ok\"},\"finish_reason\":null}]}\n\n\
+                        data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                        data: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let db = crate::db::sea::sea_test_db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(SecretsManager::new_with_keyring_store(
+            dir.path().to_path_buf(),
+            Arc::new(crate::keyring::test_support::MockKeyringStore::new()),
+        ));
+        secrets
+            .set(
+                &crate::secrets::SecretScope::Global,
+                &crate::secrets::SecretName::new(&crate::agent::provider_secret_name("p1")).unwrap(),
+                "sk-test",
+            )
+            .await
+            .unwrap();
+
+        let base_url = format!("http://{addr}/v1");
+        db.write(async |tx| {
+            sea_ops::provider::create(
+                tx,
+                crate::db::entity::provider::Model {
+                    id: "p1".into(),
+                    name: "Mock OpenAI".into(),
+                    provider_type: crate::provider::registry::ProviderType::Openai,
+                    base_url,
+                    is_enabled: crate::db::types::SqlBool::TRUE,
+                    sort_order: 0,
+                    created_at: 0,
+                    updated_at: 0,
+                    api_format: crate::provider::registry::ApiFormat::ChatCompletions,
+                    catalog_id: None,
+                    credential_kind: crate::provider::registry::CredentialKind::ApiKey,
+                    transport_profile: crate::provider::registry::TransportProfile::Standard,
+                    icon: None,
+                    codex_request_shape: crate::db::types::SqlBool::FALSE,
+                    local_backend: None,
+                    capability_domain: crate::provider::CapabilityDomain::Chat,
+                    config_json: None,
+                },
+            )
+            .await?;
+            sea_ops::model_config::seed_flat(
+                tx,
+                &sea_ops::model_config::FlatModelConfig {
+                    id: "mc1",
+                    provider_id: "p1",
+                    model_id: "gpt-4o",
+                    context_window: 128_000,
+                    compact_threshold: 100_000,
+                    max_output_tokens: Some(16_384),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            sea_ops::conversation::create(tx, "c-cold", None, None, None, 1).await?;
+
+            // Build a conversation containing an unresolved `ToolParts` image
+            // attachment before the tail boundary.
+            let mut parent: Option<String> = None;
+            let u0 = sea_ops::message::new_row("m0", "c-cold", "user", &"inspect screenshot ".repeat(30), 1);
+            parent = Some(sea_ops::message::append(tx, u0, parent.as_deref()).await?.id);
+
+            let mut a1 = sea_ops::message::new_row("m1", "c-cold", "assistant", "calling tool", 2);
+            a1.provider_id = Some("p1".into());
+            a1.model_id = Some("gpt-4o".into());
+            a1.tool_calls = Some(
+                serde_json::to_string(&vec![provider::ToolCall {
+                    id: "call_img".into(),
+                    name: "read_image".into(),
+                    arguments: "{}".into(),
+                }])
+                .unwrap(),
+            );
+            parent = Some(sea_ops::message::append(tx, a1, parent.as_deref()).await?.id);
+
+            let tool_parts_json = serde_json::json!([
+                { "type": "text", "text": "screenshot captured" },
+                { "type": "image_url", "image_url": { "url": "file:///attachments/c-cold/screen.png" } }
+            ])
+            .to_string();
+            let mut t2 = sea_ops::message::new_row("m2", "c-cold", "tool", &tool_parts_json, 3);
+            t2.tool_call_id = Some("call_img".into());
+            t2.schema_version = crate::agent::tool_media::TOOL_PARTS_SCHEMA_VERSION;
+            parent = Some(sea_ops::message::append(tx, t2, parent.as_deref()).await?.id);
+
+            let mut a3 = sea_ops::message::new_row("m3", "c-cold", "assistant", &"analysis ".repeat(40), 4);
+            a3.provider_id = Some("p1".into());
+            a3.model_id = Some("gpt-4o".into());
+            parent = Some(sea_ops::message::append(tx, a3, parent.as_deref()).await?.id);
+
+            let u4 = sea_ops::message::new_row("m4", "c-cold", "user", &"follow-up ".repeat(40), 5);
+            parent = Some(sea_ops::message::append(tx, u4, parent.as_deref()).await?.id);
+
+            let mut a5 = sea_ops::message::new_row("m5", "c-cold", "assistant", &"recent reply ".repeat(40), 6);
+            a5.provider_id = Some("p1".into());
+            a5.model_id = Some("gpt-4o".into());
+            sea_ops::message::append(tx, a5, parent.as_deref()).await?;
+
+            Ok::<_, DbErr>(())
+        })
+        .await
+        .unwrap();
+
+        let anchor = do_compact_with_options(&db, &secrets, "c-cold", None, 60, CompactOptions::default())
+            .await
+            .expect("cold compaction with ToolParts attachment must succeed");
+        assert!(!anchor.is_empty());
+
+        let rows = sea_ops::message::list(&db, "c-cold").await.unwrap();
+        let summary = rows
+            .iter()
+            .find(|m| m.is_compact_summary.get())
+            .expect("summary persisted");
+        assert!(summary.content.contains("cold summary ok"));
+
+        let _ = server.await;
     }
 }

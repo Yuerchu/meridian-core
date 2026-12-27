@@ -9,6 +9,19 @@ use http::HeaderMap;
 use http::Method;
 use http::StatusCode;
 use std::sync::OnceLock;
+use std::time::Duration;
+
+/// TCP + TLS handshake ceiling for the shared provider HTTP client.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// OS-level TCP keepalive interval so half-open NAT/TUN/proxy sockets fail
+/// instead of hanging forever.
+pub const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+/// Default total timeout for non-streaming requests that do not specify one.
+pub const DEFAULT_EXECUTE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Default ceiling for waiting on HTTP response headers on a streaming request
+/// that does not specify an explicit total timeout. Once headers arrive, the
+/// SSE consumer enforces chunk-level idle timeouts instead of a total cap.
+pub const DEFAULT_STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub type ByteStream = BoxStream<'static, Result<Bytes, TransportError>>;
 
@@ -51,12 +64,22 @@ impl ReqwestTransport {
     pub fn shared() -> Self {
         static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
         let client = CLIENT
-            .get_or_init(|| reqwest::Client::builder().build().unwrap_or_default())
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .tcp_keepalive(TCP_KEEPALIVE)
+                    .build()
+                    .unwrap_or_default()
+            })
             .clone();
         Self::new(client)
     }
 
-    fn build(&self, req: &Request) -> Result<reqwest::RequestBuilder, TransportError> {
+    fn build(
+        &self,
+        req: &Request,
+        default_timeout: Option<Duration>,
+    ) -> Result<reqwest::RequestBuilder, TransportError> {
         let prepared = req.prepare_body_for_send().map_err(TransportError::Build)?;
 
         let mut builder = self.client.request(
@@ -64,7 +87,7 @@ impl ReqwestTransport {
             &req.url,
         );
 
-        if let Some(timeout) = req.timeout {
+        if let Some(timeout) = req.timeout.or(default_timeout) {
             builder = builder.timeout(timeout);
         }
 
@@ -137,7 +160,7 @@ impl HttpTransport for ReqwestTransport {
 impl ReqwestTransport {
     async fn execute_once(&self, req: Request) -> Result<Response, TransportError> {
         let url = req.url.clone();
-        let builder = self.build(&req)?;
+        let builder = self.build(&req, Some(DEFAULT_EXECUTE_TIMEOUT))?;
         let resp = builder.send().await.map_err(Self::map_error)?;
         let status = resp.status();
         let headers = resp.headers().clone();
@@ -161,8 +184,19 @@ impl ReqwestTransport {
 
     async fn stream_once(&self, req: Request) -> Result<StreamResponse, TransportError> {
         let url = req.url.clone();
-        let builder = self.build(&req)?;
-        let resp = builder.send().await.map_err(Self::map_error)?;
+        let has_explicit_timeout = req.timeout.is_some();
+        let builder = self.build(&req, None)?;
+        let resp = if has_explicit_timeout {
+            builder.send().await.map_err(Self::map_error)?
+        } else {
+            tokio::time::timeout(DEFAULT_STREAM_HEADER_TIMEOUT, builder.send())
+                .await
+                .map_err(|_| {
+                    tracing::warn!(kind = "timeout", "provider request could not be completed");
+                    TransportError::Timeout
+                })?
+                .map_err(Self::map_error)?
+        };
         let status = resp.status();
         let headers = resp.headers().clone();
         if !status.is_success() {
@@ -224,6 +258,36 @@ mod tests {
                 }
                 other => panic!("lost HTTP classification: {other:?}"),
             }
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_server_hits_timeout_on_execute_and_stream() {
+        for streaming in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let _ = release_rx.await;
+            });
+            let transport = ReqwestTransport::new(reqwest::Client::builder().no_proxy().build().unwrap());
+            let mut request = Request::new(Method::POST, format!("http://{address}"));
+            request.retry = None;
+            request.timeout = Some(Duration::from_millis(120));
+            let err = if streaming {
+                transport.stream(request).await.err().unwrap()
+            } else {
+                transport.execute(request).await.unwrap_err()
+            };
+            assert!(
+                matches!(err, TransportError::Timeout),
+                "expected Timeout for streaming={streaming}, got {err:?}"
+            );
+            let _ = release_tx.send(());
             server.await.unwrap();
         }
     }
