@@ -527,6 +527,36 @@ impl TurnCoordinator {
         }
     }
 
+    /// True if any conversation currently has a running turn (used by idle
+    /// auto-lock deferral so an active response can finish before locking).
+    pub fn has_active_turns(&self) -> bool {
+        let map = self.lock();
+        map.by_conversation.values().any(|occ| matches!(occ, Occupant::Turn(_)))
+    }
+
+    /// Cancel every active turn and cancellable mutation across all
+    /// conversations (used during immediate vault lock teardown).
+    pub fn cancel_all_turns(&self) -> usize {
+        let map = self.lock();
+        let mut cancelled = 0usize;
+        for occupant in map.by_conversation.values() {
+            match occupant {
+                Occupant::Turn(t) => {
+                    t.cancel.cancel();
+                    cancelled += 1;
+                }
+                Occupant::Mutation {
+                    cancel: Some(cancel), ..
+                } => {
+                    cancel.cancel();
+                    cancelled += 1;
+                }
+                Occupant::Mutation { cancel: None, .. } => {}
+            }
+        }
+        cancelled
+    }
+
     /// Which turn is running on that conversation, if any.
     ///
     /// The live answer to a question the database cannot give. A turn's row says

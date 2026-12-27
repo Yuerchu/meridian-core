@@ -24,7 +24,7 @@ use crate::db::sea::DbErr;
 use crate::db::types::SqlBool;
 use crate::events::EventBus;
 use crate::provider::registry::{ApiFormat, CredentialKind, ProviderType, TransportProfile};
-use crate::secrets::{SecretName, SecretScope, SecretsManager};
+use crate::secrets::{SecretName, SecretScope, SecretsManager, VaultSlotKdfKind};
 use crate::services::{Paths, Services, ServicesInner};
 use crate::sleep_inhibitor::AppSleepInhibitor;
 use crate::state::{AppSubAgentInboxes, ApprovalWaiters, PlanReviewWaiters, VoiceState};
@@ -92,6 +92,79 @@ impl ServicesBuilder {
             services.register_turn_hook(hook);
         }
         Ok(services)
+    }
+}
+
+/// Startup pre-flight result telling the shell whether it can silently
+/// bootstrap, must show the Passphrase Lock Screen, or must enter Safe Mode
+/// Recovery without panicking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultStartupProbe {
+    /// Silent OS keyring startup (fresh install, legacy plaintext migration, or
+    /// encrypted DB with an `os-keyring` slot and `lock_on_startup == false`).
+    AutoUnlock,
+    /// Encrypted DB protected by a `PassphraseScrypt` slot — boot directly into
+    /// the Lock Screen without touching the OS keyring or opening `meridian.db`.
+    LockedPassphrase,
+    /// Encrypted DB cannot be opened automatically (missing/corrupted
+    /// `local.vault`, unknown/empty key slots, or broken metadata) — boot into
+    /// GUI Safe Mode so the user can recover with their Recovery Key.
+    NeedsRecovery { reason: String },
+}
+
+/// Inspect `{data_dir}` on disk before running [`bootstrap`] so the Tauri shell
+/// can decide whether to boot unlocked, locked, or in GUI Safe Mode without
+/// blocking `setup()` or panicking.
+pub fn probe_vault_startup(data_dir: &std::path::Path) -> VaultStartupProbe {
+    let db_path = data_dir.join("meridian.db");
+    if let Err(err) = db::sea::cipher::recover_interrupted_migration(&db_path) {
+        return VaultStartupProbe::NeedsRecovery {
+            reason: format!("could not recover interrupted encryption migration: {err}"),
+        };
+    }
+    let db_state = match db::sea::cipher::inspect_db_file(&db_path) {
+        Ok(state) => state,
+        Err(err) => {
+            return VaultStartupProbe::NeedsRecovery {
+                reason: format!("could not inspect database file: {err}"),
+            };
+        }
+    };
+    if db_state != db::sea::cipher::DbFileState::Encrypted {
+        return VaultStartupProbe::AutoUnlock;
+    }
+
+    let slots = match crate::secrets::inspect_vault_slots_on_disk(data_dir) {
+        Ok(slots) => slots,
+        Err(err) => {
+            return VaultStartupProbe::NeedsRecovery {
+                reason: format!("could not read local.vault metadata: {err}"),
+            };
+        }
+    };
+    if slots.is_empty() {
+        return VaultStartupProbe::NeedsRecovery {
+            reason: "meridian.db is encrypted, but local.vault is missing or has no key slots.".into(),
+        };
+    }
+
+    let has_passphrase = slots.iter().any(|s| s.kdf_kind == VaultSlotKdfKind::PassphraseScrypt);
+    let has_keyring = slots.iter().any(|s| s.kdf_kind == VaultSlotKdfKind::KeyringHkdfSha256);
+
+    let lock_policy = crate::secrets::vault_state::read_vault_state(data_dir)
+        .ok()
+        .flatten()
+        .map(|s| s.lock_policy)
+        .unwrap_or_default();
+
+    if has_passphrase && (!has_keyring || lock_policy.lock_on_startup) {
+        return VaultStartupProbe::LockedPassphrase;
+    }
+    if has_keyring {
+        return VaultStartupProbe::AutoUnlock;
+    }
+    VaultStartupProbe::NeedsRecovery {
+        reason: "local.vault has no supported unlock slot.".into(),
     }
 }
 
@@ -189,13 +262,26 @@ pub async fn bootstrap_with_secrets(
         let _ = db::sea::cipher::cleanup_stale_backup_if_verified(&db_path, &db_key).await?;
     }
 
-    // Persist non-secret vault metadata (preserving prior Recovery Key backup timestamp if same DEK).
+    // Persist non-secret vault metadata (preserving prior Recovery Key backup timestamp and lock policy).
     let fingerprint = crate::secrets::recovery::dek_fingerprint(&dek);
     let existing_state = crate::secrets::vault_state::read_vault_state(&data_dir).ok().flatten();
     let backed_up_at = existing_state
+        .as_ref()
         .filter(|s| s.dek_fingerprint == fingerprint)
         .and_then(|s| s.recovery_key_backed_up_at);
-    let next_state = crate::secrets::vault_state::VaultStateMetadata::new_encrypted(fingerprint, backed_up_at);
+    let mut lock_policy = existing_state.map(|s| s.lock_policy).unwrap_or_default();
+    if let Ok(slots) = mgr.list_vault_slots().await {
+        let has_passphrase = slots.iter().any(|s| s.kdf_kind == VaultSlotKdfKind::PassphraseScrypt);
+        lock_policy.passphrase_enabled = has_passphrase;
+        if !has_passphrase {
+            lock_policy.lock_on_startup = false;
+        }
+    }
+    let next_state = crate::secrets::vault_state::VaultStateMetadata::new_encrypted_with_policy(
+        fingerprint,
+        backed_up_at,
+        lock_policy,
+    );
     if let Err(error) = crate::secrets::vault_state::write_vault_state(&data_dir, &next_state) {
         tracing::warn!(error = %error, "could not persist vault-state.json");
     }
@@ -897,6 +983,66 @@ mod tests {
         assert_eq!(
             hydrated_mcp2.env.map(Json::into_inner),
             Some(BTreeMap::from([("MCP_ENV".into(), "env-secret".into())]))
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_vault_startup_distinguishes_auto_unlock_locked_and_safe_mode() {
+        use std::sync::Arc;
+
+        use crate::keyring::SuppliedPassphraseStore;
+        use crate::keyring::test_support::MockKeyringStore;
+        use crate::secrets::SecretsManager;
+
+        crate::logging::init_early();
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Fresh install -> AutoUnlock.
+        assert_eq!(
+            super::probe_vault_startup(dir.path()),
+            super::VaultStartupProbe::AutoUnlock
+        );
+
+        // 2. Boot with keyring -> encrypted DB + keyring slot -> AutoUnlock.
+        let keyring = Arc::new(MockKeyringStore::new());
+        let secrets = Arc::new(SecretsManager::new_with_keyring_store(
+            dir.path().to_path_buf(),
+            keyring,
+        ));
+        let services = super::bootstrap_with_secrets(dir.path().to_path_buf(), crate::events::EventBus::new(), secrets)
+            .await
+            .unwrap();
+        services.db.checkpoint_and_close().await.unwrap();
+        drop(services);
+        assert_eq!(
+            super::probe_vault_startup(dir.path()),
+            super::VaultStartupProbe::AutoUnlock
+        );
+
+        // 3. Delete local.vault while meridian.db is encrypted -> NeedsRecovery (Safe Mode).
+        let vault_path = dir.path().join("secrets").join("local.vault");
+        std::fs::remove_file(&vault_path).unwrap();
+        assert!(matches!(
+            super::probe_vault_startup(dir.path()),
+            super::VaultStartupProbe::NeedsRecovery { .. }
+        ));
+
+        // 4. Separate dir with passphrase-only slot -> LockedPassphrase.
+        let dir_pp = tempfile::tempdir().unwrap();
+        let pp_store = SuppliedPassphraseStore::for_vault_unlock("phase3-startup-pass").unwrap();
+        let pp_secrets = Arc::new(SecretsManager::new_with_keyring_store(
+            dir_pp.path().to_path_buf(),
+            Arc::new(pp_store),
+        ));
+        let pp_services =
+            super::bootstrap_with_secrets(dir_pp.path().to_path_buf(), crate::events::EventBus::new(), pp_secrets)
+                .await
+                .unwrap();
+        pp_services.db.checkpoint_and_close().await.unwrap();
+        drop(pp_services);
+        assert_eq!(
+            super::probe_vault_startup(dir_pp.path()),
+            super::VaultStartupProbe::LockedPassphrase
         );
     }
 }

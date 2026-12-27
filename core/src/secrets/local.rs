@@ -20,15 +20,16 @@ use tracing::{info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::envelope::{
-    KekCache, KeySlot, KeySlotKdf, SecretKeyBytes, VaultEnvelope, build_key_slot, open_vault, open_vault_with_dek,
-    primary_slot_id_for_kind, reseal_payload, seal_new_vault, seal_new_vault_returning_dek, seal_new_vault_with_dek,
+    DEFAULT_KEYRING_SLOT_ID, KekCache, KeySlot, KeySlotKdf, SecretKeyBytes, USER_PASSPHRASE_SLOT_ID, VaultEnvelope,
+    build_key_slot, open_vault, open_vault_with_dek, primary_slot_id_for_kind, reseal_payload, seal_new_vault,
+    seal_new_vault_returning_dek, seal_new_vault_with_dek,
 };
 use super::private_fs::{create_private_dir_all, write_private_atomically};
 use super::{
-    SecretListEntry, SecretName, SecretScope, SecretsBackend, VaultDekOutcome, VaultSlotKdfKind, VaultSlotSummary,
-    compute_keyring_account, keyring_service,
+    SecretListEntry, SecretName, SecretScope, SecretsBackend, SecretsManager, VaultDekOutcome, VaultSlotKdfKind,
+    VaultSlotSummary, compute_keyring_account, keyring_service,
 };
-use crate::keyring::{KeyMaterialKind, KeyringStore};
+use crate::keyring::{DefaultKeyringStore, KeyMaterialKind, KeyringStore, SuppliedPassphraseStore};
 
 const SECRETS_SCHEMA_VERSION: u8 = 1;
 const LOCAL_VAULT_FILENAME: &str = "local.vault";
@@ -382,26 +383,308 @@ impl LocalSecretsBackend {
 
     fn list_vault_slots_sync(&self) -> Result<Vec<VaultSlotSummary>> {
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let vault_path = self.vault_path();
-        if !vault_path.exists() {
-            return Ok(Vec::new());
+        inspect_vault_slots_on_disk(&self.data_dir)
+    }
+
+    fn clear_in_memory_secrets_sync(&self) {
+        self.kek_cache.clear();
+        self.keyring_store.clear_cached_secret();
+    }
+
+    /// Replace any silent `os-keyring` slot with a `user-passphrase`
+    /// (`PassphraseScrypt`) slot wrapping the same Master DEK, delete the old OS
+    /// keyring secret, and return a new [`SecretsManager`] bound to the
+    /// passphrase.
+    fn enable_passphrase_lock_sync(
+        &self,
+        new_passphrase: &str,
+        os_keyring: Arc<dyn KeyringStore>,
+    ) -> Result<Arc<SecretsManager>> {
+        let store = SuppliedPassphraseStore::for_vault_unlock(new_passphrase).map_err(anyhow::Error::msg)?;
+        let normalized = store
+            .load(keyring_service(), "user-passphrase")
+            .map_err(|e| anyhow::anyhow!(e.message()))?
+            .ok_or_else(|| anyhow::anyhow!("passphrase store returned empty secret"))?;
+        let normalized = Zeroizing::new(normalized);
+
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let loaded = self.load_vault_locked()?;
+        let (existing_slots, dek) = loaded
+            .state
+            .ok_or_else(|| anyhow::anyhow!("encrypted vault has not been initialized yet"))?;
+
+        let new_cache = KekCache::new();
+        let passphrase_slot = build_key_slot(
+            &dek,
+            USER_PASSPHRASE_SLOT_ID,
+            normalized.as_bytes(),
+            KeyMaterialKind::UserPassphrase,
+            &new_cache,
+        )?;
+        let mut slots: Vec<KeySlot> = existing_slots
+            .into_iter()
+            .filter(|s| s.id != DEFAULT_KEYRING_SLOT_ID && s.id != USER_PASSPHRASE_SLOT_ID)
+            .collect();
+        slots.insert(0, passphrase_slot);
+
+        let plaintext = Zeroizing::new(serde_json::to_vec(&loaded.file).context("failed to serialize secrets file")?);
+        let envelope = reseal_payload(slots, &dek, &plaintext)?;
+        let encoded = serde_json::to_vec(&envelope).context("failed to serialize secrets vault")?;
+        write_private_atomically(&self.vault_path(), &encoded)?;
+
+        // Best-effort remove the old silent OS keyring entry so another process
+        // cannot read it while Meridian is locked.
+        let account = compute_keyring_account(&self.data_dir);
+        if let Err(err) = os_keyring.delete(keyring_service(), &account) {
+            warn!(error = %err, "enabled passphrase lock, but could not delete prior OS keyring entry");
         }
+        info!("enabled interactive PassphraseScrypt vault lock slot");
+        Ok(Arc::new(SecretsManager::new_with_keyring_store(
+            self.data_dir.clone(),
+            Arc::new(store),
+        )))
+    }
+
+    /// Verify `current_passphrase`, replace the `user-passphrase` slot with
+    /// `new_passphrase`, and return a new [`SecretsManager`] bound to the new
+    /// passphrase.
+    fn change_passphrase_sync(&self, current_passphrase: &str, new_passphrase: &str) -> Result<Arc<SecretsManager>> {
+        let new_store = SuppliedPassphraseStore::for_vault_unlock(new_passphrase).map_err(anyhow::Error::msg)?;
+        let new_secret = Zeroizing::new(
+            new_store
+                .load(keyring_service(), "user-passphrase")
+                .map_err(|e| anyhow::anyhow!(e.message()))?
+                .ok_or_else(|| anyhow::anyhow!("passphrase store returned empty secret"))?,
+        );
+
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let vault_path = self.vault_path();
         let raw = fs::read(&vault_path)
             .with_context(|| format!("failed to read secrets vault at {}", vault_path.display()))?;
-        let envelope: VaultEnvelope = serde_json::from_slice(&raw)
+        let existing: VaultEnvelope = serde_json::from_slice(&raw)
             .with_context(|| format!("failed to parse secrets vault at {}", vault_path.display()))?;
-        Ok(envelope
+
+        // Verify current passphrase directly against `local.vault`.
+        let verify_cache = KekCache::new();
+        let opened = open_vault(
+            &existing,
+            current_passphrase.trim().as_bytes(),
+            KeyMaterialKind::UserPassphrase,
+            &verify_cache,
+        )
+        .context("current passphrase is incorrect")?;
+
+        let new_slot = build_key_slot(
+            &opened.dek,
+            USER_PASSPHRASE_SLOT_ID,
+            new_secret.as_bytes(),
+            KeyMaterialKind::UserPassphrase,
+            &verify_cache,
+        )?;
+        let mut slots: Vec<KeySlot> = existing
             .slots
             .into_iter()
-            .map(|slot| VaultSlotSummary {
-                id: slot.id,
-                kdf_kind: match slot.kdf {
-                    KeySlotKdf::KeyringHkdfSha256 { .. } => VaultSlotKdfKind::KeyringHkdfSha256,
-                    KeySlotKdf::PassphraseScrypt { .. } => VaultSlotKdfKind::PassphraseScrypt,
-                },
-            })
-            .collect())
+            .filter(|s| s.id != USER_PASSPHRASE_SLOT_ID && s.id != DEFAULT_KEYRING_SLOT_ID)
+            .collect();
+        slots.insert(0, new_slot);
+
+        let envelope = reseal_payload(slots, &opened.dek, &opened.plaintext)?;
+        let encoded = serde_json::to_vec(&envelope).context("failed to serialize secrets vault")?;
+        write_private_atomically(&vault_path, &encoded)?;
+        info!("rotated interactive PassphraseScrypt vault lock slot");
+
+        Ok(Arc::new(SecretsManager::new_with_keyring_store(
+            self.data_dir.clone(),
+            Arc::new(new_store),
+        )))
     }
+
+    /// Verify `current_passphrase`, re-bind a fresh high-entropy `os-keyring`
+    /// slot, remove `user-passphrase`, and return a [`SecretsManager`] backed
+    /// by `os_keyring`.
+    fn disable_passphrase_lock_sync(
+        &self,
+        current_passphrase: &str,
+        os_keyring: Arc<dyn KeyringStore>,
+    ) -> Result<Arc<SecretsManager>> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let vault_path = self.vault_path();
+        let raw = fs::read(&vault_path)
+            .with_context(|| format!("failed to read secrets vault at {}", vault_path.display()))?;
+        let existing: VaultEnvelope = serde_json::from_slice(&raw)
+            .with_context(|| format!("failed to parse secrets vault at {}", vault_path.display()))?;
+
+        let verify_cache = KekCache::new();
+        let opened = open_vault(
+            &existing,
+            current_passphrase.trim().as_bytes(),
+            KeyMaterialKind::UserPassphrase,
+            &verify_cache,
+        )
+        .context("current passphrase is incorrect")?;
+
+        let account = compute_keyring_account(&self.data_dir);
+        let generated = generate_passphrase()?;
+        os_keyring
+            .save(keyring_service(), &account, &generated)
+            .map_err(|err| anyhow::anyhow!(err.message()))
+            .context("failed to persist OS keyring credential while disabling passphrase lock")?;
+
+        let keyring_slot = build_key_slot(
+            &opened.dek,
+            DEFAULT_KEYRING_SLOT_ID,
+            generated.as_bytes(),
+            KeyMaterialKind::HighEntropyKeyring,
+            &verify_cache,
+        )?;
+        let mut slots: Vec<KeySlot> = existing
+            .slots
+            .into_iter()
+            .filter(|s| s.id != USER_PASSPHRASE_SLOT_ID && s.id != DEFAULT_KEYRING_SLOT_ID)
+            .collect();
+        slots.insert(0, keyring_slot);
+
+        let envelope = reseal_payload(slots, &opened.dek, &opened.plaintext)?;
+        let encoded = serde_json::to_vec(&envelope).context("failed to serialize secrets vault")?;
+        write_private_atomically(&vault_path, &encoded)?;
+        info!("disabled passphrase lock and restored OS keyring vault slot");
+
+        Ok(Arc::new(SecretsManager::new_with_keyring_store(
+            self.data_dir.clone(),
+            os_keyring,
+        )))
+    }
+}
+
+/// Read non-secret key slot metadata directly from `{data_dir}/secrets/local.vault`
+/// without unlocking the vault or touching the OS keyring.
+pub fn inspect_vault_slots_on_disk(data_dir: &std::path::Path) -> Result<Vec<VaultSlotSummary>> {
+    let vault_path = data_dir.join("secrets").join(LOCAL_VAULT_FILENAME);
+    if !vault_path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw =
+        fs::read(&vault_path).with_context(|| format!("failed to read secrets vault at {}", vault_path.display()))?;
+    let envelope: VaultEnvelope = serde_json::from_slice(&raw)
+        .with_context(|| format!("failed to parse secrets vault at {}", vault_path.display()))?;
+    Ok(envelope
+        .slots
+        .into_iter()
+        .map(|slot| VaultSlotSummary {
+            id: slot.id,
+            kdf_kind: match slot.kdf {
+                KeySlotKdf::KeyringHkdfSha256 { .. } => VaultSlotKdfKind::KeyringHkdfSha256,
+                KeySlotKdf::PassphraseScrypt { .. } => VaultSlotKdfKind::PassphraseScrypt,
+            },
+        })
+        .collect())
+}
+
+/// Verify a user passphrase against `{data_dir}/secrets/local.vault` on disk
+/// and return an unlocked [`SecretsManager`] backed by that passphrase.
+pub fn unlock_vault_with_passphrase_sync(data_dir: PathBuf, passphrase: &str) -> Result<Arc<SecretsManager>> {
+    let store = SuppliedPassphraseStore::for_vault_unlock(passphrase).map_err(anyhow::Error::msg)?;
+    let secret = Zeroizing::new(
+        store
+            .load(keyring_service(), "user-passphrase")
+            .map_err(|e| anyhow::anyhow!(e.message()))?
+            .ok_or_else(|| anyhow::anyhow!("passphrase store returned empty secret"))?,
+    );
+    let vault_path = data_dir.join("secrets").join(LOCAL_VAULT_FILENAME);
+    if !vault_path.exists() {
+        bail!("secrets vault does not exist at {}", vault_path.display());
+    }
+    let raw =
+        fs::read(&vault_path).with_context(|| format!("failed to read secrets vault at {}", vault_path.display()))?;
+    let envelope: VaultEnvelope = serde_json::from_slice(&raw)
+        .with_context(|| format!("failed to parse secrets vault at {}", vault_path.display()))?;
+    let cache = KekCache::new();
+    let _opened = open_vault(&envelope, secret.as_bytes(), KeyMaterialKind::UserPassphrase, &cache)
+        .context("incorrect vault passphrase")?;
+    Ok(Arc::new(SecretsManager::new_with_keyring_store(
+        data_dir,
+        Arc::new(store),
+    )))
+}
+
+/// Re-seal `{data_dir}/secrets/local.vault` (or create a fresh empty one if the
+/// file was deleted) from a verified Master DEK, binding either a new user
+/// passphrase slot or a fresh OS keyring slot.
+pub fn recover_vault_with_dek_sync(
+    data_dir: PathBuf,
+    dek: &SecretKeyBytes,
+    new_passphrase: Option<&str>,
+    os_keyring: Arc<dyn KeyringStore>,
+) -> Result<Arc<SecretsManager>> {
+    let secrets_dir = data_dir.join("secrets");
+    let vault_path = secrets_dir.join(LOCAL_VAULT_FILENAME);
+    let cache = KekCache::new();
+
+    let (target_slot, manager, drop_slot_id): (KeySlot, Arc<SecretsManager>, &str) =
+        if let Some(passphrase) = new_passphrase {
+            let store = SuppliedPassphraseStore::for_vault_unlock(passphrase).map_err(anyhow::Error::msg)?;
+            let secret = Zeroizing::new(
+                store
+                    .load(keyring_service(), "user-passphrase")
+                    .map_err(|e| anyhow::anyhow!(e.message()))?
+                    .ok_or_else(|| anyhow::anyhow!("passphrase store returned empty secret"))?,
+            );
+            let slot = build_key_slot(
+                dek,
+                USER_PASSPHRASE_SLOT_ID,
+                secret.as_bytes(),
+                KeyMaterialKind::UserPassphrase,
+                &cache,
+            )?;
+            let mgr = Arc::new(SecretsManager::new_with_keyring_store(
+                data_dir.clone(),
+                Arc::new(store),
+            ));
+            (slot, mgr, DEFAULT_KEYRING_SLOT_ID)
+        } else {
+            let account = compute_keyring_account(&data_dir);
+            let generated = generate_passphrase()?;
+            os_keyring
+                .save(keyring_service(), &account, &generated)
+                .map_err(|err| anyhow::anyhow!(err.message()))
+                .context(
+                    "failed to persist recovered key in the OS keyring; \
+                     provide a new local passphrase to recover without an OS keyring",
+                )?;
+            let slot = build_key_slot(
+                dek,
+                DEFAULT_KEYRING_SLOT_ID,
+                generated.as_bytes(),
+                KeyMaterialKind::HighEntropyKeyring,
+                &cache,
+            )?;
+            let mgr = Arc::new(SecretsManager::new_with_keyring_store(data_dir.clone(), os_keyring));
+            (slot, mgr, USER_PASSPHRASE_SLOT_ID)
+        };
+
+    let envelope = if vault_path.exists() {
+        let raw = fs::read(&vault_path)
+            .with_context(|| format!("failed to read secrets vault at {}", vault_path.display()))?;
+        let existing: VaultEnvelope = serde_json::from_slice(&raw)
+            .with_context(|| format!("failed to parse secrets vault at {}", vault_path.display()))?;
+        let plaintext = open_vault_with_dek(&existing, dek)?;
+        let mut slots: Vec<KeySlot> = existing
+            .slots
+            .into_iter()
+            .filter(|s| s.id != target_slot.id && s.id != drop_slot_id)
+            .collect();
+        slots.insert(0, target_slot);
+        reseal_payload(slots, dek, &plaintext)?
+    } else {
+        create_private_dir_all(&secrets_dir)?;
+        let empty = SecretsFile::new_empty();
+        let plaintext = Zeroizing::new(serde_json::to_vec(&empty).context("failed to serialize empty secrets file")?);
+        reseal_payload(vec![target_slot], dek, &plaintext)?
+    };
+
+    let encoded = serde_json::to_vec(&envelope).context("failed to serialize recovered secrets vault")?;
+    write_private_atomically(&vault_path, &encoded)?;
+    Ok(manager)
 }
 
 #[async_trait::async_trait]
@@ -469,6 +752,37 @@ impl SecretsBackend for LocalSecretsBackend {
         tokio::task::spawn_blocking(move || this.list_vault_slots_sync())
             .await
             .context("local secrets list_vault_slots task failed")?
+    }
+
+    fn clear_in_memory_secrets(&self) {
+        self.clear_in_memory_secrets_sync();
+    }
+
+    async fn enable_passphrase_lock(&self, new_passphrase: &str) -> Result<Arc<SecretsManager>> {
+        let this = self.clone();
+        let new_passphrase = Zeroizing::new(new_passphrase.to_owned());
+        let os_keyring: Arc<dyn KeyringStore> = Arc::new(DefaultKeyringStore);
+        tokio::task::spawn_blocking(move || this.enable_passphrase_lock_sync(&new_passphrase, os_keyring))
+            .await
+            .context("local secrets enable_passphrase_lock task failed")?
+    }
+
+    async fn change_passphrase(&self, current_passphrase: &str, new_passphrase: &str) -> Result<Arc<SecretsManager>> {
+        let this = self.clone();
+        let current_passphrase = Zeroizing::new(current_passphrase.to_owned());
+        let new_passphrase = Zeroizing::new(new_passphrase.to_owned());
+        tokio::task::spawn_blocking(move || this.change_passphrase_sync(&current_passphrase, &new_passphrase))
+            .await
+            .context("local secrets change_passphrase task failed")?
+    }
+
+    async fn disable_passphrase_lock(&self, current_passphrase: &str) -> Result<Arc<SecretsManager>> {
+        let this = self.clone();
+        let current_passphrase = Zeroizing::new(current_passphrase.to_owned());
+        let os_keyring: Arc<dyn KeyringStore> = Arc::new(DefaultKeyringStore);
+        tokio::task::spawn_blocking(move || this.disable_passphrase_lock_sync(&current_passphrase, os_keyring))
+            .await
+            .context("local secrets disable_passphrase_lock task failed")?
     }
 }
 
@@ -864,5 +1178,91 @@ mod tests {
         assert!(parse_canonical_key("invalid").is_none());
         assert!(parse_canonical_key("global/too/many").is_none());
         assert!(parse_canonical_key("unknown/KEY").is_none());
+    }
+
+    #[tokio::test]
+    async fn passphrase_lock_lifecycle_zeroize_and_recovery_from_dek() {
+        let dir = tempfile::tempdir().unwrap();
+        let os_keyring = Arc::new(MockKeyringStore::new());
+        let backend = LocalSecretsBackend::new(dir.path().to_path_buf(), os_keyring.clone());
+        let scope = SecretScope::Global;
+        let name = SecretName::new("API_KEY").unwrap();
+
+        backend.set(&scope, &name, "sk-phase3-secret").await.unwrap();
+        let original_dek = backend.read_vault_dek().await.unwrap().unwrap();
+        assert_eq!(inspect_vault_slots_on_disk(dir.path()).unwrap().len(), 1);
+
+        // Enable interactive passphrase lock: replaces os-keyring slot & deletes OS keyring entry.
+        let pp_mgr = backend
+            .enable_passphrase_lock_sync("my-strong-passphrase", os_keyring.clone())
+            .unwrap();
+        let slots = inspect_vault_slots_on_disk(dir.path()).unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].id, USER_PASSPHRASE_SLOT_ID);
+        assert_eq!(slots[0].kdf_kind, VaultSlotKdfKind::PassphraseScrypt);
+        assert_eq!(
+            pp_mgr.get(&scope, &name).await.unwrap().as_deref(),
+            Some("sk-phase3-secret")
+        );
+        assert_eq!(pp_mgr.read_vault_dek().await.unwrap().unwrap(), original_dek);
+
+        // Old OS keyring entry was wiped, so silent backend can no longer open the vault.
+        assert!(backend.get(&scope, &name).await.is_err());
+
+        // Clearing in-memory secrets wipes cached passphrase immediately.
+        pp_mgr.clear_in_memory_secrets();
+        assert!(pp_mgr.get(&scope, &name).await.is_err());
+
+        // Wrong passphrase fails; correct passphrase unlocks cleanly.
+        assert!(unlock_vault_with_passphrase_sync(dir.path().to_path_buf(), "wrong-passphrase").is_err());
+        let unlocked = unlock_vault_with_passphrase_sync(dir.path().to_path_buf(), "my-strong-passphrase").unwrap();
+        assert_eq!(
+            unlocked.get(&scope, &name).await.unwrap().as_deref(),
+            Some("sk-phase3-secret")
+        );
+
+        // Rotate passphrase.
+        let rotated = unlocked
+            .change_passphrase("my-strong-passphrase", "rotated-passphrase-2026")
+            .await
+            .unwrap();
+        assert!(unlock_vault_with_passphrase_sync(dir.path().to_path_buf(), "my-strong-passphrase").is_err());
+        assert_eq!(
+            rotated.get(&scope, &name).await.unwrap().as_deref(),
+            Some("sk-phase3-secret")
+        );
+
+        // Disable passphrase lock: restores os-keyring slot while keeping DEK and secrets intact.
+        let restored_backend = LocalSecretsBackend::new(
+            dir.path().to_path_buf(),
+            Arc::new(SuppliedPassphraseStore::for_vault_unlock("rotated-passphrase-2026").unwrap()),
+        );
+        let keyring_mgr = restored_backend
+            .disable_passphrase_lock_sync("rotated-passphrase-2026", os_keyring.clone())
+            .unwrap();
+        let slots_after = inspect_vault_slots_on_disk(dir.path()).unwrap();
+        assert_eq!(slots_after.len(), 1);
+        assert_eq!(slots_after[0].id, DEFAULT_KEYRING_SLOT_ID);
+        assert_eq!(slots_after[0].kdf_kind, VaultSlotKdfKind::KeyringHkdfSha256);
+        assert_eq!(
+            keyring_mgr.get(&scope, &name).await.unwrap().as_deref(),
+            Some("sk-phase3-secret")
+        );
+        assert_eq!(keyring_mgr.read_vault_dek().await.unwrap().unwrap(), original_dek);
+
+        // Disaster recovery: delete local.vault completely and rebuild from Master DEK with a new passphrase.
+        fs::remove_file(dir.path().join("secrets").join(LOCAL_VAULT_FILENAME)).unwrap();
+        let recovered = recover_vault_with_dek_sync(
+            dir.path().to_path_buf(),
+            &original_dek,
+            Some("recovered-passphrase"),
+            os_keyring,
+        )
+        .unwrap();
+        assert_eq!(recovered.read_vault_dek().await.unwrap().unwrap(), original_dek);
+        assert_eq!(
+            inspect_vault_slots_on_disk(dir.path()).unwrap()[0].id,
+            USER_PASSPHRASE_SLOT_ID
+        );
     }
 }

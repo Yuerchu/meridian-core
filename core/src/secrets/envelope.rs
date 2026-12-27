@@ -34,6 +34,7 @@ pub const VAULT_VERSION: u8 = 2;
 pub const VAULT_CIPHER_AES_256_GCM: &str = "aes-256-gcm";
 pub const DEFAULT_KEYRING_SLOT_ID: &str = "os-keyring";
 pub const DEFAULT_PASSPHRASE_SLOT_ID: &str = "supplied-passphrase";
+pub const USER_PASSPHRASE_SLOT_ID: &str = "user-passphrase";
 
 const KEY_LEN: usize = 32;
 const SALT_LEN: usize = 32;
@@ -136,6 +137,13 @@ pub struct KekCache {
 impl KekCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Clear and zeroize every cached derived scrypt KEK from process memory.
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.scrypt.lock() {
+            guard.clear();
+        }
     }
 
     fn get_or_derive_scrypt(
