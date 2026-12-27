@@ -103,6 +103,8 @@ fn anthropic_default() -> ProviderCapabilities {
         default_cache_ttl: Some(PromptCacheTtl::FiveMinutes),
         default_cache_ttl_secs: Some(300),
         deferred_tool_mode: DeferredToolMode::None,
+        image_token_estimate: Some(1_600),
+        file_token_estimate: Some(8_000),
         ..Default::default()
     }
 }
@@ -122,6 +124,8 @@ fn openai_responses_default() -> ProviderCapabilities {
         thinking_style: ThinkingStyle::None,
         default_cache_ttl_secs: Some(300),
         deferred_tool_mode: DeferredToolMode::None,
+        image_token_estimate: Some(1_105),
+        file_token_estimate: Some(8_000),
         ..Default::default()
     }
 }
@@ -139,6 +143,8 @@ fn deepseek_default() -> ProviderCapabilities {
         max_temperature: Some(2.0),
         thinking_style: ThinkingStyle::None,
         default_cache_ttl_secs: Some(300),
+        image_token_estimate: Some(1_600),
+        file_token_estimate: Some(8_000),
         ..Default::default()
     }
 }
@@ -157,6 +163,8 @@ fn xai_default() -> ProviderCapabilities {
         max_temperature: Some(2.0),
         thinking_style: ThinkingStyle::None,
         default_cache_ttl_secs: Some(300),
+        image_token_estimate: Some(1_600),
+        file_token_estimate: Some(8_000),
         ..Default::default()
     }
 }
@@ -173,6 +181,8 @@ fn generic_default() -> ProviderCapabilities {
         max_output_tokens: None,
         max_temperature: Some(2.0),
         thinking_style: ThinkingStyle::None,
+        image_token_estimate: Some(1_600),
+        file_token_estimate: Some(8_000),
         ..Default::default()
     }
 }
@@ -216,6 +226,8 @@ fn google_default() -> ProviderCapabilities {
         max_output_tokens: None,
         max_temperature: Some(2.0),
         thinking_style: ThinkingStyle::None,
+        image_token_estimate: Some(258),
+        file_token_estimate: Some(4_096),
         ..Default::default()
     }
 }
@@ -741,6 +753,10 @@ pub struct ProviderCapabilityOverrides {
     pub default_cache_ttl_secs: OverrideField<Option<u32>>,
     #[serde(skip_serializing_if = "OverrideField::is_unset")]
     pub deferred_tool_mode: OverrideField<DeferredToolMode>,
+    #[serde(skip_serializing_if = "OverrideField::is_unset")]
+    pub image_token_estimate: OverrideField<Option<u32>>,
+    #[serde(skip_serializing_if = "OverrideField::is_unset")]
+    pub file_token_estimate: OverrideField<Option<u32>>,
 }
 
 impl ProviderCapabilityOverrides {
@@ -782,6 +798,8 @@ impl ProviderCapabilityOverrides {
             && self.default_cache_ttl.is_unset()
             && self.default_cache_ttl_secs.is_unset()
             && self.deferred_tool_mode.is_unset()
+            && self.image_token_estimate.is_unset()
+            && self.file_token_estimate.is_unset()
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -847,8 +865,14 @@ impl ProviderCapabilityOverrides {
                 ));
             }
         }
-        if matches!(self.default_cache_ttl_secs, OverrideField::Set(Some(0))) {
-            return Err("capability_overrides.default_cache_ttl_secs must be positive or null".into());
+        for (field, value) in [
+            ("default_cache_ttl_secs", &self.default_cache_ttl_secs),
+            ("image_token_estimate", &self.image_token_estimate),
+            ("file_token_estimate", &self.file_token_estimate),
+        ] {
+            if matches!(value, OverrideField::Set(Some(0))) {
+                return Err(format!("capability_overrides.{field} must be positive or null"));
+            }
         }
         Ok(())
     }
@@ -897,6 +921,8 @@ pub fn apply_overrides(caps: &mut ProviderCapabilities, overrides: Option<&str>)
     apply_value!(default_cache_ttl);
     apply_value!(default_cache_ttl_secs);
     apply_value!(deferred_tool_mode);
+    apply_value!(image_token_estimate);
+    apply_value!(file_token_estimate);
 
     if let OverrideField::Set(mut efforts) = patch.supported_efforts {
         efforts.sort_unstable();

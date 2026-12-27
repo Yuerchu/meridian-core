@@ -2207,8 +2207,15 @@ impl ChatProvider for OpenAIResponsesProvider {
         let mut state = StreamState::default();
 
         let mut event_stream = resp.bytes.map(|r| r.map_err(ProviderError::Transport)).eventsource();
+        let idle_timeout = std::time::Duration::from_secs(300);
 
-        while let Some(event) = event_stream.next().await {
+        loop {
+            let next_event = tokio::time::timeout(idle_timeout, event_stream.next())
+                .await
+                .map_err(|_| ProviderError::Transport(meridian_provider_sdk::client::TransportError::Timeout))?;
+            let Some(event) = next_event else {
+                break;
+            };
             let ev = match event {
                 Ok(ev) => ev,
                 Err(e) => return Err(ProviderError::Parse(e.to_string())),

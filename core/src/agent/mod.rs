@@ -58,8 +58,10 @@ pub(crate) fn is_builtin_skill_dir(dir_name: &str) -> bool {
 }
 
 pub use base_prompt::base_prompt;
-pub use compact::{CompactCircuitBreaker, CompactCircuitBreakerState, do_compact};
-pub(crate) use compact::{CompactError, mid_turn_compact, mid_turn_compact_remote};
+pub use compact::{
+    CompactCircuitBreaker, CompactCircuitBreakerState, CompactOptions, do_compact, do_compact_with_options,
+};
+pub(crate) use compact::{CompactError, mid_turn_compact, mid_turn_compact_remote, persist_mid_turn_summary};
 pub use context::SenderNames;
 #[cfg(any(test, feature = "test-support"))]
 pub use context::build_messages;
@@ -87,7 +89,7 @@ pub(crate) use stream::{
     RetryLadder, StreamResult, is_context_window_error, is_retryable_stream_error, parse_retry_after,
 };
 pub use todo_context::{TODO_CLEARED_MARKER, TodoInjection, TodoKind, persist_todo_injection, plan_todo_injection};
-pub use tokenizer::{TokenBudget, TokenCounter, TokenizerKind};
+pub use tokenizer::{MediaTokenEstimates, TokenBudget, TokenCounter, TokenizerKind};
 pub(crate) use tool_calls::serialize_tool_calls_openai;
 pub use tool_calls::{extract_tool_calls_from_blocks, parse_stored_tool_calls};
 pub(crate) use truncate::{TOOL_OUTPUT_TRUNCATION, formatted_truncate_text};

@@ -1195,9 +1195,28 @@ pub struct ProviderCapabilities {
     pub default_cache_ttl: Option<PromptCacheTtl>,
     pub default_cache_ttl_secs: Option<u32>,
     pub deferred_tool_mode: DeferredToolMode,
+    /// Estimated prompt tokens per inline image part for context budgeting.
+    pub image_token_estimate: Option<u32>,
+    /// Estimated prompt tokens per non-image file/PDF/audio attachment part.
+    pub file_token_estimate: Option<u32>,
 }
 
 impl ProviderCapabilities {
+    pub const DEFAULT_IMAGE_TOKEN_ESTIMATE: u32 = 1_600;
+    pub const DEFAULT_FILE_TOKEN_ESTIMATE: u32 = 8_000;
+
+    pub fn effective_image_tokens(&self) -> usize {
+        self.image_token_estimate
+            .filter(|&v| v > 0)
+            .unwrap_or(Self::DEFAULT_IMAGE_TOKEN_ESTIMATE) as usize
+    }
+
+    pub fn effective_file_tokens(&self) -> usize {
+        self.file_token_estimate
+            .filter(|&v| v > 0)
+            .unwrap_or(Self::DEFAULT_FILE_TOKEN_ESTIMATE) as usize
+    }
+
     pub fn can_read_mime(&self, mime: &str) -> bool {
         ReadableMime::parse(mime).is_some_and(|parsed| self.readable_mime_types.contains(&parsed))
     }

@@ -689,7 +689,7 @@ pub(crate) fn keep_tail_boundary(
     let mut total = 0usize;
     let mut boundary = messages.len();
     while boundary > floor {
-        let cost = counter.count(&messages[boundary - 1].content);
+        let cost = counter.count_message(&messages[boundary - 1]);
         // The newest message is always kept, whatever it costs: a tail of
         // nothing is not a smaller prompt, it is a turn with no question in it.
         if total + cost > keep_tokens && boundary < messages.len() {
@@ -712,7 +712,7 @@ pub fn trim_to_context_limit(
 ) {
     let safe_limit = context_limit * 4 / 5;
     cap_user_provided_context(messages, context_limit);
-    let total_tokens: usize = messages.iter().map(|m| counter.count(&m.content)).sum();
+    let total_tokens: usize = counter.count_messages(messages);
     if total_tokens <= safe_limit {
         return;
     }
@@ -1809,6 +1809,34 @@ mod injected_context_tests {
         assert!(
             !msgs.iter().any(|m| m.origin.is_system_context()),
             "a summary is history's stand-in, not regenerated background"
+        );
+    }
+
+    #[test]
+    fn trim_to_context_limit_does_not_truncate_base64_images_as_prose() {
+        let huge_b64 = "A".repeat(400_000);
+        let img_part = serde_json::json!([
+            { "type": "text", "text": "screenshot" },
+            { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{huge_b64}") } }
+        ])
+        .to_string();
+        let mut msgs = vec![
+            ChatMessage::system_context("sys"),
+            ChatMessage::user("first question"),
+            ChatMessage::assistant("calling tool"),
+            ChatMessage::tool_result_parts("c1", &img_part),
+            ChatMessage::assistant("second answer"),
+            ChatMessage::user("follow up"),
+        ];
+        let original_len = msgs.len();
+        // A 100k window has safe_limit = 80k. Raw BPE over 400k of base64 would
+        // exceed 80k and silently wipe history; count_content caps the image at
+        // ~1.6k tokens so every message must stay intact.
+        trim_to_context_limit(&mut msgs, 100_000, 2_000, &test_counter());
+        assert_eq!(
+            msgs.len(),
+            original_len,
+            "inline base64 image must not trigger emergency trim_to_context_limit"
         );
     }
 }

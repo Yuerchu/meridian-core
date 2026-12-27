@@ -1,17 +1,13 @@
-//! The model this app uses for its own background requests: summarising a
-//! conversation for compaction, and naming it.
+//! The model this app uses for its own lightweight background requests: naming
+//! a conversation and serving as the Dream fallback.
 //!
-//! Neither of those is the conversation. A summary is read back as background
-//! and a title is a label in a list; the assistant that answers stays whatever
-//! the conversation uses. So there is no reason to pay that model's price for
-//! them — and on a long conversation the summariser's prompt is the whole
-//! history, uncached (its system prompt and rendering are its own, so it can
-//! never read the chat turns' cache), which makes it the largest single request
-//! this app sends.
+//! Compaction deliberately does **not** read this preference: summarising a
+//! conversation must stay on the conversation's own model and live prefix so
+//! prompt caching is reused rather than thrown away across providers.
 //!
-//! **Unset means "the conversation's own model"**, which is what both did before
-//! this existed. That is not a default standing in for a missing value: it is
-//! the absence of a choice, and the callers keep their old path for it.
+//! **Unset means "the conversation's own model"**, which is what callers did
+//! before this existed. That is not a default standing in for a missing value:
+//! it is the absence of a choice, and the callers keep their old path for it.
 //!
 //! **Set but unusable is an error, never a quiet return to the conversation's
 //! model.** Somebody who chose a cheap model is told when it is not being used,

@@ -29,8 +29,8 @@ use crate::provider::{ChatMessage, ChatParams, ChatProvider, ToolDefinition};
 use crate::services::Services;
 
 /// Data captured from the final API round of a completed turn so the idle
-/// manager can either replay the exact cached prefix (warm) or extend it with a
-/// compaction instruction (forked compact).
+/// manager or manual/pre-turn compaction can either replay the exact cached
+/// prefix (warm) or extend it with a compaction instruction (forked compact).
 #[derive(Clone)]
 pub struct CompletedRoundSnapshot {
     pub params: ChatParams,
@@ -39,6 +39,20 @@ pub struct CompletedRoundSnapshot {
     pub tools: Vec<ToolDefinition>,
     pub prompt_tokens: usize,
     pub message_id: String,
+}
+
+/// Process-local record of a conversation's most recent completed round,
+/// retained even when `cache_expiry_policy` is `Off` so manual `/compact` and
+/// pre-turn auto-compaction can reuse the live warm prompt cache verbatim.
+#[derive(Clone)]
+pub struct WarmPrefixRecord {
+    pub provider: Arc<dyn ChatProvider>,
+    pub provider_id: Option<String>,
+    pub provider_name: Option<String>,
+    pub model_id: String,
+    pub keep_recent: usize,
+    pub context_limit: usize,
+    pub snapshot: CompletedRoundSnapshot,
 }
 
 /// Everything the idle cache manager needs once a turn completes.
@@ -131,6 +145,7 @@ pub struct CacheLifecycleManager {
 struct ManagerState {
     next_gen: u64,
     entries: HashMap<String, ArmedEntry>,
+    warm_prefixes: HashMap<String, WarmPrefixRecord>,
 }
 
 /// Compute when to fire before a cache entry of lifetime `ttl` expires.
@@ -154,15 +169,34 @@ impl CacheLifecycleManager {
         Self::default()
     }
 
-    /// Cancel any pending idle timer for `conversation_id`.
+    /// Cancel any pending idle timer and invalidate any cached warm-prefix
+    /// snapshot for `conversation_id`.
     ///
-    /// Called whenever a new turn starts, a manual compaction runs, a branch
-    /// switches, or a conversation is reset/deleted.
+    /// Called whenever a new turn starts, a branch switches, a model/assistant
+    /// changes, or a conversation is reset/deleted.
     pub fn cancel(&self, conversation_id: &str) {
         let Ok(mut state) = self.inner.lock() else { return };
         if let Some(entry) = state.entries.remove(conversation_id) {
             entry.cancel.cancel();
         }
+        state.warm_prefixes.remove(conversation_id);
+    }
+
+    /// Record the latest completed round's warm prefix so manual or pre-turn
+    /// compaction can fork from it even when idle cache expiry is `Off`.
+    pub fn record_warm_prefix(&self, conversation_id: String, record: WarmPrefixRecord) {
+        let Ok(mut state) = self.inner.lock() else { return };
+        state.warm_prefixes.insert(conversation_id, record);
+    }
+
+    /// Cancel any pending idle timer and take the cached warm-prefix snapshot
+    /// for a compaction pass that is about to rewrite history.
+    pub fn take_warm_prefix(&self, conversation_id: &str) -> Option<WarmPrefixRecord> {
+        let Ok(mut state) = self.inner.lock() else { return None };
+        if let Some(entry) = state.entries.remove(conversation_id) {
+            entry.cancel.cancel();
+        }
+        state.warm_prefixes.remove(conversation_id)
     }
 
     #[cfg(test)]
@@ -176,7 +210,17 @@ impl CacheLifecycleManager {
     /// Arm (or replace) the idle cache timer for a conversation whose turn just
     /// finished cleanly.
     pub fn arm(&self, services: Services, seed: IdleCacheSeed) {
+        let warm_record = WarmPrefixRecord {
+            provider: Arc::clone(&seed.provider),
+            provider_id: seed.provider_id.clone(),
+            provider_name: seed.provider_name.clone(),
+            model_id: seed.model_id.clone(),
+            keep_recent: seed.keep_recent,
+            context_limit: seed.context_limit,
+            snapshot: seed.snapshot.clone(),
+        };
         self.cancel(&seed.conversation_id);
+        self.record_warm_prefix(seed.conversation_id.clone(), warm_record);
         if seed.policy == CacheExpiryPolicy::Off || seed.ttl.is_zero() {
             return;
         }
@@ -375,11 +419,19 @@ mod tests {
 
         async fn stream_chat_with_tools(
             &self,
-            _messages: Vec<ChatMessage>,
-            _tools: Vec<ToolDefinition>,
-            _params: ChatParams,
+            messages: Vec<ChatMessage>,
+            tools: Vec<ToolDefinition>,
+            params: ChatParams,
         ) -> Result<ChatStream, ProviderError> {
-            Err(ProviderError::Parse("unused".into()))
+            let answer = self.chat_with_tools(messages, tools, params).await?;
+            let events = vec![
+                Ok(crate::provider::StreamEvent::Text { content: answer.text }),
+                Ok(crate::provider::StreamEvent::Stop {
+                    usage: answer.usage,
+                    reason: "stop".into(),
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
         }
 
         async fn chat_with_tools(
