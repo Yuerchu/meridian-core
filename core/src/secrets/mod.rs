@@ -21,8 +21,8 @@ pub mod recovery;
 pub(crate) mod sanitizer;
 pub mod vault_state;
 
-pub use envelope::SecretKeyBytes;
-pub use local::{LocalSecretsBackend, inspect_vault_slots_on_disk};
+pub use envelope::{PlatformBiometricProvider, PlatformBiometricSlotDescriptor, SecretKeyBytes};
+pub use local::{LocalSecretsBackend, inspect_biometric_slot_on_disk, inspect_vault_slots_on_disk};
 
 use crate::keyring::{DefaultKeyringStore, KeyringStore};
 
@@ -94,6 +94,32 @@ pub struct SecretListEntry {
 pub enum VaultSlotKdfKind {
     KeyringHkdfSha256,
     PassphraseScrypt,
+    WindowsTpmHello,
+    WindowsDpapiHello,
+    AndroidBiometricKeystore,
+    MacosTouchIdKeychain,
+}
+
+impl VaultSlotKdfKind {
+    pub const fn is_biometric(self) -> bool {
+        matches!(
+            self,
+            Self::WindowsTpmHello
+                | Self::WindowsDpapiHello
+                | Self::AndroidBiometricKeystore
+                | Self::MacosTouchIdKeychain
+        )
+    }
+
+    pub const fn biometric_provider(self) -> Option<PlatformBiometricProvider> {
+        match self {
+            Self::WindowsTpmHello => Some(PlatformBiometricProvider::WindowsTpmHello),
+            Self::WindowsDpapiHello => Some(PlatformBiometricProvider::WindowsDpapiHello),
+            Self::AndroidBiometricKeystore => Some(PlatformBiometricProvider::AndroidBiometricKeystore),
+            Self::MacosTouchIdKeychain => Some(PlatformBiometricProvider::MacosTouchIdKeychain),
+            Self::KeyringHkdfSha256 | Self::PassphraseScrypt => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +170,23 @@ pub trait SecretsBackend: Send + Sync {
 
     async fn disable_passphrase_lock(&self, _current_passphrase: &str) -> Result<Arc<SecretsManager>> {
         anyhow::bail!("this secrets backend does not support interactive passphrase lock")
+    }
+
+    async fn enable_biometric_lock(
+        &self,
+        _provider: PlatformBiometricProvider,
+        _key_id: String,
+        _wrapped_kek: String,
+        _unwrapped_kek_secret: zeroize::Zeroizing<[u8; 32]>,
+    ) -> Result<Arc<SecretsManager>> {
+        anyhow::bail!("this secrets backend does not support platform biometric lock")
+    }
+
+    async fn disable_biometric_lock(
+        &self,
+        _current_passphrase: Option<&str>,
+    ) -> Result<(Option<PlatformBiometricSlotDescriptor>, Arc<SecretsManager>)> {
+        anyhow::bail!("this secrets backend does not support platform biometric lock")
     }
 }
 
@@ -231,9 +274,33 @@ impl SecretsManager {
     }
 
     /// Disable interactive passphrase lock after verifying the current passphrase,
-    /// restoring a fresh silent `os-keyring` slot.
+    /// restoring a fresh silent `os-keyring` slot (or keeping an active biometric
+    /// slot if one is enrolled).
     pub async fn disable_passphrase_lock(&self, current_passphrase: &str) -> Result<Arc<SecretsManager>> {
         self.backend.disable_passphrase_lock(current_passphrase).await
+    }
+
+    /// Enroll a hardware/platform biometric slot wrapping the active Master DEK
+    /// and remove any silent `os-keyring` slot.
+    pub async fn enable_biometric_lock(
+        &self,
+        provider: PlatformBiometricProvider,
+        key_id: String,
+        wrapped_kek: String,
+        unwrapped_kek_secret: zeroize::Zeroizing<[u8; 32]>,
+    ) -> Result<Arc<SecretsManager>> {
+        self.backend
+            .enable_biometric_lock(provider, key_id, wrapped_kek, unwrapped_kek_secret)
+            .await
+    }
+
+    /// Remove the platform biometric slot, returning its prior descriptor so the
+    /// OS hardware key can be deleted, plus a rebound [`SecretsManager`].
+    pub async fn disable_biometric_lock(
+        &self,
+        current_passphrase: Option<&str>,
+    ) -> Result<(Option<PlatformBiometricSlotDescriptor>, Arc<SecretsManager>)> {
+        self.backend.disable_biometric_lock(current_passphrase).await
     }
 }
 
@@ -244,6 +311,21 @@ pub async fn unlock_vault_with_passphrase(data_dir: PathBuf, passphrase: String)
     tokio::task::spawn_blocking(move || local::unlock_vault_with_passphrase_sync(data_dir, &passphrase))
         .await
         .map_err(|e| anyhow::anyhow!("vault unlock task failed: {e}"))?
+}
+
+/// Unlock an encrypted vault on disk using a hardware/biometric-unwrapped
+/// 256-bit slot KEK secret and return a [`SecretsManager`] ready for
+/// `bootstrap_with_secrets`.
+pub async fn unlock_vault_with_biometric_secret(
+    data_dir: PathBuf,
+    provider: PlatformBiometricProvider,
+    unwrapped_kek_secret: zeroize::Zeroizing<[u8; 32]>,
+) -> Result<Arc<SecretsManager>> {
+    tokio::task::spawn_blocking(move || {
+        local::unlock_vault_with_biometric_secret_sync(data_dir, provider, unwrapped_kek_secret)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("vault biometric unlock task failed: {e}"))?
 }
 
 /// Recover an encrypted vault using a Recovery Key: verifies the key against
@@ -282,10 +364,11 @@ pub async fn recover_vault_with_recovery_key(
     .await
     .map_err(|e| anyhow::anyhow!("vault recovery task failed: {e}"))??;
 
-    // Preserve prior lock settings while updating passphrase_enabled / lock_on_startup cleanly.
+    // Preserve prior lock settings while updating passphrase_enabled / biometric_enabled / lock_on_startup cleanly.
     let prior = vault_state::read_vault_state(&data_dir).ok().flatten();
     let mut policy = prior.as_ref().map(|s| s.lock_policy.clone()).unwrap_or_default();
     policy.passphrase_enabled = has_passphrase;
+    policy.biometric_enabled = false;
     policy.lock_on_startup = has_passphrase;
     let backed_up_at = prior
         .filter(|s| s.dek_fingerprint == fingerprint)

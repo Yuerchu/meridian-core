@@ -103,9 +103,10 @@ pub enum VaultStartupProbe {
     /// Silent OS keyring startup (fresh install, legacy plaintext migration, or
     /// encrypted DB with an `os-keyring` slot and `lock_on_startup == false`).
     AutoUnlock,
-    /// Encrypted DB protected by a `PassphraseScrypt` slot — boot directly into
-    /// the Lock Screen without touching the OS keyring or opening `meridian.db`.
-    LockedPassphrase,
+    /// Encrypted DB protected by a `PassphraseScrypt` and/or `PlatformBiometric`
+    /// slot — boot directly into the Lock Screen without touching the OS keyring
+    /// or opening `meridian.db`.
+    LockedInteractive { has_passphrase: bool, has_biometric: bool },
     /// Encrypted DB cannot be opened automatically (missing/corrupted
     /// `local.vault`, unknown/empty key slots, or broken metadata) — boot into
     /// GUI Safe Mode so the user can recover with their Recovery Key.
@@ -149,6 +150,7 @@ pub fn probe_vault_startup(data_dir: &std::path::Path) -> VaultStartupProbe {
     }
 
     let has_passphrase = slots.iter().any(|s| s.kdf_kind == VaultSlotKdfKind::PassphraseScrypt);
+    let has_biometric = slots.iter().any(|s| s.kdf_kind.is_biometric());
     let has_keyring = slots.iter().any(|s| s.kdf_kind == VaultSlotKdfKind::KeyringHkdfSha256);
 
     let lock_policy = crate::secrets::vault_state::read_vault_state(data_dir)
@@ -157,8 +159,11 @@ pub fn probe_vault_startup(data_dir: &std::path::Path) -> VaultStartupProbe {
         .map(|s| s.lock_policy)
         .unwrap_or_default();
 
-    if has_passphrase && (!has_keyring || lock_policy.lock_on_startup) {
-        return VaultStartupProbe::LockedPassphrase;
+    if (has_passphrase || has_biometric) && (!has_keyring || lock_policy.lock_on_startup) {
+        return VaultStartupProbe::LockedInteractive {
+            has_passphrase,
+            has_biometric,
+        };
     }
     if has_keyring {
         return VaultStartupProbe::AutoUnlock;
@@ -1027,7 +1032,7 @@ mod tests {
             super::VaultStartupProbe::NeedsRecovery { .. }
         ));
 
-        // 4. Separate dir with passphrase-only slot -> LockedPassphrase.
+        // 4. Separate dir with passphrase-only slot -> LockedInteractive { has_passphrase: true, has_biometric: false }.
         let dir_pp = tempfile::tempdir().unwrap();
         let pp_store = SuppliedPassphraseStore::for_vault_unlock("phase3-startup-pass").unwrap();
         let pp_secrets = Arc::new(SecretsManager::new_with_keyring_store(
@@ -1042,7 +1047,32 @@ mod tests {
         drop(pp_services);
         assert_eq!(
             super::probe_vault_startup(dir_pp.path()),
-            super::VaultStartupProbe::LockedPassphrase
+            super::VaultStartupProbe::LockedInteractive {
+                has_passphrase: true,
+                has_biometric: false,
+            }
+        );
+
+        // 5. Enroll biometric slot alongside passphrase -> LockedInteractive { has_passphrase: true, has_biometric: true }.
+        let unlocked_pp =
+            crate::secrets::unlock_vault_with_passphrase(dir_pp.path().to_path_buf(), "phase3-startup-pass".into())
+                .await
+                .unwrap();
+        let _bio = unlocked_pp
+            .enable_biometric_lock(
+                crate::secrets::PlatformBiometricProvider::WindowsTpmHello,
+                "MeridianVaultTpm_probe".into(),
+                "d3JhcHBlZA==".into(),
+                zeroize::Zeroizing::new([0x33_u8; 32]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            super::probe_vault_startup(dir_pp.path()),
+            super::VaultStartupProbe::LockedInteractive {
+                has_passphrase: true,
+                has_biometric: true,
+            }
         );
     }
 }

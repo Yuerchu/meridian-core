@@ -20,16 +20,19 @@ use tracing::{info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::envelope::{
-    DEFAULT_KEYRING_SLOT_ID, KekCache, KeySlot, KeySlotKdf, SecretKeyBytes, USER_PASSPHRASE_SLOT_ID, VaultEnvelope,
-    build_key_slot, open_vault, open_vault_with_dek, primary_slot_id_for_kind, reseal_payload, seal_new_vault,
-    seal_new_vault_returning_dek, seal_new_vault_with_dek,
+    DEFAULT_KEYRING_SLOT_ID, KekCache, KeySlot, KeySlotKdf, PLATFORM_BIOMETRIC_SLOT_ID, PlatformBiometricProvider,
+    PlatformBiometricSlotDescriptor, SecretKeyBytes, USER_PASSPHRASE_SLOT_ID, VaultEnvelope, build_key_slot,
+    build_platform_biometric_slot, find_platform_biometric_slot, open_vault, open_vault_with_dek,
+    primary_slot_id_for_kind, reseal_payload, seal_new_vault, seal_new_vault_returning_dek, seal_new_vault_with_dek,
 };
 use super::private_fs::{create_private_dir_all, write_private_atomically};
 use super::{
     SecretListEntry, SecretName, SecretScope, SecretsBackend, SecretsManager, VaultDekOutcome, VaultSlotKdfKind,
     VaultSlotSummary, compute_keyring_account, keyring_service,
 };
-use crate::keyring::{DefaultKeyringStore, KeyMaterialKind, KeyringStore, SuppliedPassphraseStore};
+use crate::keyring::{
+    DefaultKeyringStore, KeyMaterialKind, KeyringStore, SessionBiometricSecretStore, SuppliedPassphraseStore,
+};
 
 const SECRETS_SCHEMA_VERSION: u8 = 1;
 const LOCAL_VAULT_FILENAME: &str = "local.vault";
@@ -345,6 +348,9 @@ impl LocalSecretsBackend {
                 generated
             }
             KeyMaterialKind::UserPassphrase => self.load_existing_passphrase()?,
+            KeyMaterialKind::PlatformBiometricSecret => {
+                bail!("rebind_primary_slot_with_dek cannot rebind a hardware biometric slot directly")
+            }
         };
 
         let new_primary_slot = build_key_slot(dek, primary_slot_id, credential.as_bytes(), kind, &self.kek_cache)?;
@@ -523,6 +529,34 @@ impl LocalSecretsBackend {
         )
         .context("current passphrase is incorrect")?;
 
+        let has_biometric_slot = existing
+            .slots
+            .iter()
+            .any(|s| matches!(s.kdf, KeySlotKdf::PlatformBiometric { .. }));
+
+        let mut remaining_slots: Vec<KeySlot> = existing
+            .slots
+            .into_iter()
+            .filter(|s| s.id != USER_PASSPHRASE_SLOT_ID && s.id != DEFAULT_KEYRING_SLOT_ID)
+            .collect();
+
+        if has_biometric_slot {
+            if self.keyring_store.key_material_kind() != KeyMaterialKind::PlatformBiometricSecret {
+                bail!(
+                    "Cannot remove the fallback passphrase while unlocked by passphrase and biometric lock is still enabled. \
+                     Unlock with biometrics first, or disable biometric lock first."
+                );
+            }
+            let envelope = reseal_payload(remaining_slots, &opened.dek, &opened.plaintext)?;
+            let encoded = serde_json::to_vec(&envelope).context("failed to serialize secrets vault")?;
+            write_private_atomically(&vault_path, &encoded)?;
+            info!("disabled fallback passphrase lock while keeping platform biometric vault slot active");
+            return Ok(Arc::new(SecretsManager::new_with_keyring_store(
+                self.data_dir.clone(),
+                self.keyring_store.clone(),
+            )));
+        }
+
         let account = compute_keyring_account(&self.data_dir);
         let generated = generate_passphrase()?;
         os_keyring
@@ -537,14 +571,9 @@ impl LocalSecretsBackend {
             KeyMaterialKind::HighEntropyKeyring,
             &verify_cache,
         )?;
-        let mut slots: Vec<KeySlot> = existing
-            .slots
-            .into_iter()
-            .filter(|s| s.id != USER_PASSPHRASE_SLOT_ID && s.id != DEFAULT_KEYRING_SLOT_ID)
-            .collect();
-        slots.insert(0, keyring_slot);
+        remaining_slots.insert(0, keyring_slot);
 
-        let envelope = reseal_payload(slots, &opened.dek, &opened.plaintext)?;
+        let envelope = reseal_payload(remaining_slots, &opened.dek, &opened.plaintext)?;
         let encoded = serde_json::to_vec(&envelope).context("failed to serialize secrets vault")?;
         write_private_atomically(&vault_path, &encoded)?;
         info!("disabled passphrase lock and restored OS keyring vault slot");
@@ -553,6 +582,176 @@ impl LocalSecretsBackend {
             self.data_dir.clone(),
             os_keyring,
         )))
+    }
+
+    /// Enroll a platform biometric / hardware-backed key slot wrapping the
+    /// active Master DEK, remove any silent `os-keyring` slot (and delete the
+    /// OS keyring entry), preserve any `user-passphrase` slot, and return a
+    /// [`SecretsManager`] backed by [`SessionBiometricSecretStore`].
+    fn enable_biometric_lock_sync(
+        &self,
+        provider: PlatformBiometricProvider,
+        key_id: String,
+        wrapped_kek: String,
+        unwrapped_kek_secret: Zeroizing<[u8; 32]>,
+        os_keyring: Arc<dyn KeyringStore>,
+    ) -> Result<Arc<SecretsManager>> {
+        let store = SessionBiometricSecretStore::new(unwrapped_kek_secret, provider.as_str());
+        let secret_b64 = Zeroizing::new(
+            store
+                .load(keyring_service(), PLATFORM_BIOMETRIC_SLOT_ID)
+                .map_err(|e| anyhow::anyhow!(e.message()))?
+                .ok_or_else(|| anyhow::anyhow!("biometric session store returned empty secret"))?,
+        );
+
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let loaded = self.load_vault_locked()?;
+        let (existing_slots, dek) = loaded
+            .state
+            .ok_or_else(|| anyhow::anyhow!("encrypted vault has not been initialized yet"))?;
+
+        let biometric_slot = build_platform_biometric_slot(
+            &dek,
+            PLATFORM_BIOMETRIC_SLOT_ID,
+            provider,
+            key_id,
+            wrapped_kek,
+            secret_b64.as_bytes(),
+        )?;
+        let mut slots: Vec<KeySlot> = existing_slots
+            .into_iter()
+            .filter(|s| s.id != DEFAULT_KEYRING_SLOT_ID && s.id != PLATFORM_BIOMETRIC_SLOT_ID)
+            .collect();
+        slots.insert(0, biometric_slot);
+
+        let plaintext = Zeroizing::new(serde_json::to_vec(&loaded.file).context("failed to serialize secrets file")?);
+        let envelope = reseal_payload(slots, &dek, &plaintext)?;
+        let encoded = serde_json::to_vec(&envelope).context("failed to serialize secrets vault")?;
+        write_private_atomically(&self.vault_path(), &encoded)?;
+
+        let account = compute_keyring_account(&self.data_dir);
+        if let Err(err) = os_keyring.delete(keyring_service(), &account) {
+            warn!(error = %err, "enabled biometric lock, but could not delete prior OS keyring entry");
+        }
+        info!(
+            provider = provider.as_str(),
+            "enabled platform biometric vault lock slot"
+        );
+        Ok(Arc::new(SecretsManager::new_with_keyring_store(
+            self.data_dir.clone(),
+            Arc::new(store),
+        )))
+    }
+
+    /// Remove the `platform-biometric` slot and return its prior descriptor
+    /// (for OS hardware key cleanup) plus a rebound [`SecretsManager`].
+    ///
+    /// If a `user-passphrase` slot remains, `current_passphrase` is verified
+    /// and the session rebinds to `SuppliedPassphraseStore` without restoring
+    /// silent `os-keyring`. Otherwise a fresh `os-keyring` slot is restored.
+    fn disable_biometric_lock_sync(
+        &self,
+        current_passphrase: Option<&str>,
+        os_keyring: Arc<dyn KeyringStore>,
+    ) -> Result<(Option<PlatformBiometricSlotDescriptor>, Arc<SecretsManager>)> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let loaded = self.load_vault_locked()?;
+        let (existing_slots, dek) = loaded
+            .state
+            .ok_or_else(|| anyhow::anyhow!("encrypted vault has not been initialized yet"))?;
+
+        let removed_descriptor = existing_slots.iter().find_map(|slot| match &slot.kdf {
+            KeySlotKdf::PlatformBiometric {
+                provider,
+                key_id,
+                wrapped_kek,
+                ..
+            } => Some(PlatformBiometricSlotDescriptor {
+                id: slot.id.clone(),
+                provider: *provider,
+                key_id: key_id.clone(),
+                wrapped_kek: wrapped_kek.clone(),
+            }),
+            _ => None,
+        });
+
+        let has_passphrase_slot = existing_slots
+            .iter()
+            .any(|s| matches!(s.kdf, KeySlotKdf::PassphraseScrypt { .. }));
+        let mut remaining_slots: Vec<KeySlot> = existing_slots
+            .into_iter()
+            .filter(|s| !matches!(s.kdf, KeySlotKdf::PlatformBiometric { .. }))
+            .collect();
+
+        let plaintext = Zeroizing::new(serde_json::to_vec(&loaded.file).context("failed to serialize secrets file")?);
+        if has_passphrase_slot {
+            let next_mgr = if self.keyring_store.key_material_kind() == KeyMaterialKind::UserPassphrase {
+                Arc::new(SecretsManager::new_with_keyring_store(
+                    self.data_dir.clone(),
+                    self.keyring_store.clone(),
+                ))
+            } else {
+                let passphrase = current_passphrase
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Enter your current local passphrase to disable biometric unlock while keeping passphrase lock enabled."
+                        )
+                    })?;
+                let store = SuppliedPassphraseStore::for_vault_unlock(passphrase).map_err(anyhow::Error::msg)?;
+                let raw = fs::read(self.vault_path())?;
+                let existing_env: VaultEnvelope = serde_json::from_slice(&raw)?;
+                let verify_cache = KekCache::new();
+                open_vault(
+                    &existing_env,
+                    passphrase.as_bytes(),
+                    KeyMaterialKind::UserPassphrase,
+                    &verify_cache,
+                )
+                .context("current passphrase is incorrect")?;
+                Arc::new(SecretsManager::new_with_keyring_store(
+                    self.data_dir.clone(),
+                    Arc::new(store),
+                ))
+            };
+
+            let envelope = reseal_payload(remaining_slots, &dek, &plaintext)?;
+            let encoded = serde_json::to_vec(&envelope).context("failed to serialize secrets vault")?;
+            write_private_atomically(&self.vault_path(), &encoded)?;
+            info!("disabled platform biometric lock while keeping PassphraseScrypt vault slot");
+            return Ok((removed_descriptor, next_mgr));
+        }
+
+        let account = compute_keyring_account(&self.data_dir);
+        let generated = generate_passphrase()?;
+        os_keyring
+            .save(keyring_service(), &account, &generated)
+            .map_err(|err| anyhow::anyhow!(err.message()))
+            .context("failed to persist OS keyring credential while disabling biometric lock")?;
+        let verify_cache = KekCache::new();
+        let keyring_slot = build_key_slot(
+            &dek,
+            DEFAULT_KEYRING_SLOT_ID,
+            generated.as_bytes(),
+            KeyMaterialKind::HighEntropyKeyring,
+            &verify_cache,
+        )?;
+        remaining_slots.retain(|s| s.id != DEFAULT_KEYRING_SLOT_ID);
+        remaining_slots.insert(0, keyring_slot);
+
+        let envelope = reseal_payload(remaining_slots, &dek, &plaintext)?;
+        let encoded = serde_json::to_vec(&envelope).context("failed to serialize secrets vault")?;
+        write_private_atomically(&self.vault_path(), &encoded)?;
+        info!("disabled platform biometric lock and restored OS keyring vault slot");
+
+        Ok((
+            removed_descriptor,
+            Arc::new(SecretsManager::new_with_keyring_store(
+                self.data_dir.clone(),
+                os_keyring,
+            )),
+        ))
     }
 }
 
@@ -575,9 +774,66 @@ pub fn inspect_vault_slots_on_disk(data_dir: &std::path::Path) -> Result<Vec<Vau
             kdf_kind: match slot.kdf {
                 KeySlotKdf::KeyringHkdfSha256 { .. } => VaultSlotKdfKind::KeyringHkdfSha256,
                 KeySlotKdf::PassphraseScrypt { .. } => VaultSlotKdfKind::PassphraseScrypt,
+                KeySlotKdf::PlatformBiometric { provider, .. } => match provider {
+                    PlatformBiometricProvider::WindowsTpmHello => VaultSlotKdfKind::WindowsTpmHello,
+                    PlatformBiometricProvider::WindowsDpapiHello => VaultSlotKdfKind::WindowsDpapiHello,
+                    PlatformBiometricProvider::AndroidBiometricKeystore => VaultSlotKdfKind::AndroidBiometricKeystore,
+                    PlatformBiometricProvider::MacosTouchIdKeychain => VaultSlotKdfKind::MacosTouchIdKeychain,
+                },
             },
         })
         .collect())
+}
+
+/// Read non-secret platform biometric slot descriptor from
+/// `{data_dir}/secrets/local.vault` without unlocking the vault.
+pub fn inspect_biometric_slot_on_disk(data_dir: &std::path::Path) -> Result<Option<PlatformBiometricSlotDescriptor>> {
+    let vault_path = data_dir.join("secrets").join(LOCAL_VAULT_FILENAME);
+    if !vault_path.exists() {
+        return Ok(None);
+    }
+    let raw =
+        fs::read(&vault_path).with_context(|| format!("failed to read secrets vault at {}", vault_path.display()))?;
+    let envelope: VaultEnvelope = serde_json::from_slice(&raw)
+        .with_context(|| format!("failed to parse secrets vault at {}", vault_path.display()))?;
+    Ok(find_platform_biometric_slot(&envelope))
+}
+
+/// Verify a hardware/biometric-unwrapped 256-bit slot KEK secret against
+/// `{data_dir}/secrets/local.vault` on disk and return an unlocked
+/// [`SecretsManager`] backed by [`SessionBiometricSecretStore`].
+pub fn unlock_vault_with_biometric_secret_sync(
+    data_dir: PathBuf,
+    provider: PlatformBiometricProvider,
+    unwrapped_kek_secret: Zeroizing<[u8; 32]>,
+) -> Result<Arc<SecretsManager>> {
+    let store = SessionBiometricSecretStore::new(unwrapped_kek_secret, provider.as_str());
+    let secret_b64 = Zeroizing::new(
+        store
+            .load(keyring_service(), PLATFORM_BIOMETRIC_SLOT_ID)
+            .map_err(|e| anyhow::anyhow!(e.message()))?
+            .ok_or_else(|| anyhow::anyhow!("biometric session store returned empty secret"))?,
+    );
+    let vault_path = data_dir.join("secrets").join(LOCAL_VAULT_FILENAME);
+    if !vault_path.exists() {
+        bail!("secrets vault does not exist at {}", vault_path.display());
+    }
+    let raw =
+        fs::read(&vault_path).with_context(|| format!("failed to read secrets vault at {}", vault_path.display()))?;
+    let envelope: VaultEnvelope = serde_json::from_slice(&raw)
+        .with_context(|| format!("failed to parse secrets vault at {}", vault_path.display()))?;
+    let cache = KekCache::new();
+    let _opened = open_vault(
+        &envelope,
+        secret_b64.as_bytes(),
+        KeyMaterialKind::PlatformBiometricSecret,
+        &cache,
+    )
+    .context("hardware biometric key did not match the encrypted vault")?;
+    Ok(Arc::new(SecretsManager::new_with_keyring_store(
+        data_dir,
+        Arc::new(store),
+    )))
 }
 
 /// Verify a user passphrase against `{data_dir}/secrets/local.vault` on disk
@@ -671,7 +927,9 @@ pub fn recover_vault_with_dek_sync(
         let mut slots: Vec<KeySlot> = existing
             .slots
             .into_iter()
-            .filter(|s| s.id != target_slot.id && s.id != drop_slot_id)
+            .filter(|s| {
+                s.id != target_slot.id && s.id != drop_slot_id && !matches!(s.kdf, KeySlotKdf::PlatformBiometric { .. })
+            })
             .collect();
         slots.insert(0, target_slot);
         reseal_payload(slots, dek, &plaintext)?
@@ -783,6 +1041,36 @@ impl SecretsBackend for LocalSecretsBackend {
         tokio::task::spawn_blocking(move || this.disable_passphrase_lock_sync(&current_passphrase, os_keyring))
             .await
             .context("local secrets disable_passphrase_lock task failed")?
+    }
+
+    async fn enable_biometric_lock(
+        &self,
+        provider: PlatformBiometricProvider,
+        key_id: String,
+        wrapped_kek: String,
+        unwrapped_kek_secret: Zeroizing<[u8; 32]>,
+    ) -> Result<Arc<SecretsManager>> {
+        let this = self.clone();
+        let os_keyring: Arc<dyn KeyringStore> = Arc::new(DefaultKeyringStore);
+        tokio::task::spawn_blocking(move || {
+            this.enable_biometric_lock_sync(provider, key_id, wrapped_kek, unwrapped_kek_secret, os_keyring)
+        })
+        .await
+        .context("local secrets enable_biometric_lock task failed")?
+    }
+
+    async fn disable_biometric_lock(
+        &self,
+        current_passphrase: Option<&str>,
+    ) -> Result<(Option<PlatformBiometricSlotDescriptor>, Arc<SecretsManager>)> {
+        let this = self.clone();
+        let current_passphrase = current_passphrase.map(|s| Zeroizing::new(s.to_owned()));
+        let os_keyring: Arc<dyn KeyringStore> = Arc::new(DefaultKeyringStore);
+        tokio::task::spawn_blocking(move || {
+            this.disable_biometric_lock_sync(current_passphrase.as_deref().map(String::as_str), os_keyring)
+        })
+        .await
+        .context("local secrets disable_biometric_lock task failed")?
     }
 }
 
@@ -1263,6 +1551,84 @@ mod tests {
         assert_eq!(
             inspect_vault_slots_on_disk(dir.path()).unwrap()[0].id,
             USER_PASSPHRASE_SLOT_ID
+        );
+    }
+
+    #[tokio::test]
+    async fn biometric_slot_lifecycle_with_passphrase_coexistence_and_zeroize() {
+        let dir = tempfile::tempdir().unwrap();
+        let os_keyring = Arc::new(MockKeyringStore::new());
+        let backend = LocalSecretsBackend::new(dir.path().to_path_buf(), os_keyring.clone());
+        let scope = SecretScope::Global;
+        let name = SecretName::new("BIO_KEY").unwrap();
+
+        backend.set(&scope, &name, "sk-phase4-tpm").await.unwrap();
+        let original_dek = backend.read_vault_dek().await.unwrap().unwrap();
+
+        // Enroll TPM biometric slot; silent os-keyring slot must be removed.
+        let bio_secret = Zeroizing::new([0x5A_u8; 32]);
+        let bio_mgr = backend
+            .enable_biometric_lock_sync(
+                PlatformBiometricProvider::WindowsTpmHello,
+                "MeridianVaultTpm_test".into(),
+                "d3JhcHBlZC10cG0ta2Vr".into(),
+                bio_secret.clone(),
+                os_keyring.clone(),
+            )
+            .unwrap();
+        let desc = inspect_biometric_slot_on_disk(dir.path()).unwrap().unwrap();
+        assert_eq!(desc.provider, PlatformBiometricProvider::WindowsTpmHello);
+        assert_eq!(desc.key_id, "MeridianVaultTpm_test");
+        assert_eq!(
+            bio_mgr.get(&scope, &name).await.unwrap().as_deref(),
+            Some("sk-phase4-tpm")
+        );
+        assert_eq!(bio_mgr.read_vault_dek().await.unwrap().unwrap(), original_dek);
+
+        // Clearing in-memory secrets zeroizes the biometric session secret immediately.
+        bio_mgr.clear_in_memory_secrets();
+        assert!(bio_mgr.get(&scope, &name).await.is_err());
+
+        // Wrong biometric secret fails; right secret unlocks cleanly.
+        assert!(
+            unlock_vault_with_biometric_secret_sync(
+                dir.path().to_path_buf(),
+                PlatformBiometricProvider::WindowsTpmHello,
+                Zeroizing::new([0x11_u8; 32]),
+            )
+            .is_err()
+        );
+        let unlocked = unlock_vault_with_biometric_secret_sync(
+            dir.path().to_path_buf(),
+            PlatformBiometricProvider::WindowsTpmHello,
+            bio_secret.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            unlocked.get(&scope, &name).await.unwrap().as_deref(),
+            Some("sk-phase4-tpm")
+        );
+
+        // Layer a fallback passphrase alongside the biometric slot.
+        let both_mgr = unlocked.enable_passphrase_lock("layered-pass-2026").await.unwrap();
+        let slots = inspect_vault_slots_on_disk(dir.path()).unwrap();
+        assert_eq!(slots.len(), 2);
+        assert!(slots.iter().any(|s| s.kdf_kind == VaultSlotKdfKind::WindowsTpmHello));
+        assert!(slots.iter().any(|s| s.kdf_kind == VaultSlotKdfKind::PassphraseScrypt));
+        assert_eq!(
+            both_mgr.get(&scope, &name).await.unwrap().as_deref(),
+            Some("sk-phase4-tpm")
+        );
+
+        // Disabling biometric while passphrase exists keeps passphrase slot (no os-keyring restored).
+        let (removed, pp_only_mgr) = both_mgr.disable_biometric_lock(None).await.unwrap();
+        assert_eq!(removed.unwrap().key_id, "MeridianVaultTpm_test");
+        let slots_after = inspect_vault_slots_on_disk(dir.path()).unwrap();
+        assert_eq!(slots_after.len(), 1);
+        assert_eq!(slots_after[0].kdf_kind, VaultSlotKdfKind::PassphraseScrypt);
+        assert_eq!(
+            pp_only_mgr.get(&scope, &name).await.unwrap().as_deref(),
+            Some("sk-phase4-tpm")
         );
     }
 }
