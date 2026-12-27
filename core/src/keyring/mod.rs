@@ -6,7 +6,9 @@ use keyring::Error as KeyringError;
 use std::error::Error;
 use std::fmt;
 use std::fmt::Debug;
+use std::sync::Mutex;
 use tracing::trace;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug)]
 pub enum CredentialStoreError {
@@ -69,6 +71,8 @@ pub trait KeyringStore: Debug + Send + Sync {
     fn key_material_kind(&self) -> KeyMaterialKind {
         KeyMaterialKind::HighEntropyKeyring
     }
+    /// Wipe any secret cached in process memory (called when locking the vault).
+    fn clear_cached_secret(&self) {}
 }
 
 #[derive(Debug)]
@@ -132,11 +136,14 @@ impl KeyringStore for DefaultKeyringStore {
     }
 }
 
-/// How short a supplied passphrase may be.
+/// How short a supplied passphrase may be for headless deployments (`meridiand`).
 ///
 /// The same floor `listen_guard` puts on a remote token, for the same reason:
 /// this one value is the whole boundary, and a short one is a boundary in name.
 pub const MIN_SUPPLIED_PASSPHRASE: usize = 16;
+
+/// Minimum character length for an interactive user-chosen vault lock passphrase.
+pub const MIN_USER_LOCK_PASSPHRASE: usize = 8;
 
 /// The secrets-file passphrase, handed in from outside.
 ///
@@ -144,53 +151,69 @@ pub const MIN_SUPPLIED_PASSPHRASE: usize = 16;
 /// logged in. A server has none to use — `linux-native-async-persistent` wants
 /// a Secret Service, and a container has no session to run one — so the
 /// deployment supplies the passphrase instead, from an environment variable or
-/// a mounted file.
-///
-/// **A missing passphrase is an error, never an absent entry**, and that is the
-/// whole reason this type is careful. `Ok(None)` is what tells
-/// `LocalSecretsBackend` to *generate* a passphrase and save it; this store
-/// cannot save, so the generated one would live only in this process. The
-/// secrets file would be rewritten under a passphrase that dies at exit, and
-/// every key in it becomes unreadable at the next start — silently, totally,
-/// and only noticed later. So `load` answers with the passphrase it was built
-/// with, and the absence is refused by the constructor rather than reported
-/// here.
-///
-/// For the same reason `save` and `delete` fail loudly rather than pretending:
-/// an operator whose passphrase is not actually being persisted has to find out
-/// now, not at the restart that cannot read anything.
-#[derive(Debug)]
+/// a mounted file. Interactive passphrase lock on desktop/mobile also uses this
+/// store while unlocked, and calls [`KeyringStore::clear_cached_secret`] on
+/// lock to zeroize the passphrase in RAM immediately.
 pub struct SuppliedPassphraseStore {
-    passphrase: String,
+    passphrase: Mutex<Option<Zeroizing<String>>>,
     /// Where it came from, so a refusal can say what to fix rather than that
     /// something unnamed is missing.
     source: String,
 }
 
+impl Debug for SuppliedPassphraseStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SuppliedPassphraseStore")
+            .field("source", &self.source)
+            .field("loaded", &self.passphrase.lock().map(|g| g.is_some()).unwrap_or(false))
+            .finish()
+    }
+}
+
 impl SuppliedPassphraseStore {
     pub fn new(passphrase: impl Into<String>, source: impl Into<String>) -> Result<Self, String> {
-        let passphrase = passphrase.into();
+        Self::with_min_len(passphrase, source, MIN_SUPPLIED_PASSPHRASE)
+    }
+
+    /// Construct a store for an interactive user vault-lock passphrase (minimum
+    /// [`MIN_USER_LOCK_PASSPHRASE`] characters).
+    pub fn for_vault_unlock(passphrase: impl Into<String>) -> Result<Self, String> {
+        Self::with_min_len(passphrase, "vault passphrase", MIN_USER_LOCK_PASSPHRASE)
+    }
+
+    fn with_min_len(passphrase: impl Into<String>, source: impl Into<String>, min_len: usize) -> Result<Self, String> {
+        let mut raw = passphrase.into();
         let source = source.into();
         // Trimmed before measuring, because the usual way this arrives is a
         // file whose last byte is a newline — and a passphrase that silently
         // includes it is one no other tool will reproduce.
-        let passphrase = passphrase.trim().to_string();
-        if passphrase.is_empty() {
+        let trimmed = Zeroizing::new(raw.trim().to_string());
+        raw.zeroize();
+        if trimmed.is_empty() {
             return Err(format!("{source} is empty; it must hold the secrets passphrase"));
         }
-        if passphrase.chars().count() < MIN_SUPPLIED_PASSPHRASE {
+        if trimmed.chars().count() < min_len {
             return Err(format!(
-                "{source} must be at least {MIN_SUPPLIED_PASSPHRASE} characters; it is the only thing protecting the stored keys"
+                "{source} must be at least {min_len} characters; it is the only thing protecting the stored keys"
             ));
         }
-        Ok(Self { passphrase, source })
+        Ok(Self {
+            passphrase: Mutex::new(Some(trimmed)),
+            source,
+        })
     }
 }
 
 impl KeyringStore for SuppliedPassphraseStore {
     fn load(&self, service: &str, account: &str) -> Result<Option<String>, CredentialStoreError> {
         trace!("supplied passphrase load, service={service}, account={account}");
-        Ok(Some(self.passphrase.clone()))
+        let guard = self.passphrase.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(secret) => Ok(Some((**secret).clone())),
+            None => Err(CredentialStoreError::refused(
+                "vault is locked; cached passphrase has been cleared from memory",
+            )),
+        }
     }
 
     fn save(&self, _service: &str, _account: &str, _value: &str) -> Result<(), CredentialStoreError> {
@@ -210,6 +233,12 @@ impl KeyringStore for SuppliedPassphraseStore {
 
     fn key_material_kind(&self) -> KeyMaterialKind {
         KeyMaterialKind::UserPassphrase
+    }
+
+    fn clear_cached_secret(&self) {
+        let mut guard = self.passphrase.lock().unwrap_or_else(|e| e.into_inner());
+        // Dropping `Zeroizing<String>` wipes its buffer before deallocation.
+        guard.take();
     }
 }
 

@@ -22,7 +22,7 @@ pub(crate) mod sanitizer;
 pub mod vault_state;
 
 pub use envelope::SecretKeyBytes;
-pub use local::LocalSecretsBackend;
+pub use local::{LocalSecretsBackend, inspect_vault_slots_on_disk};
 
 use crate::keyring::{DefaultKeyringStore, KeyringStore};
 
@@ -131,6 +131,20 @@ pub trait SecretsBackend: Send + Sync {
     async fn list_vault_slots(&self) -> Result<Vec<VaultSlotSummary>> {
         Ok(Vec::new())
     }
+
+    fn clear_in_memory_secrets(&self) {}
+
+    async fn enable_passphrase_lock(&self, _new_passphrase: &str) -> Result<Arc<SecretsManager>> {
+        anyhow::bail!("this secrets backend does not support interactive passphrase lock")
+    }
+
+    async fn change_passphrase(&self, _current_passphrase: &str, _new_passphrase: &str) -> Result<Arc<SecretsManager>> {
+        anyhow::bail!("this secrets backend does not support interactive passphrase lock")
+    }
+
+    async fn disable_passphrase_lock(&self, _current_passphrase: &str) -> Result<Arc<SecretsManager>> {
+        anyhow::bail!("this secrets backend does not support interactive passphrase lock")
+    }
 }
 
 #[derive(Clone)]
@@ -195,6 +209,91 @@ impl SecretsManager {
     pub async fn list_vault_slots(&self) -> Result<Vec<VaultSlotSummary>> {
         self.backend.list_vault_slots().await
     }
+
+    /// Zeroize any cached passphrase or scrypt KEK held in process memory.
+    pub fn clear_in_memory_secrets(&self) {
+        self.backend.clear_in_memory_secrets();
+    }
+
+    /// Enable interactive passphrase lock by wrapping the active Master DEK
+    /// into a `PassphraseScrypt` slot and removing the silent `os-keyring` slot.
+    pub async fn enable_passphrase_lock(&self, new_passphrase: &str) -> Result<Arc<SecretsManager>> {
+        self.backend.enable_passphrase_lock(new_passphrase).await
+    }
+
+    /// Rotate the interactive `PassphraseScrypt` slot after verifying the current passphrase.
+    pub async fn change_passphrase(
+        &self,
+        current_passphrase: &str,
+        new_passphrase: &str,
+    ) -> Result<Arc<SecretsManager>> {
+        self.backend.change_passphrase(current_passphrase, new_passphrase).await
+    }
+
+    /// Disable interactive passphrase lock after verifying the current passphrase,
+    /// restoring a fresh silent `os-keyring` slot.
+    pub async fn disable_passphrase_lock(&self, current_passphrase: &str) -> Result<Arc<SecretsManager>> {
+        self.backend.disable_passphrase_lock(current_passphrase).await
+    }
+}
+
+/// Unlock an encrypted vault on disk with a user-supplied passphrase and return
+/// a [`SecretsManager`] ready for `bootstrap_with_secrets`.
+pub async fn unlock_vault_with_passphrase(data_dir: PathBuf, passphrase: String) -> Result<Arc<SecretsManager>> {
+    let passphrase = zeroize::Zeroizing::new(passphrase);
+    tokio::task::spawn_blocking(move || local::unlock_vault_with_passphrase_sync(data_dir, &passphrase))
+        .await
+        .map_err(|e| anyhow::anyhow!("vault unlock task failed: {e}"))?
+}
+
+/// Recover an encrypted vault using a Recovery Key: verifies the key against
+/// `meridian.db`, re-binds `local.vault` to either `new_passphrase` or a fresh
+/// OS keyring entry, updates `vault-state.json`, and returns a ready
+/// [`SecretsManager`].
+pub async fn recover_vault_with_recovery_key(
+    data_dir: PathBuf,
+    recovery_key: String,
+    new_passphrase: Option<String>,
+) -> Result<Arc<SecretsManager>> {
+    let recovery_key = zeroize::Zeroizing::new(recovery_key);
+    let dek = recovery::decode_recovery_key(&recovery_key).map_err(anyhow::Error::msg)?;
+    let db_path = data_dir.join("meridian.db");
+    let db_key = crate::db::sea::cipher::DbKey::from_master_dek(&dek).map_err(anyhow::Error::msg)?;
+    if db_path.exists()
+        && crate::db::sea::cipher::inspect_db_file(&db_path)? == crate::db::sea::cipher::DbFileState::Encrypted
+    {
+        crate::db::sea::cipher::verify_encrypted_db(&db_path, &db_key)
+            .await
+            .map_err(|e| anyhow::anyhow!("Recovery Key did not match the encrypted database: {e}"))?;
+    }
+    let fingerprint = recovery::dek_fingerprint(&dek);
+    let has_passphrase = new_passphrase.is_some();
+    let new_passphrase = new_passphrase.map(zeroize::Zeroizing::new);
+    let data_dir_clone = data_dir.clone();
+    let mgr = tokio::task::spawn_blocking(move || {
+        let os_keyring: Arc<dyn KeyringStore> = Arc::new(DefaultKeyringStore);
+        local::recover_vault_with_dek_sync(
+            data_dir_clone,
+            &dek,
+            new_passphrase.as_deref().map(String::as_str),
+            os_keyring,
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("vault recovery task failed: {e}"))??;
+
+    // Preserve prior lock settings while updating passphrase_enabled / lock_on_startup cleanly.
+    let prior = vault_state::read_vault_state(&data_dir).ok().flatten();
+    let mut policy = prior.as_ref().map(|s| s.lock_policy.clone()).unwrap_or_default();
+    policy.passphrase_enabled = has_passphrase;
+    policy.lock_on_startup = has_passphrase;
+    let backed_up_at = prior
+        .filter(|s| s.dek_fingerprint == fingerprint)
+        .and_then(|s| s.recovery_key_backed_up_at)
+        .or_else(|| Some(crate::util::now_ms()));
+    let next_state = vault_state::VaultStateMetadata::new_encrypted_with_policy(fingerprint, backed_up_at, policy);
+    vault_state::write_vault_state(&data_dir, &next_state)?;
+    Ok(mgr)
 }
 
 /// Pairs with `SecretScope::Environment`, which nothing constructs yet.
