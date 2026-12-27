@@ -1175,7 +1175,7 @@ mod tests {
         let after = read_profile(&db, "prof-1").await;
         assert_eq!(after.context_window, 1_000_000);
         assert_eq!(after.max_output_tokens, Some(128_000));
-        assert!(after.compact_threshold > 900_000 && after.compact_threshold < 1_000_000);
+        assert_eq!(after.compact_threshold, safe_threshold(1_000_000, 128_000) as i32);
         assert_eq!(after.capability_source, Some(CapabilitySource::ModelsDev));
         assert_eq!(
             after

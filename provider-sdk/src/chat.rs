@@ -1457,10 +1457,12 @@ mod capability_contract_tests {
     fn provider_capabilities_are_a_closed_complete_wire_contract() {
         let value = serde_json::to_value(ProviderCapabilities::default()).unwrap();
         let object = value.as_object().unwrap();
-        assert_eq!(object.len(), 25);
+        assert_eq!(object.len(), 27);
         assert!(object.get("fast_mode_headers").is_some());
         assert!(object.get("interleaved_reasoning_field").is_some());
         assert!(object.get("readable_mime_types").is_some());
+        assert!(object.get("image_token_estimate").is_some());
+        assert!(object.get("file_token_estimate").is_some());
         assert!(object.get("supports_images").is_none());
         assert!(object.get("supports_pdf").is_none());
         assert_eq!(object.get("thinking_style"), Some(&serde_json::json!("none")));
