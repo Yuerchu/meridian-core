@@ -1,7 +1,7 @@
 # Ported from Codex (Apache-2.0): codex-utils-absolute-path + codex-protocol (permissions subset)
 [package]
 name = "sandbox-types"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 edition = "2024"
 license = "Apache-2.0"
 

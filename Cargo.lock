@@ -2934,7 +2934,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "litert-lm"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "libloading",
  "semver",
@@ -3041,7 +3041,7 @@ dependencies = [
 
 [[package]]
 name = "meridian-core"
-version = "0.3.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "age",
  "anyhow",
@@ -3116,7 +3116,7 @@ dependencies = [
 
 [[package]]
 name = "meridian-decimal"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bigdecimal",
  "sea-orm",
@@ -3126,7 +3126,7 @@ dependencies = [
 
 [[package]]
 name = "meridian-provider-sdk"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -3150,7 +3150,7 @@ dependencies = [
 
 [[package]]
 name = "meridian-providers"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -3175,7 +3175,7 @@ dependencies = [
 
 [[package]]
 name = "meridian-recover"
-version = "0.3.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "clap",
  "meridian-core",
@@ -3185,7 +3185,7 @@ dependencies = [
 
 [[package]]
 name = "meridiand"
-version = "0.3.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "clap",
  "dirs",
@@ -4602,7 +4602,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-types"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "dirs",
  "dunce",
@@ -4614,7 +4614,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-windows"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "dunce",
