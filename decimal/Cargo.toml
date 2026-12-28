@@ -1,6 +1,6 @@
 [package]
 name = "meridian-decimal"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "Exact NUMERIC(38, 18) decimal boundary type with strict canonical string serde and optional SeaORM TEXT mapping."

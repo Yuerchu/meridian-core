@@ -1,6 +1,6 @@
 [package]
 name = "litert-lm"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "Safe Rust wrapper around the LiteRT-LM C API for on-device LLM inference."
