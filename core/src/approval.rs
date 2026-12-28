@@ -260,6 +260,7 @@ mod tests {
                 tool_name: "run_command".into(),
                 arguments: "{}".into(),
                 retry: None,
+                acp_escalation: None,
                 asked_at: 0,
                 bubble: None,
                 expires_at: None,
@@ -480,6 +481,7 @@ mod tests {
                 tool_name: "run_command".into(),
                 arguments: "{}".into(),
                 retry: None,
+                acp_escalation: None,
                 asked_at: 0,
                 bubble: Some(Bubble {
                     conversation_id: "parent-1".into(),

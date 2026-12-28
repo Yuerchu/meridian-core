@@ -48,6 +48,9 @@ pub struct PendingApproval {
     /// The same value the announcing event carries, so a card rebuilt from the
     /// register says what the original said.
     pub retry: Option<crate::events::ApprovalRetry>,
+    /// Escalation context from a hosted ACP agent's automatic reviewer, kept
+    /// alongside the card so reloads preserve why the agent asked.
+    pub acp_escalation: Option<crate::events::AcpApprovalEscalation>,
     /// When the question was registered, in Unix milliseconds. Stamped once,
     /// by the asker, and sent on both the announcing event and every listing —
     /// so a question rebuilt after a reload or a remote connect keeps its time
@@ -357,6 +360,7 @@ mod tests {
             tool_name: "read_file".into(),
             arguments: "{}".into(),
             retry: None,
+            acp_escalation: None,
             asked_at: 0,
             bubble: None,
             expires_at: None,

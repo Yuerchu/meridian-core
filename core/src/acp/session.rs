@@ -319,6 +319,14 @@ struct Shared {
     /// name is kept here, from the announcement, for the two places that need
     /// it later.
     announced: Mutex<HashMap<String, AnnouncedCall>>,
+    /// `toolCallId`s the user explicitly rejected through `session/request_permission`.
+    ///
+    /// Some ACP servers (such as `agy acp`) report a rejected call as a plain
+    /// `status: "failed"` update without Claude Code's
+    /// `_meta.claudeCode.nonExecutionKind`. Tracking rejections by session-unique
+    /// `toolCallId` lets [`Shared::apply`] preserve `ToolOutcome::Denied` for
+    /// every ACP agent.
+    denied_calls: Mutex<std::collections::HashSet<String>>,
     /// Assistant rows this turn produced and could not store.
     ///
     /// A refused write leaves the answer on screen and absent from the
@@ -397,6 +405,16 @@ impl Shared {
     fn with_turn<T>(&self, f: impl FnOnce(&mut TurnState) -> T) -> Option<T> {
         let mut guard = self.turn.lock().ok()?;
         guard.as_mut().map(f)
+    }
+
+    fn mark_denied(&self, call_id: &str) {
+        if let Ok(mut denied) = self.denied_calls.lock() {
+            denied.insert(call_id.to_string());
+        }
+    }
+
+    fn take_denied(&self, call_id: &str) -> bool {
+        self.denied_calls.lock().is_ok_and(|mut denied| denied.remove(call_id))
     }
 
     /// Record a `toolCallId` as announced, answering whether that was the first
@@ -757,6 +775,11 @@ impl Shared {
                 result,
                 outcome,
             } => {
+                let outcome = if outcome == ToolOutcome::Error && self.take_denied(&call_id) {
+                    ToolOutcome::Denied
+                } else {
+                    outcome
+                };
                 enum ToolResultPlacement {
                     OnOpenRow { message_id: String, quiet: bool },
                     OnStoredRow { message_id: String, turn_id: String },
@@ -1818,7 +1841,13 @@ impl Handler for Shared {
                     self.open_unprompted().await;
                 }
                 match self.turn_context_for_call(Some(&call_id)) {
-                    Some(context) => approvals::ask(&self.services, &self.conversation_id, &context, params).await,
+                    Some(context) => {
+                        let answer = approvals::ask(&self.services, &self.conversation_id, &context, params).await?;
+                        if answer.denied {
+                            self.mark_denied(&call_id);
+                        }
+                        Ok(answer.reply)
+                    }
                     // No turn could be opened for it — something else holds the
                     // conversation. Refusing beats hanging the adapter on a
                     // card that will never appear.
@@ -2314,6 +2343,7 @@ impl AcpSession {
             config: Mutex::new(Vec::new()),
             replay: Mutex::new(Replay::No),
             announced: Mutex::new(HashMap::new()),
+            denied_calls: Mutex::new(std::collections::HashSet::new()),
             unwritten_rows: std::sync::atomic::AtomicUsize::new(0),
             memory_lost: Mutex::new(false),
             tools_lost: Mutex::new(tools_lost),
@@ -4830,6 +4860,7 @@ mod tests {
             config: Mutex::new(Vec::new()),
             replay: Mutex::new(Replay::No),
             announced: Mutex::new(HashMap::new()),
+            denied_calls: Mutex::new(std::collections::HashSet::new()),
             unwritten_rows: std::sync::atomic::AtomicUsize::new(0),
             memory_lost: Mutex::new(false),
             tools_lost: Mutex::new(false),
@@ -5677,5 +5708,108 @@ mod unprompted {
         update(&shared, text("said long ago")).await;
         assert!(shared.with_turn(|_| ()).is_none());
         assert!(turns(&shared).await.is_empty());
+    }
+
+    /// `agy acp` reports a user-rejected command as `status: "failed"` without
+    /// Claude Code's `_meta.claudeCode.nonExecutionKind`. Recording the denial
+    /// when `session/request_permission` settles preserves `ToolOutcome::Denied`
+    /// across all ACP agents.
+    #[tokio::test]
+    async fn user_denied_permission_turns_plain_failed_result_into_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, recorder, _head) = between_turns(dir.path()).await;
+        let shared = Arc::new(shared);
+
+        update(
+            &shared,
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_agy_1",
+                "name": "run_command",
+                "status": "in_progress",
+                "kind": "execute",
+                "title": "echo hi",
+                "rawInput": { "CommandLine": "echo hi" }
+            }),
+        )
+        .await;
+
+        let shared_for_req = Arc::clone(&shared);
+        let req = tokio::spawn(async move {
+            shared_for_req
+                .request(
+                    "session/request_permission".into(),
+                    serde_json::json!({
+                        "sessionId": "s1",
+                        "toolCall": {
+                            "toolCallId": "call_agy_1",
+                            "name": "run_command",
+                            "status": "pending",
+                            "kind": "execute",
+                            "title": "echo hi",
+                            "rawInput": { "CommandLine": "echo hi" }
+                        },
+                        "options": [
+                            { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                            { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+                        ],
+                        "_meta": {
+                            "antigravity": {
+                                "autoReview": {
+                                    "decision": "escalated",
+                                    "mode": "accept-edits",
+                                    "trigger": { "type": "default_fallback" }
+                                }
+                            }
+                        }
+                    }),
+                )
+                .await
+        });
+
+        let approval_id = loop {
+            let found = recorder
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|p| p["type"] == "tool_approval_req")
+                .and_then(|p| p["approval_id"].as_str().map(str::to_owned));
+            if let Some(id) = found {
+                break id;
+            }
+            tokio::task::yield_now().await;
+        };
+        shared
+            .services
+            .approvals
+            .claim(&approval_id)
+            .unwrap()
+            .sender
+            .send(crate::agent::engine::ApprovalDecision::Denied(None))
+            .unwrap();
+        let reply = req.await.unwrap().unwrap();
+        assert_eq!(reply, protocol::permission_selected("deny"));
+
+        update(
+            &shared,
+            serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_agy_1",
+                "name": "run_command",
+                "status": "failed",
+                "kind": "execute",
+                "title": "echo hi",
+                "rawOutput": "permission check failed: user denied permission"
+            }),
+        )
+        .await;
+
+        let events = recorder.0.lock().unwrap();
+        let result_event = events
+            .iter()
+            .find(|p| p["type"] == "tool_result" && p["call_id"] == "call_agy_1")
+            .expect("tool_result emitted");
+        assert_eq!(result_event["outcome"], "denied");
     }
 }

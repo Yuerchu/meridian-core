@@ -359,6 +359,20 @@ pub struct ApprovalRetry {
     pub origin_call_id: String,
 }
 
+/// Escalation context reported by a hosted ACP agent's own automatic reviewer
+/// (such as Antigravity's `_meta.antigravity.autoReview`) when it hands a
+/// permission decision to the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpApprovalEscalation {
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub mode: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub trigger_type: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutoReviewOutcome {
@@ -726,6 +740,8 @@ pub enum ChatStreamEvent {
         delegation: Option<ApprovalDelegation>,
         #[serde(deserialize_with = "deserialize_required_nullable")]
         retry: Option<ApprovalRetry>,
+        #[serde(deserialize_with = "deserialize_required_nullable")]
+        acp_escalation: Option<AcpApprovalEscalation>,
         /// When the question was registered, in Unix milliseconds. The same value
         /// `all_pending_approvals` reports, so a card rebuilt after a reload
         /// keeps the time it was asked rather than losing it.
@@ -1409,11 +1425,13 @@ mod tests {
             conversation_id: "conversation-1".into(),
             delegation: None,
             retry: None,
+            acp_escalation: None,
             asked_at: 1_700_000_000_000,
         })
         .unwrap();
         assert_eq!(approval["delegation"], serde_json::Value::Null);
         assert_eq!(approval["retry"], serde_json::Value::Null);
+        assert_eq!(approval["acp_escalation"], serde_json::Value::Null);
         assert_eq!(approval["asked_at"], serde_json::json!(1_700_000_000_000_i64));
 
         let stop = serde_json::to_value(ChatStreamEvent::Stop {

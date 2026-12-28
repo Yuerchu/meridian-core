@@ -613,6 +613,7 @@ pub async fn ask(
             tool_name: ASK_TOOL.to_string(),
             arguments: arguments.clone(),
             retry: None,
+            acp_escalation: None,
             asked_at,
             bubble: None,
             expires_at: ttl.map(|ttl| std::time::Instant::now() + ttl),
@@ -636,6 +637,7 @@ pub async fn ask(
         conversation_id: conversation_id.to_string(),
         delegation: None,
         retry: None,
+        acp_escalation: None,
         asked_at,
     };
     if let Err(e) = services.events.emit_chat(event) {

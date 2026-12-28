@@ -423,9 +423,11 @@ mod tests {
                         tool_name: Some(tool_name.into()),
                         non_execution_kind: None,
                     }),
+                    antigravity: None,
                 }),
             },
             options: Vec::new(),
+            meta: None,
         }
     }
 
