@@ -102,6 +102,7 @@ pub fn set_pointer_feedback_hook(hook: Option<PointerFeedbackHook>) {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn emit_pointer_feedback(event: PointerFeedbackEvent) {
     if let Some(lock) = POINTER_FEEDBACK_HOOK.get()
         && let Ok(guard) = lock.read()
