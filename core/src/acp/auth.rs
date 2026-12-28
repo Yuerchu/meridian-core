@@ -130,6 +130,7 @@ pub struct AgentProbeReport {
     pub http_mcp: bool,
     pub supports_logout: bool,
     pub supports_terminal_auth: bool,
+    pub supports_auto_review: bool,
     pub auth_methods: Vec<AcpAuthMethodEvent>,
 }
 
@@ -207,6 +208,7 @@ pub async fn probe_agent(profile: &AcpAgentProfile) -> Result<AgentProbeReport, 
         http_mcp: init.agent_capabilities.supports_http_mcp(),
         supports_logout: init.agent_capabilities.supports_logout(),
         supports_terminal_auth,
+        supports_auto_review: init.agent_capabilities.supports_auto_review(),
         auth_methods,
     })
 }

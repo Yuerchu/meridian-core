@@ -242,6 +242,7 @@ pub(crate) async fn ask_approval_card(
             tool_name: tool_name.to_owned(),
             arguments: arguments.to_owned(),
             retry: None,
+            acp_escalation: None,
             asked_at,
             bubble: None,
             expires_at,
@@ -258,6 +259,7 @@ pub(crate) async fn ask_approval_card(
         conversation_id: conversation_id.to_owned(),
         delegation: None,
         retry: None,
+        acp_escalation: None,
         asked_at,
     }) {
         services.approvals.claim(&approval_id);

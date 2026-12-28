@@ -519,6 +519,23 @@ pub struct AgentCapabilities {
     /// Optional authentication capabilities (e.g. `logout: {}`).
     #[serde(default)]
     pub auth: Option<AgentAuthCapabilities>,
+    /// Vendor capability extensions advertised under `agentCapabilities._meta`
+    /// (for example Antigravity's `_meta.antigravity.autoReview`).
+    #[serde(default, rename = "_meta")]
+    pub meta: Option<AgentCapabilitiesMeta>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AgentCapabilitiesMeta {
+    #[serde(default)]
+    pub antigravity: Option<AntigravityCapabilitiesMeta>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityCapabilitiesMeta {
+    #[serde(default)]
+    pub auto_review: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -598,6 +615,15 @@ impl AgentCapabilities {
             .as_ref()
             .and_then(|a| a.logout.as_ref())
             .is_some_and(|v| !v.is_null())
+    }
+
+    /// Whether this agent advertises Antigravity's `_meta.antigravity.autoReview`
+    /// metadata capability in `initialize`.
+    pub fn supports_auto_review(&self) -> bool {
+        self.meta
+            .as_ref()
+            .and_then(|m| m.antigravity.as_ref())
+            .is_some_and(|a| a.auto_review)
     }
 }
 
@@ -1467,6 +1493,44 @@ pub struct ToolCall {
 pub struct ToolCallMeta {
     #[serde(default, rename = "claudeCode")]
     pub claude_code: Option<ClaudeCodeMeta>,
+    #[serde(default)]
+    pub antigravity: Option<AntigravityMeta>,
+}
+
+/// Antigravity-specific `_meta.antigravity` extensions carried on `tool_call` /
+/// `tool_call_update` and `session/request_permission`.
+///
+/// Kept lax because this is another program's wire format and gains trigger
+/// kinds between CLI releases.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityMeta {
+    #[serde(default)]
+    pub auto_review: Option<AntigravityAutoReview>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityAutoReview {
+    #[serde(default)]
+    pub decision: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub trigger: Option<AntigravityAutoReviewTrigger>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityAutoReviewTrigger {
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1549,6 +1613,28 @@ pub struct RequestPermissionParams {
     pub tool_call: ToolCall,
     #[serde(default)]
     pub options: Vec<PermissionOption>,
+    /// Vendor extensions on `session/request_permission` (Antigravity puts
+    /// `_meta.antigravity.autoReview` here, as a sibling of `toolCall`).
+    #[serde(default, rename = "_meta")]
+    pub meta: Option<ToolCallMeta>,
+}
+
+impl RequestPermissionParams {
+    /// Antigravity's `autoReview` escalation record, preferring `params._meta`
+    /// and falling back to `params.toolCall._meta`.
+    pub fn antigravity_auto_review(&self) -> Option<&AntigravityAutoReview> {
+        self.meta
+            .as_ref()
+            .and_then(|m| m.antigravity.as_ref())
+            .and_then(|a| a.auto_review.as_ref())
+            .or_else(|| {
+                self.tool_call
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.antigravity.as_ref())
+                    .and_then(|a| a.auto_review.as_ref())
+            })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2373,6 +2459,64 @@ mod tests {
         assert_eq!(
             permission_cancelled(),
             serde_json::json!({"outcome": {"outcome": "cancelled"}})
+        );
+    }
+
+    /// Measured against `agy acp` 1.5.32: `initialize` advertises
+    /// `agentCapabilities._meta.antigravity.autoReview: true`, and
+    /// `session/request_permission` carries `_meta.antigravity.autoReview` as a
+    /// sibling of `toolCall`.
+    #[test]
+    fn antigravity_auto_review_capability_and_permission_meta_parse() {
+        let init: InitializeResult = serde_json::from_value(serde_json::json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "_meta": {
+                    "antigravity": {
+                        "tier": true,
+                        "systemPrompt": { "append": true },
+                        "autoReview": true,
+                        "turnUsage": true
+                    }
+                }
+            },
+            "agentInfo": { "name": "Antigravity ACP Server", "version": "1.5.32" }
+        }))
+        .unwrap();
+        assert!(init.agent_capabilities.supports_auto_review());
+
+        let perm: RequestPermissionParams = serde_json::from_value(serde_json::json!({
+            "sessionId": "s-1",
+            "toolCall": {
+                "toolCallId": "call_1",
+                "name": "run_command",
+                "status": "pending",
+                "kind": "execute",
+                "title": "echo hi",
+                "rawInput": { "CommandLine": "echo hi" }
+            },
+            "options": [
+                { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+            ],
+            "_meta": {
+                "antigravity": {
+                    "autoReview": {
+                        "decision": "escalated",
+                        "mode": "accept-edits",
+                        "trigger": { "type": "default_fallback" }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let review = perm.antigravity_auto_review().expect("autoReview parsed");
+        assert_eq!(review.decision.as_deref(), Some("escalated"));
+        assert_eq!(review.mode.as_deref(), Some("accept-edits"));
+        assert_eq!(
+            review.trigger.as_ref().and_then(|t| t.kind.as_deref()),
+            Some("default_fallback")
         );
     }
 }

@@ -25,12 +25,54 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::engine::{self, ApprovalDecision};
 use crate::db::models::turn::TurnPhase;
-use crate::events::ChatStreamEvent;
+use crate::events::{AcpApprovalEscalation, ChatStreamEvent};
 use crate::services::Services;
 use crate::state::PendingApproval;
 
-use super::protocol::{self, PermissionOption, RequestPermissionParams};
+use super::protocol::{self, AntigravityAutoReview, PermissionOption, RequestPermissionParams};
 use super::{mapping, plan_review};
+
+/// Result of putting an ACP permission prompt in front of the user.
+///
+/// Carries whether the user explicitly rejected the request alongside the
+/// protocol reply so the session can classify a subsequent `status: "failed"`
+/// update as [`crate::events::ToolOutcome::Denied`] even for ACP servers (such
+/// as `agy acp`) that do not emit Claude Code's `_meta.claudeCode.nonExecutionKind`.
+pub struct PermissionAnswer {
+    pub reply: serde_json::Value,
+    pub denied: bool,
+}
+
+impl PermissionAnswer {
+    fn reply_only(reply: serde_json::Value) -> Self {
+        Self { reply, denied: false }
+    }
+}
+
+fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
+    value.map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned)
+}
+
+fn escalation_from_auto_review(review: &AntigravityAutoReview) -> Option<AcpApprovalEscalation> {
+    if let Some(decision) = review.decision.as_deref()
+        && !decision.eq_ignore_ascii_case("escalated")
+    {
+        return None;
+    }
+    let mode = non_empty_trimmed(review.mode.as_deref());
+    let trigger_type = non_empty_trimmed(review.trigger.as_ref().and_then(|t| t.kind.as_deref()));
+    let reason = non_empty_trimmed(review.reason.as_deref())
+        .or_else(|| non_empty_trimmed(review.trigger.as_ref().and_then(|t| t.reason.as_deref())))
+        .or_else(|| non_empty_trimmed(review.trigger.as_ref().and_then(|t| t.detail.as_deref())));
+    if mode.is_none() && trigger_type.is_none() && reason.is_none() {
+        return None;
+    }
+    Some(AcpApprovalEscalation {
+        mode,
+        trigger_type,
+        reason,
+    })
+}
 
 /// Which option answers each of the two buttons this app draws.
 ///
@@ -90,7 +132,7 @@ pub async fn ask(
     conversation_id: &str,
     turn: &TurnContext,
     params: RequestPermissionParams,
-) -> Result<serde_json::Value, String> {
+) -> Result<PermissionAnswer, String> {
     // ExitPlanMode is not a normal permission. Its raw input is the canonical
     // full snapshot that has to survive before anybody can approve or annotate
     // it. Detect it by the vendor's real tool name; title/kind are display
@@ -111,14 +153,16 @@ pub async fn ask(
             tracing::warn!(%error, review_id = %submitted.event.review_id, "could not announce ACP plan review");
         }
         let db = services.db.clone();
-        return Ok(engine::in_phase(
-            &db,
-            &turn.turn_id,
-            TurnPhase::AwaitingApproval,
-            Some("ExitPlanMode"),
-            plan_review::await_permission_decision(services, &turn.plan_reviews, &submitted, &turn.cancel, wait),
-        )
-        .await);
+        return Ok(PermissionAnswer::reply_only(
+            engine::in_phase(
+                &db,
+                &turn.turn_id,
+                TurnPhase::AwaitingApproval,
+                Some("ExitPlanMode"),
+                plan_review::await_permission_decision(services, &turn.plan_reviews, &submitted, &turn.cancel, wait),
+            )
+            .await,
+        ));
     }
 
     let Some(choices) = Choices::pick(&params.options) else {
@@ -126,7 +170,7 @@ pub async fn ask(
             option_count = params.options.len(),
             "an ACP permission request offered no option this app can answer"
         );
-        return Ok(protocol::permission_cancelled());
+        return Ok(PermissionAnswer::reply_only(protocol::permission_cancelled()));
     };
 
     let approval_id = uuid::Uuid::new_v4().to_string();
@@ -137,6 +181,7 @@ pub async fn ask(
     let call_id = params.tool_call.tool_call_id.clone();
     let tool_name = mapping::tool_name_of(&params.tool_call);
     let arguments = mapping::arguments_of(&params.tool_call);
+    let acp_escalation = params.antigravity_auto_review().and_then(escalation_from_auto_review);
 
     // Worked out once, here, rather than by the waiter. The two would be the
     // same number, but only one of them can be the answer to "when does this
@@ -159,6 +204,7 @@ pub async fn ask(
             tool_name: tool_name.clone(),
             arguments: arguments.clone(),
             retry: None,
+            acp_escalation: acp_escalation.clone(),
             asked_at,
             // Nothing delegated here: an ACP session is watched in its own
             // conversation, so the question is asked where it happens.
@@ -177,13 +223,14 @@ pub async fn ask(
         conversation_id: conversation_id.to_string(),
         delegation: None,
         retry: None,
+        acp_escalation,
         asked_at,
     };
     if let Err(e) = services.events.emit_chat(event) {
         // Nobody can answer a card that was never drawn.
         services.approvals.claim(&approval_id);
         tracing::warn!(error = %e, "could not draw an ACP approval card");
-        return Ok(protocol::permission_cancelled());
+        return Ok(PermissionAnswer::reply_only(protocol::permission_cancelled()));
     }
     if let Some(coord) = services.board_collab.get() {
         coord.watch_unattended_approval(
@@ -230,14 +277,17 @@ pub async fn ask(
         "ACP permission settled"
     );
     Ok(match decision {
-        Some(ApprovalDecision::Approved) => protocol::permission_selected(&choices.allow),
-        Some(ApprovalDecision::Denied(_)) => protocol::permission_selected(&choices.reject),
+        Some(ApprovalDecision::Approved) => PermissionAnswer::reply_only(protocol::permission_selected(&choices.allow)),
+        Some(ApprovalDecision::Denied(_)) => PermissionAnswer {
+            reply: protocol::permission_selected(&choices.reject),
+            denied: true,
+        },
         // `Response` is the answer to `ask_user`, which is a question the agent
         // asked a person — not a permission being checked. Nothing in an ACP
         // session produces one, and reading it as consent would turn a typed
         // sentence into an approval.
-        Some(ApprovalDecision::Response(_)) => protocol::permission_cancelled(),
-        None => protocol::permission_cancelled(),
+        Some(ApprovalDecision::Response(_)) => PermissionAnswer::reply_only(protocol::permission_cancelled()),
+        None => PermissionAnswer::reply_only(protocol::permission_cancelled()),
     })
 }
 
@@ -366,5 +416,82 @@ mod tests {
         answered.unwrap();
         assert!(registered >= before, "stamped when it was asked, not left at zero");
         assert_eq!(event["asked_at"], serde_json::json!(registered));
+        assert_eq!(event["acp_escalation"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn antigravity_auto_review_escalation_travels_to_event_and_register_and_denial_is_flagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = crate::services::bare_services(dir.path()).await;
+        let recorder = Arc::new(Recorder::default());
+        services.events.register(recorder.clone(), false);
+        let turn = TurnContext {
+            turn_id: "t-1".into(),
+            assistant_message_id: "m-1".into(),
+            cancel: CancellationToken::new(),
+            plan_reviews: Arc::new(plan_review::ReviewControl::default()),
+        };
+        let params: RequestPermissionParams = serde_json::from_value(serde_json::json!({
+            "sessionId": "s-1",
+            "toolCall": { "toolCallId": "call-1", "name": "run_command", "title": "echo hi" },
+            "options": [
+                { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                { "optionId": "deny", "name": "Deny", "kind": "reject_once" },
+            ],
+            "_meta": {
+                "antigravity": {
+                    "autoReview": {
+                        "decision": "escalated",
+                        "mode": "accept-edits",
+                        "trigger": { "type": "default_fallback" }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        let answering = async {
+            let event = loop {
+                let found = recorder
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|p| p["type"] == "tool_approval_req")
+                    .cloned();
+                if let Some(event) = found {
+                    break event;
+                }
+                tokio::task::yield_now().await;
+            };
+            let approval_id = event["approval_id"].as_str().unwrap().to_string();
+            let registered = services.approvals.lock()[&approval_id].acp_escalation.clone();
+            services
+                .approvals
+                .claim(&approval_id)
+                .unwrap()
+                .sender
+                .send(ApprovalDecision::Denied(None))
+                .unwrap();
+            (event, registered)
+        };
+        let (answered, (event, registered)) = tokio::join!(ask(&services, "c-1", &turn, params), answering);
+        let answered = answered.unwrap();
+        assert!(answered.denied);
+        assert_eq!(answered.reply, protocol::permission_selected("deny"));
+        let expected = AcpApprovalEscalation {
+            mode: Some("accept-edits".into()),
+            trigger_type: Some("default_fallback".into()),
+            reason: None,
+        };
+        assert_eq!(registered, Some(expected));
+        assert_eq!(
+            event["acp_escalation"],
+            serde_json::json!({
+                "mode": "accept-edits",
+                "trigger_type": "default_fallback",
+                "reason": null
+            })
+        );
     }
 }

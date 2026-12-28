@@ -979,6 +979,12 @@ pub(crate) fn classify_safe_phone_navigation(
     }
 }
 
+#[cfg(target_os = "android")]
+async fn probe_computer_target_for_review(_tool_name: &str, _args: &serde_json::Value) -> Option<serde_json::Value> {
+    None
+}
+
+#[cfg(not(target_os = "android"))]
 async fn probe_computer_target_for_review(tool_name: &str, args: &serde_json::Value) -> Option<serde_json::Value> {
     if !matches!(tool_name, "computer_click" | "computer_type_text" | "computer_scroll") {
         return None;
