@@ -196,6 +196,84 @@ async fn every_registered_entity_matches_its_table() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
+/// Every foreign key whose child columns lack a non-partial leading index.
+///
+/// SQLite does not auto-index foreign-key columns, and partial indexes
+/// (`WHERE ...`) cannot serve foreign-key enforcement. An unindexed child
+/// foreign key turns parent `DELETE` cascades (`ON DELETE CASCADE / SET NULL /
+/// RESTRICT / NO ACTION`) into `O(deleted_parents * child_rows)` full table
+/// scans inside the writer's `BEGIN IMMEDIATE` transaction — holding the write
+/// lock for seconds under SQLCipher and causing `(code: 5) database is locked`.
+pub fn unindexed_foreign_keys(schema: &Schema) -> Vec<String> {
+    let mut problems = Vec::new();
+    for table in &schema.tables {
+        let mut covering_prefixes: Vec<Vec<&str>> = Vec::new();
+        if !table.primary_key.is_empty() {
+            covering_prefixes.push(table.primary_key.iter().map(String::as_str).collect());
+        }
+        for unique in &table.uniques {
+            covering_prefixes.push(unique.iter().map(String::as_str).collect());
+        }
+        for index in schema
+            .indexes
+            .iter()
+            .filter(|i| i.table == table.name && i.where_clause.is_none())
+        {
+            covering_prefixes.push(index.columns.iter().map(|c| c.name.as_str()).collect());
+        }
+
+        for fk in &table.foreign_keys {
+            let needed: Vec<&str> = fk.columns.iter().map(String::as_str).collect();
+            let covered = covering_prefixes
+                .iter()
+                .any(|cols| cols.len() >= needed.len() && cols[..needed.len()] == needed[..]);
+            if !covered {
+                problems.push(format!(
+                    "foreign key `{}`({}) → `{}`({}) ON DELETE {} has no covering non-partial leading index",
+                    table.name,
+                    needed.join(", "),
+                    fk.references_table,
+                    fk.references_columns.join(", "),
+                    fk.on_delete,
+                ));
+            }
+        }
+    }
+    problems
+}
+
+#[tokio::test]
+async fn every_foreign_key_has_a_covering_non_partial_index() {
+    let db = sea_test_db().await;
+    let schema = Schema::read(db.conn().unwrap()).await.unwrap();
+    let problems = unindexed_foreign_keys(&schema);
+    assert!(
+        problems.is_empty(),
+        "every foreign key must be backed by a non-partial leading index (or PK/UNIQUE):\n{}",
+        problems.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn partial_indexes_do_not_satisfy_the_foreign_key_index_gate() {
+    let db = sea_test_db().await;
+    super::execute_for_tests(
+        &db,
+        "CREATE TABLE probe_fk_parent (id TEXT PRIMARY KEY NOT NULL); \
+         CREATE TABLE probe_fk_child (id TEXT PRIMARY KEY NOT NULL, parent_id TEXT, \
+             FOREIGN KEY (parent_id) REFERENCES probe_fk_parent(id) ON DELETE CASCADE); \
+         CREATE INDEX idx_probe_fk_child_partial ON probe_fk_child (parent_id) WHERE parent_id IS NOT NULL;",
+    )
+    .await
+    .unwrap();
+    let schema = Schema::read(db.conn().unwrap()).await.unwrap();
+    let problems = unindexed_foreign_keys(&schema);
+    assert!(
+        problems.iter().any(|p| p.contains("`probe_fk_child`(parent_id)")),
+        "expected partial index to be rejected by the FK index gate, got {problems:#?}"
+    );
+}
+
 #[test]
 fn registry_problems_name_each_kind_of_mismatch() {
     let problems = registry_problems(

@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::engine::transcript::{
-    append_tool_result, begin_assistant, complete_assistant, splice_tool_result, write_steering,
+    SteeringRole, append_tool_result_in, begin_assistant, complete_assistant_in, splice_tool_result, write_steering_in,
 };
 use crate::agent::tool_calls::serialize_tool_calls_openai;
 use crate::db::entity::queued_prompt;
@@ -1080,7 +1080,9 @@ impl Shared {
         }
     }
 
-    /// Land a finished round: the assistant row, then its tool results.
+    /// Land a finished round atomically in one write transaction: the assistant
+    /// row, its tool diffs (savepoint), and all of its tool results (each in a
+    /// savepoint so a single refused tool row does not lose the round).
     ///
     /// Returns the id of the last row written, which is what the next one hangs
     /// off. A failed tool-result write leaves the chain on the last row that did
@@ -1088,120 +1090,165 @@ impl Shared {
     /// the row is worth less than the turn.
     async fn write_row(&self, turn_id: &str, parent: &str, row: &OpenRow) -> String {
         let tool_calls_json = (!row.tool_calls.is_empty()).then(|| serialize_tool_calls_openai(&row.tool_calls));
-        if let Err(e) = complete_assistant(
-            &self.services.db,
-            &row.message_id,
-            &row.text,
-            (!row.reasoning.is_empty()).then_some(row.reasoning.as_str()),
-            tool_calls_json.as_deref(),
-            None,
-            // Nothing to declare, and nothing this path could declare: the
-            // tokens went to whatever `claude` is signed in as and no figure
-            // here would be about a request this app made. Written as the
-            // default rather than five `None`s so that a column added to the
-            // usage struct does not have to be echoed by a module that has no
-            // opinion about any of them.
-            MessageUsage::default(),
-            None,
-            crate::db::models::message::StreamTiming::default(),
-        )
-        .await
-        {
-            tracing::error!(error = %e, "could not store an ACP assistant row");
-            // Counted, not just logged. What the reader saw stream past is now
-            // in no database, and every later row still lands — so the
-            // transcript reloads well-formed with a paragraph missing and
-            // nothing to say so. `finish` reads this and refuses to call the
-            // turn `Done`, exactly as it does for a dropped update.
-            self.unwritten_rows.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return parent.to_string();
-        }
+        let usage = MessageUsage::default();
+        let timing = crate::db::models::message::StreamTiming::default();
+        let conversation_id = &self.conversation_id;
 
-        // Beside the row, once the row exists. A refused write here is one
-        // card's gutter and the pre-overwrite text of a diff — logged, not
-        // counted against the turn, the same class as a stored revision.
-        if !row.diffs.is_empty() {
-            let written = self
-                .services
-                .db
-                .write(async |tx| {
-                    for (call_id, hunks) in &row.diffs {
-                        crate::db::sea::ops::message::record_tool_diffs(tx, &row.message_id, call_id, hunks).await?;
+        match self
+            .services
+            .db
+            .write(async |tx| {
+                complete_assistant_in(
+                    tx,
+                    &row.message_id,
+                    &row.text,
+                    (!row.reasoning.is_empty()).then_some(row.reasoning.as_str()),
+                    tool_calls_json.as_deref(),
+                    None,
+                    // Nothing to declare, and nothing this path could declare: the
+                    // tokens went to whatever `claude` is signed in as and no figure
+                    // here would be about a request this app made. Written as the
+                    // default rather than five `None`s so that a column added to the
+                    // usage struct does not have to be echoed by a module that has no
+                    // opinion about any of them.
+                    &usage,
+                    None,
+                    timing,
+                )
+                .await?;
+
+                // Beside the row, in the same transaction under a savepoint. A
+                // refused write here is one card's gutter and the pre-overwrite
+                // text of a diff — logged, not counted against the turn, the
+                // same class as a stored revision.
+                if !row.diffs.is_empty()
+                    && let Err(e) = tx
+                        .nested(async |tx| {
+                            for (call_id, hunks) in &row.diffs {
+                                crate::db::sea::ops::message::record_tool_diffs(tx, &row.message_id, call_id, hunks)
+                                    .await?;
+                            }
+                            Ok::<(), crate::db::sea::DbErr>(())
+                        })
+                        .await
+                {
+                    tracing::warn!(error = %e, "could not store an ACP row's tool diffs");
+                }
+
+                let mut last = row.message_id.clone();
+                for (call_id, output, outcome) in &row.results {
+                    match tx
+                        .nested(async |tx| {
+                            append_tool_result_in(
+                                tx,
+                                conversation_id,
+                                turn_id,
+                                call_id,
+                                output,
+                                2,
+                                outcome.as_str(),
+                                Some(&last),
+                            )
+                            .await
+                        })
+                        .await
+                    {
+                        Ok(id) => last = id,
+                        Err(e) => tracing::error!("failed to persist tool result: {e}"),
                     }
-                    Ok::<(), crate::db::sea::DbErr>(())
-                })
-                .await;
-            if let Err(e) = written {
-                tracing::warn!(error = %e, "could not store an ACP row's tool diffs");
-            }
-        }
-
-        let mut last = row.message_id.clone();
-        for (call_id, output, outcome) in &row.results {
-            if let Some(id) = append_tool_result(
-                &self.services.db,
-                &self.conversation_id,
-                turn_id,
-                call_id,
-                output,
-                2,
-                outcome.as_str(),
-                Some(&last),
-            )
+                }
+                Ok::<String, crate::db::sea::DbErr>(last)
+            })
             .await
-            {
-                last = id;
+        {
+            Ok(last) => last,
+            Err(e) => {
+                tracing::error!(error = %e, "could not store an ACP assistant row");
+                // Counted, not just logged. What the reader saw stream past is now
+                // in no database, and every later row still lands — so the
+                // transcript reloads well-formed with a paragraph missing and
+                // nothing to say so. `finish` reads this and refuses to call the
+                // turn `Done`, exactly as it does for a dropped update.
+                self.unwritten_rows.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                parent.to_string()
             }
         }
-        last
     }
 
-    /// Write the rows owed to messages steered into this turn, and say what the
-    /// next round hangs off.
+    /// Write the rows owed to messages steered into this turn in one atomic
+    /// write transaction, and say what the next round hangs off.
     ///
     /// Called immediately after a round is written out, which is the only place
-    /// in a turn where the chain has exactly one loose end. Each row also names
-    /// itself on the queue item it came from — the item was settled when the
-    /// agent said `injected`, minutes of tool call ago, and this is the second
-    /// half of that record rather than the thing that settles it.
+    /// in a turn where the chain has exactly one loose end. Each steered row
+    /// and its `queue::attach_message` link commit inside the same savepoint so
+    /// a failure never leaves a transcript row detached from its queue item,
+    /// and `UserMessage` events emit only after the transaction commits.
     async fn write_interjections(&self, turn_id: &str, parent: &str, interjected: &[Interjection]) -> String {
-        let mut last = parent.to_string();
-        for item in interjected {
-            // The same write a native turn's steering uses, and for the same
-            // reason: a user row, filed under the turn it was said *to* rather
-            // than the one it causes, because that is where the agent read it.
-            match write_steering(
-                &self.services.db,
-                &self.conversation_id,
-                turn_id,
-                &item.text,
-                None,
-                Some(&last),
-                crate::util::now_ms(),
-            )
-            .await
-            {
-                Ok(id) => {
-                    let _ = self
-                        .services
-                        .db
-                        .write(async |tx| crate::db::sea::ops::queue::attach_message(tx, &item.queue_id, &id).await)
-                        .await;
+        if interjected.is_empty() {
+            return parent.to_string();
+        }
+        let conversation_id = &self.conversation_id;
+        let committed = self
+            .services
+            .db
+            .write(async |tx| {
+                let mut last = parent.to_string();
+                let mut written: Vec<(String, String)> = Vec::with_capacity(interjected.len());
+                for item in interjected {
+                    // The same write a native turn's steering uses, and for the same
+                    // reason: a user row, filed under the turn it was said *to* rather
+                    // than the one it causes, because that is where the agent read it.
+                    match tx
+                        .nested(async |tx| {
+                            let id = write_steering_in(
+                                tx,
+                                conversation_id,
+                                turn_id,
+                                &item.text,
+                                None,
+                                Some(&last),
+                                SteeringRole::User,
+                                crate::util::now_ms(),
+                            )
+                            .await?;
+                            crate::db::sea::ops::queue::attach_message(tx, &item.queue_id, &id).await?;
+                            Ok::<String, crate::db::sea::DbErr>(id)
+                        })
+                        .await
+                    {
+                        Ok(id) => {
+                            written.push((id.clone(), item.text.clone()));
+                            last = id;
+                        }
+                        // The agent has it either way — this is the transcript's copy.
+                        // Losing it leaves an answer that changes direction for no
+                        // visible reason, which is worth a loud log and not worth
+                        // ending a turn over.
+                        Err(e) => {
+                            tracing::error!(error = %e, "an interjection reached the agent but not the transcript")
+                        }
+                    }
+                }
+                Ok::<(String, Vec<(String, String)>), crate::db::sea::DbErr>((last, written))
+            })
+            .await;
+
+        match committed {
+            Ok((last, written)) => {
+                for (id, text) in written {
                     self.emit(ChatStreamEvent::UserMessage {
-                        message_id: id.clone(),
-                        content: item.text.clone(),
+                        message_id: id,
+                        content: text,
                         conversation_id: self.conversation_id.clone(),
                     });
-                    last = id;
                 }
-                // The agent has it either way — this is the transcript's copy.
-                // Losing it leaves an answer that changes direction for no
-                // visible reason, which is worth a loud log and not worth
-                // ending a turn over.
-                Err(e) => tracing::error!(error = %e, "an interjection reached the agent but not the transcript"),
+                last
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "interjections reached the agent but could not commit to the transcript");
+                parent.to_string()
             }
         }
-        last
     }
 
     /// Close the current round and open the next one when `should_rotate` holds.

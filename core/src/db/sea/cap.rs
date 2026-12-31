@@ -26,10 +26,19 @@
 //! open transaction and fails at once; the transaction-graph checker rejects the
 //! capture statically.
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr, ExecResult, QueryResult,
     SqliteTransactionMode, Statement, TransactionOptions, TransactionTrait,
 };
+
+/// Warn when acquiring or holding a write transaction exceeds these durations,
+/// so slow write paths surface with their own tracing span instead of only
+/// showing up as `database is locked` in an unrelated caller.
+const SLOW_WRITE_WAIT_MS: u128 = 500;
+const SLOW_WRITE_HOLD_MS: u128 = 500;
 
 /// Which kind of transaction the current task is inside, for the guard and its
 /// message. Set for the duration of a [`Db::read`]/[`Db::write`] closure; a task
@@ -108,8 +117,23 @@ pub struct Db {
 #[derive(Clone, Debug)]
 pub struct PoolConn {
     inner: DatabaseConnection,
+    /// In-process FIFO queue for SQLite writers, taken *before* borrowing a
+    /// connection from the pool. Without this, concurrent writers each check
+    /// out a pooled connection and spin in SQLite's non-fair `busy_timeout`
+    /// loop — starving WAL readers when all `MAX_CONNECTIONS` slots are pinned
+    /// by waiting writers.
+    sqlite_writers: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "postgres")]
     scope: Option<PgScope>,
+}
+
+impl PoolConn {
+    async fn sqlite_writer_turn(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, DbErr> {
+        let timeout = Duration::from_millis(u64::from(crate::db::BUSY_TIMEOUT_MS));
+        tokio::time::timeout(timeout, self.sqlite_writers.lock())
+            .await
+            .map_err(|_| DbErr::ConnectionAcquire(sea_orm::ConnAcquireErr::Timeout))
+    }
 }
 
 /// Which user schema a PostgreSQL [`Db`] is for.
@@ -157,6 +181,7 @@ impl Db {
         Self {
             pool: PoolConn {
                 inner: conn,
+                sqlite_writers: Arc::default(),
                 #[cfg(feature = "postgres")]
                 scope: None,
             },
@@ -173,6 +198,7 @@ impl Db {
         Self {
             pool: PoolConn {
                 inner: conn,
+                sqlite_writers: Arc::default(),
                 scope: Some(PgScope {
                     schema,
                     writers: std::sync::Arc::default(),
@@ -193,11 +219,14 @@ impl Db {
         E: From<DbErr>,
     {
         refuse_inside_transaction("Db::write")?;
+        let started_wait = Instant::now();
         #[cfg(feature = "postgres")]
         let _turn = match &self.pool.scope {
-            Some(scope) => Some(scope.writer_turn().await?),
-            None => None,
+            Some(scope) => scope.writer_turn().await?,
+            None => self.pool.sqlite_writer_turn().await?,
         };
+        #[cfg(not(feature = "postgres"))]
+        let _turn = self.pool.sqlite_writer_turn().await?;
         let options = TransactionOptions {
             sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
             // Named rather than left to the server: under a database whose
@@ -210,13 +239,25 @@ impl Db {
             ..Default::default()
         };
         let tx = WriteTx(self.pool.inner.begin_with_options(options).await?);
+        let wait_ms = started_wait.elapsed().as_millis();
+        let started_hold = Instant::now();
         #[cfg(feature = "postgres")]
         if let Some(scope) = &self.pool.scope {
             crate::db::sql::lock_postgres_writer(&tx, &scope.schema).await?;
             crate::db::sql::scope_postgres(&tx.0, &scope.schema).await?;
         }
         let out = ACTIVE_TX.scope(TxMode::Write, f(&tx)).await;
-        settle(tx.0, out).await
+        let result = settle(tx.0, out).await;
+        let hold_ms = started_hold.elapsed().as_millis();
+        if wait_ms >= SLOW_WRITE_WAIT_MS || hold_ms >= SLOW_WRITE_HOLD_MS {
+            tracing::warn!(
+                wait_ms = wait_ms as u64,
+                hold_ms = hold_ms as u64,
+                committed = result.is_ok(),
+                "slow database write transaction",
+            );
+        }
+        result
     }
 
     /// Runs `f` inside `BEGIN DEFERRED`, for reads that must see one snapshot.

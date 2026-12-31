@@ -15,6 +15,7 @@ use super::{
     m0011_custom_tool_execution, m0012_many_to_many_models, m0013_media_generations, m0014_emoji_embeddings,
     m0015_cache_ttl_and_lifecycle, m0016_generalize_channel_sources, m0017_mcp_tool_policies,
     m0022_remote_agent_sessions, m0024_board_task_reviews, m0030_conversation_tools,
+    m0032_foreign_key_and_hot_path_indexes,
 };
 
 /// The SQLite money checks allow zero or an unsigned canonical decimal with
@@ -537,6 +538,7 @@ pub(super) fn statements(name: &str, set: TableSet) -> Result<Vec<String>, DbErr
             ],
             set,
         ),
+        "m0032_foreign_key_and_hot_path_indexes" => render(&m0032_foreign_key_and_hot_path_indexes::objects(), set)?,
         other => return Err(DbErr::Migration(format!("unknown PostgreSQL migration {other}"))),
     };
     Ok(statements)
