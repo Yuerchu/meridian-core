@@ -6,12 +6,13 @@ pub mod types;
 
 /// How long a connection waits for a lock before giving up.
 ///
-/// Long enough to sit through any write this app makes — they are single-row
-/// inserts and updates — while still failing rather than hanging if something
-/// holds the write lock indefinitely. SQLite defaults this to zero: a
-/// connection that meets a held lock fails on the spot with "database is
-/// locked" instead of waiting.
-pub(crate) const BUSY_TIMEOUT_MS: u32 = 5_000;
+/// In-process SQLite writers serialize cleanly via `Db`'s async writer queue
+/// before borrowing a pool connection, so this timeout is the fallback safety
+/// net against external readers/processes or occasional WAL checkpoints while
+/// still failing rather than hanging if something holds the write lock
+/// indefinitely. SQLite defaults this to zero: a connection that meets a held
+/// lock fails on the spot with "database is locked" instead of waiting.
+pub(crate) const BUSY_TIMEOUT_MS: u32 = 15_000;
 
 /// How long the pool waits for a free connection.
 ///

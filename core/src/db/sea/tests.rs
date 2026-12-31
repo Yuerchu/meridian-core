@@ -4,7 +4,8 @@ use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement};
 
 use super::cap::sealed::Access;
 use super::legacy::LEGACY;
-use super::{open, sea_test_db};
+use super::{SQLITE_CACHE_SIZE_KIB, open, sea_test_db};
+use crate::db::BUSY_TIMEOUT_MS;
 use crate::db::types::SqlBool;
 
 fn raw(sql: &str) -> Statement {
@@ -58,6 +59,8 @@ async fn every_pooled_connection_waits_for_locks_and_enforces_foreign_keys() {
                     let seen = (
                         pragma_int("busy_timeout").await?,
                         pragma_int("foreign_keys").await?,
+                        pragma_int("synchronous").await?,
+                        pragma_int("cache_size").await?,
                         journal,
                     );
                     all_held.wait().await;
@@ -70,8 +73,73 @@ async fn every_pooled_connection_waits_for_locks_and_enforces_foreign_keys() {
         .collect();
 
     for reader in readers {
-        let (busy, fk, journal) = reader.await.unwrap();
-        assert_eq!((busy, fk, journal.as_str()), (5000, 1, "wal"));
+        let (busy, fk, synchronous, cache_size, journal) = reader.await.unwrap();
+        assert_eq!(
+            (busy, fk, synchronous, cache_size, journal.as_str()),
+            (i64::from(BUSY_TIMEOUT_MS), 1, 1, SQLITE_CACHE_SIZE_KIB, "wal")
+        );
+    }
+}
+
+/// Waiting SQLite writers queue in-process before borrowing a pooled
+/// connection: even when more writers than `MAX_CONNECTIONS` line up behind an
+/// active writer, concurrent WAL readers still acquire a free connection right
+/// away and every queued write completes without `database is locked`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_sqlite_writers_do_not_starve_concurrent_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = super::file_test_db(dir.path()).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let holder = tokio::spawn({
+        let db = db.clone();
+        let entered = entered.clone();
+        let release = release.clone();
+        async move {
+            db.write(async |tx| {
+                super::ops::preference::set(tx, "holder", "1", 1).await?;
+                entered.notify_one();
+                release.notified().await;
+                Ok::<_, DbErr>(())
+            })
+            .await
+        }
+    });
+    entered.notified().await;
+
+    // Queue 8 concurrent writers (> MAX_CONNECTIONS = 5).
+    let writers: Vec<_> = (0..8)
+        .map(|i| {
+            let db = db.clone();
+            tokio::spawn(async move {
+                let key = format!("w-{i}");
+                db.write(async |tx| super::ops::preference::set(tx, &key, "ok", i + 2).await)
+                    .await
+            })
+        })
+        .collect();
+
+    // Give the queued writers a moment to park on the writer mutex.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Readers must not be starved by the 8 queued writers.
+    let read_result = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        db.read(async |tx| {
+            let row = tx.conn()?.query_one_raw(raw("SELECT 1 AS ok")).await?.unwrap();
+            row.try_get::<i64>("", "ok")
+        })
+        .await
+    })
+    .await
+    .expect("reader must not be starved by queued writers")
+    .unwrap();
+    assert_eq!(read_result, 1);
+
+    release.notify_one();
+    holder.await.unwrap().unwrap();
+    for writer in writers {
+        writer.await.unwrap().unwrap();
     }
 }
 

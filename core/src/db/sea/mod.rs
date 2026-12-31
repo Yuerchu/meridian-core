@@ -39,7 +39,7 @@ use sea_orm::SqlxSqliteConnector;
 /// depend on sea-orm itself (the shell) can name it — as the return type of a
 /// function it runs inside `Db::read` or `Db::write`.
 pub use sea_orm::{DbErr, SqlErr};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{ConnectOptions, Connection};
 
 use self::cap::Db;
@@ -51,9 +51,17 @@ use super::{BUSY_TIMEOUT_MS, POOL_ACQUIRE_TIMEOUT};
 /// pool at one connection unless told otherwise.
 const MAX_CONNECTIONS: u32 = 5;
 
+/// 32 MiB page cache per connection (`PRAGMA cache_size = -32000`).
+///
+/// SQLite defaults to ~2 MiB (`-2000`). Under SQLCipher every cache miss
+/// re-decrypts and HMAC-verifies 4 KiB pages; a larger cache keeps hot B-trees
+/// and cascades out of repeated cipher work.
+pub(super) const SQLITE_CACHE_SIZE_KIB: i64 = -32_000;
+
 /// Pragmas sqlx applies to every connection it opens: `busy_timeout` first, so a connection
-/// meeting a held lock waits instead of failing on the spot, and foreign keys
-/// on, because SQLite leaves them off per connection.
+/// meeting a held lock waits instead of failing on the spot, `synchronous = NORMAL`
+/// (SQLite's recommended WAL setting, avoiding an OS fsync on every single commit),
+/// foreign keys on (SQLite leaves them off per connection), and a 32 MiB page cache.
 ///
 /// Statement logging is off: a slow-statement warning would carry the SQL into
 /// the log file, and what leaves the machine is lengths, not text.
@@ -62,7 +70,9 @@ fn options(filename: impl AsRef<Path>, key: Option<&cipher::DbKey>) -> SqliteCon
         .filename(filename)
         .create_if_missing(true)
         .busy_timeout(Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)))
+        .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
+        .pragma("cache_size", SQLITE_CACHE_SIZE_KIB.to_string())
         .disable_statement_logging();
     if let Some(key) = key {
         opts = opts.pragma("key", key.pragma_key_value().as_str().to_owned());

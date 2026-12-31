@@ -288,17 +288,53 @@ pub async fn descendants(db: &impl Snapshot, id: &str) -> Result<Vec<String>, Db
     Ok(out)
 }
 
-/// Delete a conversation and every delegated run under it, in the caller's
-/// write: half a tree is worse than either outcome. Everything inside each
-/// one is reached by the foreign keys those rows do have.
-pub async fn delete(tx: &WriteTx, id: &str) -> Result<u64, DbErr> {
-    let mut doomed = descendants(tx, id).await?;
-    doomed.push(id.to_string());
+/// Every conversation that hangs off any of `roots`, nearest first, walking
+/// every level without duplicates.
+pub async fn descendants_of_many(db: &impl Snapshot, roots: &[String]) -> Result<Vec<String>, DbErr> {
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen: HashSet<String> = roots.iter().cloned().collect();
+    let mut out = Vec::new();
+    let mut frontier: Vec<String> = seen.iter().cloned().collect();
+    frontier.sort();
+    while !frontier.is_empty() {
+        let children: Vec<String> = conversation::Entity::find()
+            .filter(conversation::Column::ParentConversationId.is_in(frontier.iter().map(String::as_str)))
+            .order_by_asc(conversation::Column::CreatedAt)
+            .order_by_asc(conversation::Column::Id)
+            .select_only()
+            .column(conversation::Column::Id)
+            .into_tuple()
+            .all(db.conn()?)
+            .await?;
+        frontier = children.into_iter().filter(|c| seen.insert(c.clone())).collect();
+        out.extend_from_slice(&frontier);
+    }
+    Ok(out)
+}
+
+/// Delete one or more conversations and every delegated run under them, in one
+/// statement inside the caller's write transaction so related conversations
+/// (e.g. a board card's author and review conversations) go atomically.
+pub async fn delete_trees(tx: &WriteTx, roots: &[String]) -> Result<u64, DbErr> {
+    if roots.is_empty() {
+        return Ok(0);
+    }
+    let mut doomed: HashSet<String> = descendants_of_many(tx, roots).await?.into_iter().collect();
+    doomed.extend(roots.iter().cloned());
     Ok(conversation::Entity::delete_many()
         .filter(conversation::Column::Id.is_in(doomed))
         .exec(tx.conn()?)
         .await?
         .rows_affected)
+}
+
+/// Delete a conversation and every delegated run under it, in the caller's
+/// write: half a tree is worse than either outcome. Everything inside each
+/// one is reached by the foreign keys those rows do have.
+pub async fn delete(tx: &WriteTx, id: &str) -> Result<u64, DbErr> {
+    delete_trees(tx, &[id.to_string()]).await
 }
 
 pub use crate::db::models::conversation::SubAgentRun;
@@ -1061,5 +1097,29 @@ mod tests {
         .unwrap();
         assert!(get(&db, "c1").await.is_err());
         assert!(list(&db, false).await.is_err());
+    }
+
+    /// `delete_trees` removes multiple root conversations and all of their
+    /// delegated descendants in one write while leaving unrelated trees alone.
+    #[tokio::test]
+    async fn delete_trees_removes_multiple_trees_atomically() {
+        let db = sea_test_db().await;
+        conversations(
+            &db,
+            vec![
+                titled("author", "Author", 1),
+                delegated("author-sub", "author", "m1", "c1", "t1"),
+                delegated("author-grand", "author-sub", "m2", "c2", "t2"),
+                titled("review", "Review", 2),
+                delegated("review-sub", "review", "m3", "c3", "t3"),
+                titled("survivor", "Keep me", 3),
+            ],
+        )
+        .await;
+
+        let roots = vec!["author".into(), "review".into(), "author".into()];
+        let removed = db.write(async |tx| delete_trees(tx, &roots).await).await.unwrap();
+        assert_eq!(removed, 5);
+        assert_eq!(all_ids(&db).await.unwrap(), ["survivor"]);
     }
 }

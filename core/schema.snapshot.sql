@@ -461,3 +461,61 @@ CREATE TRIGGER trg_conversation_tool_sets_append_only BEFORE UPDATE ON conversat
 
 CREATE TRIGGER trg_conversation_tools_append_only BEFORE UPDATE ON conversation_tools BEGIN SELECT RAISE(ABORT, 'conversation_tools is append-only'); END;
 
+CREATE INDEX "idx_messages_compact_anchor" ON "messages" ("compact_anchor_id" ASC);
+
+CREATE INDEX "idx_messages_turn" ON "messages" ("turn_id" ASC);
+
+CREATE INDEX "idx_messages_provider" ON "messages" ("provider_id" ASC);
+
+CREATE INDEX "idx_conversations_head_message" ON "conversations" ("head_message_id" ASC);
+
+CREATE INDEX "idx_conversations_parent" ON "conversations" ("parent_conversation_id" ASC);
+
+CREATE INDEX "idx_conversations_project" ON "conversations" ("project_id" ASC);
+
+CREATE INDEX "idx_conversations_assistant" ON "conversations" ("assistant_id" ASC);
+
+CREATE INDEX "idx_assistant_emoji_packs_pack" ON "assistant_emoji_packs" ("pack_id" ASC);
+
+CREATE INDEX "idx_assistants_provider" ON "assistants" ("provider_id" ASC);
+
+CREATE INDEX "idx_board_review_configs_pair_acp_agent" ON "board_review_configs" ("pair_acp_agent_id" ASC);
+
+CREATE INDEX "idx_board_review_configs_final_acp_agent" ON "board_review_configs" ("final_acp_agent_id" ASC);
+
+CREATE INDEX "idx_board_review_configs_pair_provider" ON "board_review_configs" ("pair_provider_id" ASC);
+
+CREATE INDEX "idx_board_review_configs_final_provider" ON "board_review_configs" ("final_provider_id" ASC);
+
+CREATE INDEX "idx_board_task_reviews_acp_agent" ON "board_task_reviews" ("acp_agent_id" ASC);
+
+CREATE INDEX "idx_board_task_reviews_provider" ON "board_task_reviews" ("provider_id" ASC);
+
+CREATE INDEX "idx_board_tasks_project" ON "board_tasks" ("project_id" ASC);
+
+CREATE INDEX "idx_board_tasks_acp_agent" ON "board_tasks" ("acp_agent_id" ASC);
+
+CREATE INDEX "idx_composer_drafts_sticker" ON "composer_drafts" ("sticker_id" ASC);
+
+CREATE INDEX "idx_journal_versions_new_sha" ON "journal_versions" ("new_sha" ASC);
+
+CREATE INDEX "idx_journal_versions_observed_old_sha" ON "journal_versions" ("observed_old_sha" ASC);
+
+CREATE INDEX "idx_media_generations_logical_model" ON "media_generations" ("logical_model_id" ASC);
+
+CREATE INDEX "idx_media_generations_deployment" ON "media_generations" ("deployment_id" ASC);
+
+CREATE INDEX "idx_media_generations_provider" ON "media_generations" ("provider_id" ASC);
+
+CREATE INDEX "idx_plan_materializations_revision" ON "plan_materializations" ("revision_id" ASC);
+
+CREATE INDEX "idx_plan_review_drafts_base_revision" ON "plan_review_drafts" ("base_revision_id" ASC);
+
+CREATE INDEX "idx_plan_review_sessions_submitted_revision" ON "plan_review_sessions" ("submitted_revision_id" ASC);
+
+CREATE INDEX "idx_projects_assistant" ON "projects" ("assistant_id" ASC);
+
+CREATE INDEX "idx_skill_bindings_assistant_dir_name" ON "skill_bindings_assistant" ("dir_name" ASC);
+
+CREATE INDEX "idx_skill_bindings_project_dir_name" ON "skill_bindings_project" ("dir_name" ASC);
+

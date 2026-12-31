@@ -46,6 +46,7 @@ pub mod m0028_model_profile_pricing_source;
 pub mod m0029_model_profile_derived_capabilities;
 pub mod m0030_conversation_tools;
 pub mod m0031_board_review_provider;
+pub mod m0032_foreign_key_and_hot_path_indexes;
 #[cfg(feature = "postgres")]
 pub mod pg;
 #[cfg(all(feature = "postgres", test))]
@@ -97,6 +98,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0029ModelProfileDerivedCapabilities),
             Box::new(M0030ConversationTools),
             Box::new(M0031BoardReviewProvider),
+            Box::new(M0032ForeignKeyAndHotPathIndexes),
         ]
     }
 }
@@ -1212,6 +1214,34 @@ impl MigrationTrait for M0031BoardReviewProvider {
             ));
         }
         for statement in m0031_board_review_provider::sqlite_statements() {
+            conn.execute_unprepared(&statement).await?;
+        }
+        Ok(())
+    }
+}
+
+pub struct M0032ForeignKeyAndHotPathIndexes;
+
+impl MigrationName for M0032ForeignKeyAndHotPathIndexes {
+    fn name(&self) -> &str {
+        "m0032_foreign_key_and_hot_path_indexes"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0032ForeignKeyAndHotPathIndexes {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        if conn.get_database_backend() != DbBackend::Sqlite {
+            return Err(DbErr::Migration(
+                "m0032_foreign_key_and_hot_path_indexes is rendered for SQLite only".into(),
+            ));
+        }
+        for statement in m0032_foreign_key_and_hot_path_indexes::sqlite_statements() {
             conn.execute_unprepared(&statement).await?;
         }
         Ok(())

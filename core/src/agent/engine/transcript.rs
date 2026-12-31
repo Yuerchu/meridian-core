@@ -25,7 +25,7 @@ use std::future::Future;
 use crate::db::entity::message;
 use crate::db::models::message::{MessageUsage, StreamTiming};
 use crate::db::models::turn::TurnPhase;
-use crate::db::sea::cap::Db;
+use crate::db::sea::cap::{Db, WriteTx};
 use crate::db::sea::ops::{audit, message as message_ops};
 use crate::db::types::SqlBool;
 use crate::util::now_ms;
@@ -103,6 +103,53 @@ pub(crate) async fn begin_assistant(
     Ok(message_id)
 }
 
+/// Fill in an assistant row and file its audit copy inside the caller's
+/// [`WriteTx`], so callers that also write dependent rows (diffs, tool results)
+/// for the same round commit atomically in one transaction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn complete_assistant_in(
+    tx: &WriteTx,
+    message_id: &str,
+    content: &str,
+    reasoning: Option<&str>,
+    tool_calls_json: Option<&str>,
+    provider_state: Option<&str>,
+    usage: &MessageUsage,
+    response_model_id: Option<&str>,
+    timing: StreamTiming,
+) -> Result<(), sea_orm::DbErr> {
+    message_ops::update_assistant(
+        tx,
+        message_id,
+        content,
+        reasoning,
+        tool_calls_json,
+        provider_state,
+        usage,
+        response_model_id,
+        timing,
+    )
+    .await?;
+    match message_ops::get(tx, message_id).await {
+        Ok(Some(row)) => {
+            if let Err(e) = tx.nested(async |tx| audit::record(tx, &row).await).await {
+                tracing::error!(
+                    error = %e,
+                    message_id = %message_id,
+                    "the audit copy of a reply could not be written",
+                );
+            }
+        }
+        Ok(None) => tracing::error!(message_id = %message_id, "a completed reply vanished before its audit copy"),
+        Err(e) => tracing::error!(
+            error = %e,
+            message_id = %message_id,
+            "a completed reply could not be read back for the audit log",
+        ),
+    }
+    Ok(())
+}
+
 /// Fill in the row once the model has finished with it, and file its audit
 /// copy: this is the first moment it has content and token counts. This is
 /// the durable boundary before any tool side effect; a failed fill-in ends the
@@ -120,7 +167,7 @@ pub(crate) async fn complete_assistant(
     timing: StreamTiming,
 ) -> Result<(), String> {
     db.write(async |tx| {
-        message_ops::update_assistant(
+        complete_assistant_in(
             tx,
             message_id,
             content,
@@ -131,28 +178,37 @@ pub(crate) async fn complete_assistant(
             response_model_id,
             timing,
         )
-        .await?;
-        match message_ops::get(tx, message_id).await {
-            Ok(Some(row)) => {
-                if let Err(e) = tx.nested(async |tx| audit::record(tx, &row).await).await {
-                    tracing::error!(
-                        error = %e,
-                        message_id = %message_id,
-                        "the audit copy of a reply could not be written",
-                    );
-                }
-            }
-            Ok(None) => tracing::error!(message_id = %message_id, "a completed reply vanished before its audit copy"),
-            Err(e) => tracing::error!(
-                error = %e,
-                message_id = %message_id,
-                "a completed reply could not be read back for the audit log",
-            ),
-        }
-        Ok::<_, sea_orm::DbErr>(())
+        .await
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// Append a tool result row inside the caller's [`WriteTx`], returning the new
+/// message id.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn append_tool_result_in(
+    tx: &WriteTx,
+    conversation_id: &str,
+    turn_id: &str,
+    call_id: &str,
+    content: &str,
+    schema_version: i32,
+    outcome: &'static str,
+    parent: Option<&str>,
+) -> Result<String, sea_orm::DbErr> {
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let row = message::Model {
+        tool_call_id: Some(call_id.to_owned()),
+        // 3 when `content` is the parts envelope; see `agent::tool_media`.
+        schema_version,
+        // The same word the event carries, so a reload does not turn a refusal
+        // into a green tick with the refusal text sitting in it as the result.
+        tool_outcome: Some(outcome.to_owned()),
+        ..turn_row(&message_id, conversation_id, turn_id, "tool", content)
+    };
+    message_ops::append(tx, row, parent).await?;
+    Ok(message_id)
 }
 
 /// Record what a tool returned. `None` means it was not written.
@@ -171,18 +227,23 @@ pub(crate) async fn append_tool_result(
     outcome: &'static str,
     parent: Option<&str>,
 ) -> Option<String> {
-    let message_id = uuid::Uuid::new_v4().to_string();
-    let row = message::Model {
-        tool_call_id: Some(call_id.to_owned()),
-        // 3 when `content` is the parts envelope; see `agent::tool_media`.
-        schema_version,
-        // The same word the event carries, so a reload does not turn a refusal
-        // into a green tick with the refusal text sitting in it as the result.
-        tool_outcome: Some(outcome.to_owned()),
-        ..turn_row(&message_id, conversation_id, turn_id, "tool", content)
-    };
-    match db.write(async |tx| message_ops::append(tx, row, parent).await).await {
-        Ok(_) => Some(message_id),
+    match db
+        .write(async |tx| {
+            append_tool_result_in(
+                tx,
+                conversation_id,
+                turn_id,
+                call_id,
+                content,
+                schema_version,
+                outcome,
+                parent,
+            )
+            .await
+        })
+        .await
+    {
+        Ok(message_id) => Some(message_id),
         Err(e) => {
             tracing::error!("failed to persist tool result: {e}");
             None
@@ -308,6 +369,30 @@ impl SteeringRole {
     }
 }
 
+/// Write a steered message row inside the caller's [`WriteTx`], so callers
+/// that also settle a queue row (e.g. `queue::attach_message`) commit both
+/// atomically in one transaction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_steering_in(
+    tx: &WriteTx,
+    conversation_id: &str,
+    turn_id: &str,
+    content: &str,
+    sender_id: Option<i64>,
+    parent: Option<&str>,
+    role: SteeringRole,
+    created_at: i64,
+) -> Result<String, sea_orm::DbErr> {
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let row = message::Model {
+        sender_id,
+        created_at,
+        ..turn_row(&message_id, conversation_id, turn_id, role.as_str(), content)
+    };
+    message_ops::append(tx, row, parent).await?;
+    Ok(message_id)
+}
+
 /// `created_at` is passed in rather than read here because the caller has
 /// already built the live `ChatMessage` with it: the row and the message must
 /// carry the same instant, or the next turn's replay renders a different
@@ -323,16 +408,21 @@ async fn write_steering_as(
     role: SteeringRole,
     created_at: i64,
 ) -> Result<String, String> {
-    let message_id = uuid::Uuid::new_v4().to_string();
-    let row = message::Model {
-        sender_id,
-        created_at,
-        ..turn_row(&message_id, conversation_id, turn_id, role.as_str(), content)
-    };
-    db.write(async |tx| message_ops::append(tx, row, parent).await)
+    db.write(async |tx| {
+        write_steering_in(
+            tx,
+            conversation_id,
+            turn_id,
+            content,
+            sender_id,
+            parent,
+            role,
+            created_at,
+        )
         .await
-        .map_err(|e| e.to_string())?;
-    Ok(message_id)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Run something with the turn recorded as being in a phase, and back to
@@ -644,5 +734,65 @@ mod tests {
             (Some(TurnPhase::Streaming), None),
             "as `begin` left it"
         );
+    }
+
+    /// Composing `complete_assistant_in` and `append_tool_result_in` inside one
+    /// `WriteTx` rolls back every write together when the outer transaction
+    /// aborts, and commits them together when it succeeds.
+    #[tokio::test]
+    async fn round_writes_inside_one_transaction_are_atomic() {
+        let db = conversation().await;
+        let assistant_id = begin_assistant(&db, "c1", "t1", (None, None), "m", None).await.unwrap();
+
+        let aborted: Result<(), sea_orm::DbErr> = db
+            .write(async |tx| {
+                complete_assistant_in(
+                    tx,
+                    &assistant_id,
+                    "done",
+                    None,
+                    None,
+                    None,
+                    &usage(),
+                    None,
+                    StreamTiming::default(),
+                )
+                .await?;
+                append_tool_result_in(tx, "c1", "t1", "call-1", "output", 2, "ok", Some(&assistant_id)).await?;
+                Err(sea_orm::DbErr::Custom("simulated abort".into()))
+            })
+            .await;
+        assert!(aborted.is_err());
+
+        // Neither the assistant update nor the tool row survived the rollback.
+        let after_abort = rows(&db).await;
+        assert_eq!(after_abort.len(), 1);
+        assert_eq!(after_abort[0].content, "");
+        assert_eq!(head(&db).await.as_deref(), Some(assistant_id.as_str()));
+
+        // Committing the same sequence persists both rows and advances head.
+        let tool_id = db
+            .write(async |tx| {
+                complete_assistant_in(
+                    tx,
+                    &assistant_id,
+                    "done",
+                    None,
+                    None,
+                    None,
+                    &usage(),
+                    None,
+                    StreamTiming::default(),
+                )
+                .await?;
+                append_tool_result_in(tx, "c1", "t1", "call-1", "output", 2, "ok", Some(&assistant_id)).await
+            })
+            .await
+            .unwrap();
+        let after_commit = rows(&db).await;
+        assert_eq!(after_commit.len(), 2);
+        assert_eq!(after_commit[0].content, "done");
+        assert_eq!(after_commit[1].id, tool_id);
+        assert_eq!(head(&db).await.as_deref(), Some(tool_id.as_str()));
     }
 }
