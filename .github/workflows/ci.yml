@@ -35,14 +35,42 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           key: test-${{ matrix.label }}
-          # `sherpa-onnx-sys` unpacks its prebuilt libraries here and returns
-          # early if the directory exists. Without this the cache restores the
-          # build script's fingerprint but not its output, and the linker is
-          # handed a `-L` for a path that is gone. trybuild compiles its cases
-          # in a target of its own, with its own unpack.
-          cache-directories: |
-            target/sherpa-onnx-prebuilt
-            target/tests/trybuild/sherpa-onnx-prebuilt
+
+      # Cache sherpa-onnx prebuilt libraries in a separate action *after*
+      # swatinem/rust-cache: GitHub Actions runs post-steps in LIFO order, so
+      # this saves `target/sherpa-onnx-prebuilt` before rust-cache prunes
+      # `target/`. Without this, rust-cache's clean pass stripped the libraries
+      # every run, forcing `require-sherpa-libs.sh` to wipe `sherpa-onnx-sys`
+      # and trigger cascading recompiles.
+      - name: Cache sherpa-onnx prebuilt libraries
+        uses: actions/cache@v4
+        with:
+          path: target/sherpa-onnx-prebuilt
+          key: sherpa-onnx-${{ matrix.label }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            sherpa-onnx-${{ matrix.label }}-
+
+      # trybuild compiles its compile-fail cases in `target/tests/trybuild`
+      # with a separate dependency graph; caching it avoids rebuilding ~480
+      # crates (including vendored OpenSSL + SQLCipher) on every Linux run.
+      - name: Cache trybuild target
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/cache@v4
+        with:
+          path: target/tests/trybuild
+          key: trybuild-${{ matrix.label }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            trybuild-${{ matrix.label }}-
+
+      - name: Restore sherpa-onnx runtime libraries into target/debug
+        shell: bash
+        run: |
+          if [ -d target/sherpa-onnx-prebuilt ]; then
+            mkdir -p target/debug
+            find target/sherpa-onnx-prebuilt -path '*/lib/*' \( -type f -o -type l \) \
+              \( -name '*.so*' -o -name '*.dll' -o -name '*.dylib' \) \
+              -exec cp -P {} target/debug/ \; 2>/dev/null || true
+          fi
 
       - name: Install Linux dependencies
         if: matrix.os == 'ubuntu-latest'
@@ -77,8 +105,16 @@ jobs:
           $library = & ./.github/scripts/prepare-litert-runtime.ps1 -OutputDir $output
           "LITERT_LM_LIB_PATH=$library" >> $env:GITHUB_ENV
 
-      - name: Tests
+      # Compile-fail type tests (`cap_compile_fail` via trybuild) are OS-independent
+      # and take ~8 min on Windows to rebuild vendored OpenSSL + SQLCipher inside
+      # trybuild's separate target dir. Run them on Linux only.
+      - name: Tests (Linux)
+        if: matrix.os == 'ubuntu-latest'
         run: cargo test --workspace
+
+      - name: Tests (Windows)
+        if: matrix.os == 'windows-latest'
+        run: cargo test --workspace -- --skip capabilities_refuse_writes_they_do_not_carry
 
   postgres:
     runs-on: ubuntu-latest
@@ -102,9 +138,22 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           key: test-postgres
-          cache-directories: |
-            target/sherpa-onnx-prebuilt
-            target/tests/trybuild/sherpa-onnx-prebuilt
+      - name: Cache sherpa-onnx prebuilt libraries
+        uses: actions/cache@v4
+        with:
+          path: target/sherpa-onnx-prebuilt
+          key: sherpa-onnx-linux-x64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            sherpa-onnx-linux-x64-
+      - name: Restore sherpa-onnx runtime libraries into target/debug
+        shell: bash
+        run: |
+          if [ -d target/sherpa-onnx-prebuilt ]; then
+            mkdir -p target/debug
+            find target/sherpa-onnx-prebuilt -path '*/lib/*' \( -type f -o -type l \) \
+              \( -name '*.so*' -o -name '*.dylib' \) \
+              -exec cp -P {} target/debug/ \; 2>/dev/null || true
+          fi
       - name: Install Linux dependencies
         run: |
           sudo apt-get update

@@ -137,3 +137,30 @@ async fn each_sea_test_db_is_private() {
     };
     assert_eq!((count(first).await, count(second).await), (1, 0));
 }
+
+/// The cached DDL replay in `sea_test_db` produces the exact same schema and
+/// migration ledger as running `bridge::migrate` directly.
+#[tokio::test]
+async fn sea_test_db_matches_fresh_migration() {
+    let fresh = super::memory_connection().await;
+    fresh.execute_unprepared("PRAGMA foreign_keys = OFF").await.unwrap();
+    super::bridge::migrate(&fresh).await.unwrap();
+    fresh.execute_unprepared("PRAGMA foreign_keys = ON").await.unwrap();
+
+    let cached = sea_test_db().await;
+    let cached_conn = cached.conn().unwrap();
+
+    let fresh_schema = super::introspect::Schema::read(&fresh).await.unwrap();
+    let cached_schema = super::introspect::Schema::read(cached_conn).await.unwrap();
+    assert_eq!(cached_schema, fresh_schema);
+
+    async fn ledger(conn: &impl ConnectionTrait) -> Vec<String> {
+        conn.query_all_raw(raw("SELECT version FROM seaql_migrations ORDER BY version"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.try_get::<String>("", "version").unwrap())
+            .collect()
+    }
+    assert_eq!(ledger(cached_conn).await, ledger(&fresh).await);
+}

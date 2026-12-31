@@ -16,3 +16,17 @@ resolver = "3"
 # dependency is built and stored twice.
 [profile.dev.package."*"]
 debug = false
+
+# Pure-Rust KDF crates used by vault/passphrase tests (`scrypt` log_n = 15,
+# 32 MiB) are 20-50x slower at opt-level = 0. Optimizing just these leaf crates
+# cuts multi-second test tails to milliseconds while keeping dev builds fast.
+# Kept in step with the desktop workspace's `src-tauri/Cargo.toml` so
+# `--target-dir ../target` shares one set of compiled dependencies.
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
+
+[profile.dev.package.pbkdf2]
+opt-level = 3
