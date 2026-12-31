@@ -121,13 +121,117 @@ pub async fn open_with_key(path: &Path, key: Option<&cipher::DbKey>) -> Result<D
     Ok(Db::new(SqlxSqliteConnector::from_sqlx_sqlite_pool(pool)))
 }
 
+/// Captures the full SQLite schema + `seaql_migrations` rows produced by a
+/// real `bridge::migrate` run once per test process, so hundreds of unit tests
+/// calling `sea_test_db` can replay one DDL script instead of re-running all
+/// 30+ SeaORM migrations from scratch.
+#[cfg(any(test, feature = "test-support"))]
+async fn sqlite_test_schema_sql() -> &'static str {
+    static SCHEMA_SQL: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    SCHEMA_SQL
+        .get_or_init(|| async {
+            use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+            let conn = memory_connection().await;
+            conn.execute_unprepared("PRAGMA foreign_keys = OFF").await.unwrap();
+            bridge::migrate(&conn)
+                .await
+                .expect("failed to migrate the template test database");
+
+            let ddl_rows = conn
+                .query_all_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT type, name, sql FROM sqlite_master \
+                     WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' \
+                     ORDER BY rowid",
+                ))
+                .await
+                .expect("failed to read template sqlite_master");
+
+            let mut script = String::with_capacity(32 * 1024);
+            let mut tables: Vec<String> = Vec::new();
+            for row in &ddl_rows {
+                let kind: String = row.try_get("", "type").unwrap();
+                let name: String = row.try_get("", "name").unwrap();
+                let sql: String = row.try_get("", "sql").unwrap();
+
+                if kind == "table" {
+                    tables.push(name);
+                }
+
+                script.push_str(&sql);
+                script.push_str(";\n");
+            }
+
+            // Replay any rows seeded by migrations (including `seaql_migrations`
+            // and e.g. built-in `acp_agents`) using SQLite's `quote()` so every
+            // storage class (NULL, integer, real, text, blob) round-trips verbatim.
+            for table in tables {
+                let quoted_table = table.replace('"', "\"\"");
+                let count_row = conn
+                    .query_one_raw(Statement::from_string(
+                        DbBackend::Sqlite,
+                        format!("SELECT count(*) AS n FROM \"{quoted_table}\""),
+                    ))
+                    .await
+                    .expect("failed to check template table row count")
+                    .expect("count(*) always yields a row");
+                let n: i64 = count_row.try_get("", "n").unwrap();
+                if n == 0 {
+                    continue;
+                }
+
+                let cols: Vec<String> = conn
+                    .query_all_raw(Statement::from_string(
+                        DbBackend::Sqlite,
+                        format!("PRAGMA table_info(\"{quoted_table}\")"),
+                    ))
+                    .await
+                    .expect("failed to read template table_info")
+                    .into_iter()
+                    .map(|r| r.try_get::<String>("", "name").unwrap())
+                    .collect();
+
+                let col_list = cols
+                    .iter()
+                    .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let value_expr = cols
+                    .iter()
+                    .map(|c| format!("quote(\"{}\")", c.replace('"', "\"\"")))
+                    .collect::<Vec<_>>()
+                    .join(" || ', ' || ");
+
+                let insert_rows = conn
+                    .query_all_raw(Statement::from_string(
+                        DbBackend::Sqlite,
+                        format!("SELECT {value_expr} AS vals FROM \"{quoted_table}\" ORDER BY rowid"),
+                    ))
+                    .await
+                    .expect("failed to dump seeded template rows");
+
+                for row in insert_rows {
+                    let vals: String = row.try_get("", "vals").unwrap();
+                    script.push_str(&format!(
+                        "INSERT INTO \"{quoted_table}\" ({col_list}) VALUES ({vals});\n"
+                    ));
+                }
+            }
+
+            script
+        })
+        .await
+        .as_str()
+}
+
 /// A private, fully migrated in-memory database, for tests.
 ///
 /// An in-memory database lives exactly as long as its connection, so the pool
-/// holds one connection and never lets it go: no idle timeout, no lifetime cap,
-/// and the migrations run on that same connection rather than on a second pool
-/// that would be a second, empty database. It takes the same path a new
-/// install does: the bridge finds a fresh database and the baseline builds it.
+/// holds one connection and never lets it go: no idle timeout, no lifetime cap.
+/// The first call runs the real `bridge::migrate` path and caches the resulting
+/// DDL + `seaql_migrations` ledger in-process; subsequent calls replay that
+/// exact script in one shot.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn sea_test_db() -> Db {
     use sea_orm::ConnectionTrait;
@@ -136,12 +240,13 @@ pub async fn sea_test_db() -> Db {
         return migration::pg::fresh(2).await;
     }
 
+    let sql = sqlite_test_schema_sql().await;
     let conn = memory_connection().await;
     // As in production: the migration connection has foreign keys off.
     conn.execute_unprepared("PRAGMA foreign_keys = OFF").await.unwrap();
-    bridge::migrate(&conn)
+    conn.execute_unprepared(sql)
         .await
-        .expect("failed to migrate the test database");
+        .expect("failed to initialize test database from cached schema");
     conn.execute_unprepared("PRAGMA foreign_keys = ON").await.unwrap();
     Db::new(conn)
 }
