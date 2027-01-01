@@ -11,6 +11,7 @@
 //! - Open-source `meridian_core::ipc` contains **zero** platform-specific
 //!   channel adapter fields (zero OneBot / QQ / sticker / voice-corpus DTOs).
 
+pub mod approval;
 pub mod assistant;
 pub mod chat;
 pub mod composer_draft;
@@ -20,7 +21,10 @@ pub mod devices;
 pub mod dream;
 pub mod mcp;
 pub mod media_gen;
+pub mod memory;
+pub mod message;
 pub mod model_config;
+pub mod preference;
 pub mod project;
 pub mod provider;
 pub mod queue;
