@@ -16,6 +16,8 @@ use crate::vendors::xai::XaiOpenAIChatProvider;
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     serde::Serialize,
     serde::Deserialize,
     strum::EnumString,
