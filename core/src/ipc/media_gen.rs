@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::entity::media_generation::{MediaGenerationDomain, MediaGenerationSource, MediaGenerationStatus};
 use crate::ipc::RequiredNullable;
-use crate::media::{MediaGenerationRecord, MediaReferenceRole, StoredMediaAsset};
+use crate::media::{MediaGenerationParams, MediaGenerationRecord, MediaReferenceRole, StoredMediaAsset};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,6 +101,75 @@ impl From<StoredMediaAsset> for MediaAssetInfoResponse {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct MediaGenerationParamsInfoResponse {
+    pub aspect_ratio: Option<String>,
+    pub size: Option<String>,
+    pub quality: Option<String>,
+    pub count: Option<u32>,
+    pub resolution: Option<String>,
+    pub duration_seconds: Option<u32>,
+    pub seed: Option<i64>,
+    pub generate_audio: Option<bool>,
+}
+
+impl From<MediaGenerationParams> for MediaGenerationParamsInfoResponse {
+    fn from(params: MediaGenerationParams) -> Self {
+        Self {
+            aspect_ratio: params.aspect_ratio,
+            size: params.size,
+            quality: params.quality,
+            count: params.count,
+            resolution: params.resolution,
+            duration_seconds: params.duration_seconds,
+            seed: params.seed,
+            generate_audio: params.generate_audio,
+        }
+    }
+}
+
+/// Strict boundary decoder for persisted `media_generations.params_json` rows.
+///
+/// Persisted snapshots may omit optional keys (for example `"{}"` or rows
+/// written before a newer parameter was added), so omitted keys default to
+/// `None`, while malformed JSON, wrong field types, and unknown fields are
+/// rejected.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredMediaGenerationParams {
+    #[serde(default)]
+    aspect_ratio: Option<String>,
+    #[serde(default)]
+    size: Option<String>,
+    #[serde(default)]
+    quality: Option<String>,
+    #[serde(default)]
+    count: Option<u32>,
+    #[serde(default)]
+    resolution: Option<String>,
+    #[serde(default)]
+    duration_seconds: Option<u32>,
+    #[serde(default)]
+    seed: Option<i64>,
+    #[serde(default)]
+    generate_audio: Option<bool>,
+}
+
+impl From<StoredMediaGenerationParams> for MediaGenerationParamsInfoResponse {
+    fn from(params: StoredMediaGenerationParams) -> Self {
+        Self {
+            aspect_ratio: params.aspect_ratio,
+            size: params.size,
+            quality: params.quality,
+            count: params.count,
+            resolution: params.resolution,
+            duration_seconds: params.duration_seconds,
+            seed: params.seed,
+            generate_audio: params.generate_audio,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MediaGenerationInfoResponse {
     pub id: String,
@@ -111,7 +180,7 @@ pub struct MediaGenerationInfoResponse {
     pub remote_model_id: Option<String>,
     pub protocol_id: Option<String>,
     pub prompt: String,
-    pub params_json: String,
+    pub params: MediaGenerationParamsInfoResponse,
     pub status: MediaGenerationStatus,
     pub progress_pct: Option<i32>,
     pub upstream_job_id: Option<String>,
@@ -130,6 +199,16 @@ impl TryFrom<MediaGenerationRecord> for MediaGenerationInfoResponse {
     type Error = String;
 
     fn try_from(record: MediaGenerationRecord) -> Result<Self, Self::Error> {
+        let raw_params: serde_json::Value = serde_json::from_str(&record.params_json)
+            .map_err(|err| format!("media generation `{}` has invalid params_json: {err}", record.id))?;
+        if !raw_params.is_object() {
+            return Err(format!(
+                "media generation `{}` has invalid params_json: expected a JSON object",
+                record.id
+            ));
+        }
+        let params: StoredMediaGenerationParams = serde_json::from_value(raw_params)
+            .map_err(|err| format!("media generation `{}` has invalid params_json: {err}", record.id))?;
         Ok(Self {
             id: record.id,
             capability_domain: MediaGenerationDomain::parse(&record.capability_domain)?,
@@ -139,7 +218,7 @@ impl TryFrom<MediaGenerationRecord> for MediaGenerationInfoResponse {
             remote_model_id: record.remote_model_id,
             protocol_id: record.protocol_id,
             prompt: record.prompt,
-            params_json: record.params_json,
+            params: params.into(),
             status: MediaGenerationStatus::parse(&record.status)?,
             progress_pct: record.progress_pct,
             upstream_job_id: record.upstream_job_id,
@@ -188,9 +267,8 @@ mod tests {
         assert!(serde_json::from_value::<MediaGenerationListRequest>(extra).is_err());
     }
 
-    #[test]
-    fn media_generation_info_response_rejects_unknown_enum_values() {
-        let record = MediaGenerationRecord {
+    fn sample_record(params_json: &str) -> MediaGenerationRecord {
+        MediaGenerationRecord {
             id: "gen-1".into(),
             capability_domain: "image_gen".into(),
             logical_model_id: None,
@@ -199,7 +277,7 @@ mod tests {
             remote_model_id: None,
             protocol_id: None,
             prompt: "a cat".into(),
-            params_json: "{}".into(),
+            params_json: params_json.into(),
             status: "succeeded".into(),
             progress_pct: Some(100),
             upstream_job_id: None,
@@ -210,14 +288,80 @@ mod tests {
             created_at: 1,
             updated_at: 2,
             completed_at: Some(2),
-        };
+        }
+    }
+
+    #[test]
+    fn media_generation_info_response_rejects_unknown_enum_values() {
+        let record = sample_record("{}");
         let ok = MediaGenerationInfoResponse::try_from(record.clone()).unwrap();
         assert_eq!(ok.capability_domain, MediaGenerationDomain::ImageGen);
         assert_eq!(ok.status, MediaGenerationStatus::Succeeded);
         assert_eq!(ok.source, MediaGenerationSource::Studio);
+        assert_eq!(ok.params, MediaGenerationParamsInfoResponse::default());
 
         let mut bad_status = record;
         bad_status.status = "bogus".into();
         assert!(MediaGenerationInfoResponse::try_from(bad_status).is_err());
+    }
+
+    #[test]
+    fn media_generation_info_response_decodes_typed_params_and_serializes_all_keys() {
+        let record =
+            sample_record(r#"{"aspect_ratio":"16:9","count":2,"duration_seconds":8,"seed":42,"generate_audio":true}"#);
+        let response = MediaGenerationInfoResponse::try_from(record).unwrap();
+        assert_eq!(
+            response.params,
+            MediaGenerationParamsInfoResponse {
+                aspect_ratio: Some("16:9".into()),
+                size: None,
+                quality: None,
+                count: Some(2),
+                resolution: None,
+                duration_seconds: Some(8),
+                seed: Some(42),
+                generate_audio: Some(true),
+            }
+        );
+
+        let serialized = serde_json::to_value(&response).unwrap();
+        assert!(serialized.get("params_json").is_none());
+        assert_eq!(
+            serialized["params"],
+            json!({
+                "aspect_ratio": "16:9",
+                "size": null,
+                "quality": null,
+                "count": 2,
+                "resolution": null,
+                "duration_seconds": 8,
+                "seed": 42,
+                "generate_audio": true,
+            })
+        );
+    }
+
+    #[test]
+    fn media_generation_info_response_rejects_invalid_params_json() {
+        // Malformed JSON
+        let err = MediaGenerationInfoResponse::try_from(sample_record("{")).unwrap_err();
+        assert!(err.contains("invalid params_json"), "unexpected error: {err}");
+
+        // Wrong field type
+        let err = MediaGenerationInfoResponse::try_from(sample_record(r#"{"count":"wrong"}"#)).unwrap_err();
+        assert!(err.contains("invalid params_json"), "unexpected error: {err}");
+
+        // Unknown field
+        let err = MediaGenerationInfoResponse::try_from(sample_record(r#"{"unexpected":true}"#)).unwrap_err();
+        assert!(err.contains("invalid params_json"), "unexpected error: {err}");
+
+        // Non-object JSON (arrays would otherwise match serde's derived seq visitor)
+        for non_object in ["[]", "null", "42", r#""16:9""#] {
+            let err = MediaGenerationInfoResponse::try_from(sample_record(non_object)).unwrap_err();
+            assert!(
+                err.contains("expected a JSON object"),
+                "unexpected error for {non_object}: {err}"
+            );
+        }
     }
 }

@@ -54,9 +54,9 @@ impl fmt::Debug for McpServerInfoResponse {
             .field("name", &self.name)
             .field("transport_type", &self.transport_type)
             .field("command", &self.command)
-            .field("args", &self.args)
+            .field("args", &self.args.as_ref().map(|_| "[REDACTED]"))
             .field("env", &self.env.as_ref().map(|_| "[REDACTED]"))
-            .field("url", &self.url)
+            .field("url", &self.url.as_ref().map(|_| "[REDACTED]"))
             .field("is_enabled", &self.is_enabled)
             .field("default_policy", &self.default_policy)
             .field("tool_policies", &self.tool_policies)
@@ -255,9 +255,9 @@ impl fmt::Debug for McpServerCreateRequest {
             .field("name", &self.name)
             .field("transport_type", &self.transport_type)
             .field("command", &self.command)
-            .field("args", &self.args)
+            .field("args", &self.args.0.as_ref().map(|_| "[REDACTED]"))
             .field("env", &self.env.0.as_ref().map(|_| "[REDACTED]"))
-            .field("url", &self.url)
+            .field("url", &self.url.0.as_ref().map(|_| "[REDACTED]"))
             .field("headers", &self.headers.0.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
@@ -289,9 +289,9 @@ impl fmt::Debug for McpServerUpdateRequest {
             .field("name", &self.name)
             .field("transport_type", &self.transport_type)
             .field("command", &self.command)
-            .field("args", &self.args)
+            .field("args", &self.args.as_ref().map(|v| v.as_ref().map(|_| "[REDACTED]")))
             .field("env", &self.env.as_ref().map(|v| v.as_ref().map(|_| "[REDACTED]")))
-            .field("url", &self.url)
+            .field("url", &self.url.as_ref().map(|v| v.as_ref().map(|_| "[REDACTED]")))
             .field(
                 "headers",
                 &self.headers.as_ref().map(|v| v.as_ref().map(|_| "[REDACTED]")),
@@ -402,53 +402,76 @@ mod tests {
     }
 
     #[test]
-    fn mcp_secret_bearing_dtos_redact_env_and_headers_in_debug() {
+    fn mcp_secret_bearing_dtos_redact_args_env_url_and_headers_in_debug() {
+        let arg_secret = "SENTINEL_MCP_ARG_TOKEN_73104";
         let env_secret = "SENTINEL_MCP_ENV_SECRET_44123";
+        let url_secret = "SENTINEL_MCP_URL_CRED_58291";
         let header_secret = "SENTINEL_MCP_HEADER_BEARER_99812";
+        let sentinels = [arg_secret, env_secret, url_secret, header_secret];
 
+        let args = vec!["--token".into(), arg_secret.into()];
         let mut env = BTreeMap::new();
         env.insert("API_KEY".into(), env_secret.into());
+        let url = format!("https://user:{url_secret}@example.test/mcp?api_key={url_secret}");
         let mut headers = BTreeMap::new();
         headers.insert("Authorization".into(), header_secret.into());
+
+        let assert_redacted = |label: &str, compact: &str, pretty: &str| {
+            for (mode, rendered) in [(":?", compact), (":#?", pretty)] {
+                for sentinel in sentinels {
+                    assert!(
+                        !rendered.contains(sentinel),
+                        "{label} leaked sentinel `{sentinel}` in {mode} output: {rendered}"
+                    );
+                }
+                assert_eq!(
+                    rendered.matches("[REDACTED]").count(),
+                    4,
+                    "{label} expected 4 redacted carriers in {mode} output: {rendered}"
+                );
+            }
+        };
 
         let create = McpServerCreateRequest {
             name: "docs".into(),
             transport_type: McpTransport::StreamableHttp,
-            command: RequiredNullable(None),
-            args: RequiredNullable(None),
+            command: RequiredNullable(Some("npx".into())),
+            args: RequiredNullable(Some(args.clone())),
             env: RequiredNullable(Some(env.clone())),
-            url: RequiredNullable(Some("https://example.test/mcp".into())),
+            url: RequiredNullable(Some(url.clone())),
             headers: RequiredNullable(Some(headers.clone())),
         };
-        let create_dbg = format!("{create:?}");
-        assert!(!create_dbg.contains(env_secret));
-        assert!(!create_dbg.contains(header_secret));
-        assert!(create_dbg.contains("[REDACTED]"));
+        assert_redacted(
+            "McpServerCreateRequest",
+            &format!("{create:?}"),
+            &format!("{create:#?}"),
+        );
 
         let update = McpServerUpdateRequest {
             id: "srv-1".into(),
             name: None,
             transport_type: None,
             command: None,
-            args: None,
+            args: Some(Some(args.clone())),
             env: Some(Some(env.clone())),
-            url: None,
+            url: Some(Some(url.clone())),
             headers: Some(Some(headers.clone())),
             is_enabled: Some(true),
         };
-        let update_dbg = format!("{update:?}");
-        assert!(!update_dbg.contains(env_secret));
-        assert!(!update_dbg.contains(header_secret));
-        assert!(update_dbg.contains("[REDACTED]"));
+        assert_redacted(
+            "McpServerUpdateRequest",
+            &format!("{update:?}"),
+            &format!("{update:#?}"),
+        );
 
         let info = McpServerInfoResponse {
             id: "srv-1".into(),
             name: "docs".into(),
             transport_type: McpTransport::StreamableHttp,
-            command: None,
-            args: None,
+            command: Some("npx".into()),
+            args: Some(args),
             env: Some(env),
-            url: Some("https://example.test/mcp".into()),
+            url: Some(url),
             is_enabled: true,
             default_policy: None,
             tool_policies: None,
@@ -458,10 +481,7 @@ mod tests {
             updated_at: 2,
             headers: Some(headers),
         };
-        let info_dbg = format!("{info:?}");
-        assert!(!info_dbg.contains(env_secret));
-        assert!(!info_dbg.contains(header_secret));
-        assert!(info_dbg.contains("[REDACTED]"));
+        assert_redacted("McpServerInfoResponse", &format!("{info:?}"), &format!("{info:#?}"));
     }
 
     #[test]
