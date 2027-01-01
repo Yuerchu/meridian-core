@@ -34,6 +34,101 @@ pub mod usage;
 pub use crate::events::deserialize_required_nullable;
 pub use crate::util::double_option;
 
+/// A signed 64-bit integer carried across JSON IPC as a canonical base-10
+/// string (`"0"`, `"42"`, `"-9223372036854775808"`, `"9223372036854775807"`).
+///
+/// JavaScript `JSON.parse` decodes JSON numbers as IEEE-754 doubles, which
+/// silently lose precision outside `±(2^53 - 1)` (for example,
+/// `9007199254740993` rounds to `9007199254740992`). Carrying 64-bit integer
+/// values as canonical base-10 strings keeps Rust internals typed as `i64`
+/// while preserving every bit across the JSON wire boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct I64String(i64);
+
+impl I64String {
+    pub const fn new(value: i64) -> Self {
+        Self(value)
+    }
+
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+
+    /// Parse a canonical base-10 signed 64-bit integer string.
+    ///
+    /// Rejects leading zeros (`"01"`, `"-01"`), negative zero (`"-0"`),
+    /// explicit plus signs (`"+1"`), whitespace, decimals/exponents, and values
+    /// outside `i64::MIN..=i64::MAX`.
+    pub fn parse_canonical(raw: &str) -> Result<Self, String> {
+        let is_canonical = if raw == "0" {
+            true
+        } else {
+            let digits = raw.strip_prefix('-').unwrap_or(raw);
+            let mut bytes = digits.bytes();
+            matches!(bytes.next(), Some(b'1'..=b'9')) && bytes.all(|b| b.is_ascii_digit())
+        };
+        if !is_canonical {
+            return Err(format!("expected canonical base-10 i64 string, got `{raw}`"));
+        }
+        raw.parse::<i64>()
+            .map(Self)
+            .map_err(|_| format!("i64 string `{raw}` is out of signed 64-bit integer range"))
+    }
+}
+
+impl std::fmt::Display for I64String {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<i64> for I64String {
+    fn from(value: i64) -> Self {
+        Self(value)
+    }
+}
+
+impl From<I64String> for i64 {
+    fn from(value: I64String) -> Self {
+        value.0
+    }
+}
+
+impl serde::Serialize for I64String {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.0.to_string())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for I64String {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct I64StringVisitor;
+
+        impl serde::de::Visitor<'_> for I64StringVisitor {
+            type Value = I64String;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a canonical base-10 signed 64-bit integer string")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                I64String::parse_canonical(value).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(I64StringVisitor)
+    }
+}
+
 /// A nullable field that must still be present in the request object.
 ///
 /// Plain `Option<T>` makes serde treat an omitted key and an explicit `null` as
@@ -178,5 +273,62 @@ mod tests {
         assert_eq!(set_encoded, set_wire);
         let set_round_trip: SampleUpdateRequest = serde_json::from_value(set_encoded).unwrap();
         assert_eq!(set_round_trip, set);
+    }
+
+    #[test]
+    fn i64_string_round_trips_full_range_and_rejects_numbers_and_non_canonical_strings() {
+        let cases = [
+            (i64::MIN, "-9223372036854775808"),
+            (i64::MAX, "9223372036854775807"),
+            ((1_i64 << 53) + 1, "9007199254740993"),
+            (0, "0"),
+            (42, "42"),
+            (-42, "-42"),
+        ];
+        for (value, expected_str) in cases {
+            let wrapped = I64String::new(value);
+            assert_eq!(wrapped.get(), value);
+            assert_eq!(wrapped.to_string(), expected_str);
+            let encoded = serde_json::to_string(&wrapped).unwrap();
+            assert_eq!(encoded, format!("\"{expected_str}\""));
+            let decoded: I64String = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, wrapped);
+            assert_eq!(i64::from(decoded), value);
+        }
+
+        for raw_number in [
+            "0",
+            "42",
+            "9007199254740993",
+            "9223372036854775807",
+            "-9223372036854775808",
+        ] {
+            assert!(
+                serde_json::from_str::<I64String>(raw_number).is_err(),
+                "raw JSON number {raw_number} must be rejected"
+            );
+        }
+
+        for bad_string in [
+            "",
+            "-",
+            "-0",
+            "+1",
+            "00",
+            "01",
+            "-01",
+            " 42",
+            "42 ",
+            "42.0",
+            "1e5",
+            "9223372036854775808",
+            "-9223372036854775809",
+        ] {
+            let wire = serde_json::to_string(bad_string).unwrap();
+            assert!(
+                serde_json::from_str::<I64String>(&wire).is_err(),
+                "non-canonical or out-of-range string {bad_string:?} must be rejected"
+            );
+        }
     }
 }

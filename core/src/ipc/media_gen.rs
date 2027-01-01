@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::db::entity::media_generation::{MediaGenerationDomain, MediaGenerationSource, MediaGenerationStatus};
-use crate::ipc::RequiredNullable;
+use crate::ipc::{I64String, RequiredNullable};
 use crate::media::{MediaGenerationParams, MediaGenerationRecord, MediaReferenceRole, StoredMediaAsset};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -29,7 +29,7 @@ pub struct MediaGenerationCreateRequest {
     pub count: RequiredNullable<u32>,
     pub resolution: RequiredNullable<String>,
     pub duration_seconds: RequiredNullable<u32>,
-    pub seed: RequiredNullable<i64>,
+    pub seed: RequiredNullable<I64String>,
     pub generate_audio: RequiredNullable<bool>,
     pub conversation_id: RequiredNullable<String>,
 }
@@ -109,7 +109,7 @@ pub struct MediaGenerationParamsInfoResponse {
     pub count: Option<u32>,
     pub resolution: Option<String>,
     pub duration_seconds: Option<u32>,
-    pub seed: Option<i64>,
+    pub seed: Option<I64String>,
     pub generate_audio: Option<bool>,
 }
 
@@ -122,7 +122,7 @@ impl From<MediaGenerationParams> for MediaGenerationParamsInfoResponse {
             count: params.count,
             resolution: params.resolution,
             duration_seconds: params.duration_seconds,
-            seed: params.seed,
+            seed: params.seed.map(I64String::new),
             generate_audio: params.generate_audio,
         }
     }
@@ -164,7 +164,7 @@ impl From<StoredMediaGenerationParams> for MediaGenerationParamsInfoResponse {
             count: params.count,
             resolution: params.resolution,
             duration_seconds: params.duration_seconds,
-            seed: params.seed,
+            seed: params.seed.map(I64String::new),
             generate_audio: params.generate_audio,
         }
     }
@@ -319,7 +319,7 @@ mod tests {
                 count: Some(2),
                 resolution: None,
                 duration_seconds: Some(8),
-                seed: Some(42),
+                seed: Some(I64String::new(42)),
                 generate_audio: Some(true),
             }
         );
@@ -335,10 +335,117 @@ mod tests {
                 "count": 2,
                 "resolution": null,
                 "duration_seconds": 8,
-                "seed": 42,
+                "seed": "42",
                 "generate_audio": true,
             })
         );
+    }
+
+    #[test]
+    fn media_generation_seed_is_lossless_across_create_request_and_response() {
+        let cases: &[(Option<i64>, serde_json::Value, &str)] = &[
+            (
+                Some(i64::MIN),
+                json!("-9223372036854775808"),
+                r#""seed":"-9223372036854775808""#,
+            ),
+            (
+                Some(i64::MAX),
+                json!("9223372036854775807"),
+                r#""seed":"9223372036854775807""#,
+            ),
+            (
+                Some((1_i64 << 53) + 1),
+                json!("9007199254740993"),
+                r#""seed":"9007199254740993""#,
+            ),
+            (Some(42), json!("42"), r#""seed":"42""#),
+            (Some(0), json!("0"), r#""seed":"0""#),
+            (None, serde_json::Value::Null, r#""seed":null"#),
+        ];
+
+        for (expected_i64, wire_seed, expected_wire_fragment) in cases {
+            let create_payload = json!({
+                "capability_domain": "image_gen",
+                "logical_model_id": null,
+                "prompt": "a cat",
+                "reference_images": [],
+                "aspect_ratio": null,
+                "size": null,
+                "quality": null,
+                "count": null,
+                "resolution": null,
+                "duration_seconds": null,
+                "seed": wire_seed,
+                "generate_audio": null,
+                "conversation_id": null,
+            });
+            let req: MediaGenerationCreateRequest = serde_json::from_value(create_payload).unwrap();
+            let internal_seed: Option<i64> = req.seed.into_option().map(Into::into);
+            assert_eq!(internal_seed, *expected_i64);
+
+            // Persist internal i64 via MediaGenerationParams and decode back at IPC boundary.
+            let persisted = serde_json::to_string(&MediaGenerationParams {
+                seed: internal_seed,
+                ..MediaGenerationParams::default()
+            })
+            .unwrap();
+            let response = MediaGenerationInfoResponse::try_from(sample_record(&persisted)).unwrap();
+            assert_eq!(response.params.seed, expected_i64.map(I64String::new));
+
+            let wire_json = serde_json::to_string(&response).unwrap();
+            assert!(
+                wire_json.contains(expected_wire_fragment),
+                "expected wire JSON to contain `{expected_wire_fragment}`, got: {wire_json}"
+            );
+            let wire_val: serde_json::Value = serde_json::from_str(&wire_json).unwrap();
+            assert_eq!(&wire_val["params"]["seed"], wire_seed);
+        }
+
+        // Create request must reject raw JSON numbers, non-canonical strings, out-of-range values, and omitted key.
+        let base_create = json!({
+            "capability_domain": "image_gen",
+            "logical_model_id": null,
+            "prompt": "a cat",
+            "reference_images": [],
+            "aspect_ratio": null,
+            "size": null,
+            "quality": null,
+            "count": null,
+            "resolution": null,
+            "duration_seconds": null,
+            "seed": "42",
+            "generate_audio": null,
+            "conversation_id": null,
+        });
+        for bad_seed in [
+            json!(42),
+            json!(9_007_199_254_740_993_i64),
+            json!(i64::MAX),
+            json!("01"),
+            json!("-0"),
+            json!("+42"),
+            json!("9223372036854775808"),
+            json!("-9223372036854775809"),
+        ] {
+            let mut bad = base_create.clone();
+            bad["seed"] = bad_seed.clone();
+            assert!(
+                serde_json::from_value::<MediaGenerationCreateRequest>(bad).is_err(),
+                "create request must reject invalid seed {bad_seed}"
+            );
+        }
+        let mut omitted = base_create;
+        omitted.as_object_mut().unwrap().remove("seed");
+        assert!(serde_json::from_value::<MediaGenerationCreateRequest>(omitted).is_err());
+
+        // Persisted params_json boundary must reject out-of-range / float / string seeds.
+        for bad_persisted in [r#"{"seed":9223372036854775808}"#, r#"{"seed":1.5}"#, r#"{"seed":"42"}"#] {
+            assert!(
+                MediaGenerationInfoResponse::try_from(sample_record(bad_persisted)).is_err(),
+                "TryFrom must reject invalid persisted params_json {bad_persisted}"
+            );
+        }
     }
 
     #[test]
