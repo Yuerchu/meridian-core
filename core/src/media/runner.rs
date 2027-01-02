@@ -161,6 +161,17 @@ struct ExecutableDeployment {
     credential: Credential,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub type TestJobExecutor = Arc<
+    dyn Fn(
+            String,
+            MediaGenerationJobSpec,
+            CancellationToken,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Coordinates media generation execution, failover, cancellation, storage, and
 /// compliance hooks.
 pub struct MediaRunner {
@@ -170,6 +181,8 @@ pub struct MediaRunner {
     store: MediaAssetStore,
     compliance: Arc<dyn MediaCompliancePort>,
     active_cancels: Mutex<HashMap<String, CancellationToken>>,
+    #[cfg(any(test, feature = "test-support"))]
+    test_executor: std::sync::RwLock<Option<TestJobExecutor>>,
 }
 
 impl MediaRunner {
@@ -181,7 +194,20 @@ impl MediaRunner {
             store: MediaAssetStore::new(data_dir),
             compliance: Arc::new(CleanOriginalCompliancePort),
             active_cancels: Mutex::new(HashMap::new()),
+            #[cfg(any(test, feature = "test-support"))]
+            test_executor: std::sync::RwLock::new(None),
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_test_executor(self, executor: TestJobExecutor) -> Self {
+        self.set_test_executor(executor);
+        self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_executor(&self, executor: TestJobExecutor) {
+        *self.test_executor.write().unwrap_or_else(|e| e.into_inner()) = Some(executor);
     }
 
     pub fn store(&self) -> &MediaAssetStore {
@@ -199,6 +225,39 @@ impl MediaRunner {
         self: &Arc<Self>,
         spec: MediaGenerationJobSpec,
     ) -> Result<MediaGenerationRecord, String> {
+        self.submit_background_with_lease(spec, None).await
+    }
+
+    /// Like [`Self::submit_background`], but keeps `job_lease` alive inside the
+    /// spawned background task until execution finishes and `active_cancels` is
+    /// cleaned up (preventing host cell eviction while a background job runs).
+    pub async fn submit_background_with_lease(
+        self: &Arc<Self>,
+        spec: MediaGenerationJobSpec,
+        job_lease: Option<Arc<dyn crate::commands::CellLease>>,
+    ) -> Result<MediaGenerationRecord, String> {
+        #[cfg(any(test, feature = "test-support"))]
+        let test_executor = { self.test_executor.read().unwrap_or_else(|e| e.into_inner()).clone() };
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(executor) = test_executor {
+            let record = self.create_queued_row(&spec, spec.logical_model_id.clone()).await?;
+            let gen_id = record.id.clone();
+
+            let token = CancellationToken::new();
+            self.active_cancels.lock().await.insert(gen_id.clone(), token.clone());
+            self.emit_update(&record);
+
+            let runner = Arc::clone(self);
+            tokio::spawn(async move {
+                let _job_lease = job_lease;
+                let _ = executor(gen_id.clone(), spec, token).await;
+                runner.active_cancels.lock().await.remove(&gen_id);
+                drop(_job_lease);
+            });
+
+            return Ok(record);
+        }
+
         let (logical_model_id, routing_policy, candidates) = self.resolve_candidates(&spec).await?;
         let record = self.create_queued_row(&spec, logical_model_id.clone()).await?;
         let gen_id = record.id.clone();
@@ -209,10 +268,12 @@ impl MediaRunner {
 
         let runner = Arc::clone(self);
         tokio::spawn(async move {
+            let _job_lease = job_lease;
             let _ = runner
                 .execute_job(&gen_id, &spec, routing_policy, candidates, token)
                 .await;
             runner.active_cancels.lock().await.remove(&gen_id);
+            drop(_job_lease);
         });
 
         Ok(record)

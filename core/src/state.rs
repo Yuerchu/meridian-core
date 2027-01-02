@@ -94,10 +94,11 @@ pub struct Bubble {
 /// A `std::sync::Mutex` rather than tokio's: every critical section is one map
 /// operation with nothing awaited inside, and a turn has to be able to clear
 /// its own entries from `Drop`, which cannot await.
+#[derive(Default)]
 pub struct ApprovalWaiters(std::sync::Mutex<HashMap<String, PendingApproval>>);
 
 impl ApprovalWaiters {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         ApprovalWaiters(std::sync::Mutex::new(HashMap::new()))
     }
 

@@ -21,6 +21,7 @@ pub mod bootstrap;
 pub(crate) mod child_env;
 pub mod client;
 pub mod codex_auth;
+pub mod commands;
 /// Native Windows desktop automation driver for Computer Use. Desktop only.
 #[cfg(not(target_os = "android"))]
 pub mod computer_use;

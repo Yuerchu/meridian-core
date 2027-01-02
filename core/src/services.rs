@@ -31,6 +31,7 @@ use crate::turn::TurnCoordinator;
 /// Only the shell can answer where these are — on Android it is a path no
 /// constant could name — so they are resolved at startup and carried, rather
 /// than each caller asking the framework again.
+#[derive(Clone)]
 pub struct Paths {
     pub data_dir: PathBuf,
     /// App-private, unlike project instructions, so it stays usable on Android
@@ -57,10 +58,10 @@ pub struct ServicesInner {
     /// whole shared state, and an occupancy table that reset when QQ restarted
     /// would hand out a conversation a desktop turn was still writing.
     pub turns: Arc<TurnCoordinator>,
-    pub approvals: ApprovalWaiters,
+    pub approvals: Arc<ApprovalWaiters>,
     pub plan_reviews: PlanReviewWaiters,
-    pub sub_agent_inboxes: AppSubAgentInboxes,
-    pub compact_breakers: Mutex<HashMap<String, Arc<CompactCircuitBreaker>>>,
+    pub sub_agent_inboxes: Arc<AppSubAgentInboxes>,
+    pub compact_breakers: Arc<Mutex<HashMap<String, Arc<CompactCircuitBreaker>>>>,
     /// Conversation-level idle prompt cache lifecycle timers (warm / expiry
     /// forked compaction), shared across Desktop and OneBot runners.
     pub cache_lifecycle: Arc<crate::agent::cache_lifecycle::CacheLifecycleManager>,
@@ -123,14 +124,14 @@ pub struct ServicesInner {
     pub journal_shared: Arc<crate::journal::capture::JournalShared>,
     pub media_runner: Arc<crate::media::MediaRunner>,
     pub redaction: Arc<crate::redaction::RedactionEngine>,
-    pub redaction_mappings: crate::redaction::RedactionMappings,
+    pub redaction_mappings: Arc<crate::redaction::RedactionMappings>,
     /// Type-erased extension bag for external servers and plugins (e.g. voice
     /// corpus coordinators, channel adapters, custom registries) without
     /// coupling `meridian-core` to platform-specific types.
     pub extensions: Arc<crate::agent::hooks::ServicesExtensions>,
     /// Global [`ToolMixin`](crate::agent::hooks::ToolMixin) plugins registered
     /// at startup or dynamically by the host.
-    pub plugin_mixins: std::sync::RwLock<Vec<Arc<dyn crate::agent::hooks::ToolMixin>>>,
+    pub plugin_mixins: Arc<std::sync::RwLock<Vec<Arc<dyn crate::agent::hooks::ToolMixin>>>>,
     /// Global [`TurnHooks`](crate::agent::hooks::TurnHooks) observers notified
     /// across turns (media delivery, telemetry, Auto-Dream accounting).
     pub turn_hooks: std::sync::RwLock<Vec<Arc<dyn crate::agent::hooks::TurnHooks>>>,
@@ -199,6 +200,33 @@ impl Services {
     pub fn snapshot_turn_hooks(&self) -> Vec<Arc<dyn crate::agent::hooks::TurnHooks>> {
         self.turn_hooks.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
+
+    /// Build a [`crate::commands::CommandCtx`] sharing every live runtime
+    /// state handle via `Arc::clone` (never creating independent copies).
+    pub fn command_ctx(&self, capabilities: crate::commands::CommandCapabilities) -> crate::commands::CommandCtx {
+        crate::commands::CommandCtx {
+            db: self.db.clone(),
+            secrets: Arc::clone(&self.secrets),
+            events: self.events.clone(),
+            tools: Arc::clone(&self.tools),
+            mcp: Arc::clone(&self.mcp),
+            turns: Arc::clone(&self.turns),
+            approvals: Arc::clone(&self.approvals),
+            sub_agent_inboxes: Arc::clone(&self.sub_agent_inboxes),
+            compact_breakers: Arc::clone(&self.compact_breakers),
+            cache_lifecycle: Arc::clone(&self.cache_lifecycle),
+            dream: Arc::clone(&self.dream),
+            media_runner: Arc::clone(&self.media_runner),
+            redaction: Arc::clone(&self.redaction),
+            redaction_mappings: Arc::clone(&self.redaction_mappings),
+            models_dev: Some(Arc::clone(&self.models_dev)),
+            plugin_mixins: Arc::clone(&self.plugin_mixins),
+            paths: self.paths.clone(),
+            turn_starter: self.turn_starter.get().cloned(),
+            capabilities,
+            cell_lease: None,
+        }
+    }
 }
 
 /// So a caller writes `services.db` rather than `services.inner().db`. The
@@ -250,10 +278,10 @@ pub async fn bare_services(dir: &std::path::Path) -> Services {
         tools,
         mcp: mcp::McpRegistry::new(),
         turns: Arc::new(TurnCoordinator::new()),
-        approvals: ApprovalWaiters::new(),
+        approvals: Arc::new(ApprovalWaiters::new()),
         plan_reviews: PlanReviewWaiters::new(),
-        sub_agent_inboxes: AppSubAgentInboxes::default(),
-        compact_breakers: Mutex::new(HashMap::new()),
+        sub_agent_inboxes: Arc::new(AppSubAgentInboxes::default()),
+        compact_breakers: Arc::new(Mutex::new(HashMap::new())),
         cache_lifecycle: Arc::new(crate::agent::cache_lifecycle::CacheLifecycleManager::new()),
         voice: VoiceState::new(),
         sleep: AppSleepInhibitor::new(),
@@ -280,9 +308,9 @@ pub async fn bare_services(dir: &std::path::Path) -> Services {
         journal_shared: crate::journal::capture::JournalShared::new(),
         media_runner,
         redaction: Arc::new(crate::redaction::RedactionEngine::disabled()),
-        redaction_mappings: crate::redaction::RedactionMappings::new(),
+        redaction_mappings: Arc::new(crate::redaction::RedactionMappings::new()),
         extensions: Arc::new(crate::agent::hooks::ServicesExtensions::new()),
-        plugin_mixins: std::sync::RwLock::new(Vec::new()),
+        plugin_mixins: Arc::new(std::sync::RwLock::new(Vec::new())),
         turn_hooks: std::sync::RwLock::new(Vec::new()),
         dream,
     });
